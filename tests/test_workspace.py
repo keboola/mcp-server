@@ -151,20 +151,25 @@ async def test_execute_query_returns_clear_message_when_job_cancelled(terminal_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('status_code', 'token_fields', 'expected_error'),
+    ('status_code', 'token_fields', 'expected_error', 'expected_match'),
     [
-        (500, {}, HTTPStatusError),
+        (500, {}, HTTPStatusError, 'Workspace creation failed'),
         # Connection refuses read-only Storage access to a limited token (DMD-3171): a clear error instead of the 403.
-        (403, {'canManageBuckets': False}, InvalidArgumentError),
-        (403, {}, InvalidArgumentError),
+        (403, {'canManageBuckets': False}, InvalidArgumentError, 'canManageBuckets'),
+        (403, {}, InvalidArgumentError, 'canManageBuckets'),
         # Any other 403 keeps the original error.
-        (403, {'admin': {'id': 1, 'role': 'readOnly'}, 'canManageBuckets': False}, HTTPStatusError),
-        (403, {'canManageBuckets': True}, HTTPStatusError),
+        (
+            403,
+            {'admin': {'id': 1, 'role': 'readOnly'}, 'canManageBuckets': False},
+            HTTPStatusError,
+            'Workspace creation failed',
+        ),
+        (403, {'canManageBuckets': True}, HTTPStatusError, 'Workspace creation failed'),
     ],
     ids=['server_error', 'limited_token', 'limited_token_no_flag', 'admin_token', 'can_manage_buckets_token'],
 )
 async def test_workspace_creation_cleans_up_config_on_failure(
-    status_code: int, token_fields: dict, expected_error: type[Exception]
+    status_code: int, token_fields: dict, expected_error: type[Exception], expected_match: str
 ):
     """Test that WorkspaceManager._create_ws cleans up config when workspace creation fails."""
     mock_client = Mock(spec=KeboolaClient)
@@ -188,7 +193,7 @@ async def test_workspace_creation_cleans_up_config_on_failure(
 
     manager = WorkspaceManager(mock_client)
 
-    with pytest.raises(expected_error):
+    with pytest.raises(expected_error, match=expected_match):
         await manager._create_ws()
 
     mock_storage_client.configuration_create.assert_called_once()
