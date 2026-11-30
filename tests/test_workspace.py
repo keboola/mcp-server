@@ -150,7 +150,22 @@ async def test_execute_query_returns_clear_message_when_job_cancelled(terminal_s
 
 
 @pytest.mark.asyncio
-async def test_workspace_creation_cleans_up_config_on_failure():
+@pytest.mark.parametrize(
+    ('status_code', 'token_fields', 'expected_error'),
+    [
+        (500, {}, HTTPStatusError),
+        # Connection refuses read-only Storage access to a limited token (DMD-3171): a clear error instead of the 403.
+        (403, {'canManageBuckets': False}, InvalidArgumentError),
+        (403, {}, InvalidArgumentError),
+        # Any other 403 keeps the original error.
+        (403, {'admin': {'id': 1, 'role': 'readOnly'}, 'canManageBuckets': False}, HTTPStatusError),
+        (403, {'canManageBuckets': True}, HTTPStatusError),
+    ],
+    ids=['server_error', 'limited_token', 'limited_token_no_flag', 'admin_token', 'can_manage_buckets_token'],
+)
+async def test_workspace_creation_cleans_up_config_on_failure(
+    status_code: int, token_fields: dict, expected_error: type[Exception]
+):
     """Test that WorkspaceManager._create_ws cleans up config when workspace creation fails."""
     mock_client = Mock(spec=KeboolaClient)
     mock_client.branch_id = None
@@ -158,11 +173,11 @@ async def test_workspace_creation_cleans_up_config_on_failure():
     mock_client.storage_client = mock_storage_client
     mock_client.writable_storage_client = mock_storage_client
 
-    mock_storage_client.verify_token.return_value = {'owner': {'defaultBackend': 'snowflake'}}
+    mock_storage_client.verify_token.return_value = {'owner': {'defaultBackend': 'snowflake'}, **token_fields}
     mock_storage_client.configuration_create.return_value = {'id': 'test-config-123', 'name': 'test'}
 
     mock_response = Mock(spec=Response)
-    mock_response.status_code = 500
+    mock_response.status_code = status_code
     mock_response.text = 'Workspace creation failed'
     mock_request = Mock(spec=Request)
     mock_request.url = 'https://connection.keboola.com/v2/storage'
@@ -173,7 +188,7 @@ async def test_workspace_creation_cleans_up_config_on_failure():
 
     manager = WorkspaceManager(mock_client)
 
-    with pytest.raises(HTTPStatusError):
+    with pytest.raises(expected_error):
         await manager._create_ws()
 
     mock_storage_client.configuration_create.assert_called_once()
