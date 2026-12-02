@@ -144,9 +144,12 @@ refuses, `query_data` returns as an error.
   a production stack. An older ordinary MCP workspace is not deleted: it is skipped as soon as the feature is on. With
   the feature on, a `workspace_schema` or `X-Workspace-Id` pin is accepted only for a governed workspace (an ordinary
   one would read around the policies), so a pin to the old workspace, or to a data app's own ordinary workspace, is
-  refused; delete the old one. When the feature is turned off, this server stops using the governed workspace and reads
-  through an ordinary one (an existing one, or a new one it creates). The governed workspace is not deleted: it stays in
-  the project and is used again when the feature is turned back on.
+  refused; delete the old one. When the feature is turned off, the workspace this server picks by itself is an ordinary
+  one (an existing one, or a new one it creates). This takes effect in a new session: a running session keeps the
+  workspace it already resolved. A `workspace_schema` or `X-Workspace-Id` pin to a governed workspace is still accepted,
+  and the Query Service still applies the policies there; remove or change the pin to read through an ordinary
+  workspace. The governed workspace is not deleted: it stays in the project and is used again when the feature is
+  turned back on.
 - **Deny by default.** A table that neither an `rls-policy` nor a `cls-policy` covers is refused for an administrator
   (the agent sees `Row-level security does not allow this query`) and reads as no rows for an ordinary reader such as a
   data app end user (a `"*"` rule opens a table to every identified reader). A `cls-policy` alone opens its table: all
