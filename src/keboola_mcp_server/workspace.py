@@ -892,9 +892,16 @@ class WorkspaceManager:
                 info = _WspInfo.from_sapi_info(sapi_wsp_info)
                 if not (info.id and info.backend and info.schema and info.readonly):
                     continue
+                governed = await self._is_governed(info.backend)
                 # An old ordinary workspace that the MCP server created before the feature was switched on is skipped,
                 # so that a governed one is created instead.
-                if await self._is_governed(info.backend) and info.login_type != GOVERNED_LOGIN_TYPE:
+                if governed and info.login_type != GOVERNED_LOGIN_TYPE:
+                    continue
+                # A governed workspace left from the time the feature was on is skipped too: Query Service still
+                # enforces the policies in it. `governed` is also false on other backends, which is correct because
+                # only Snowflake and BigQuery have the governed login type. The workspace is not deleted, so that
+                # it is used again when the feature is switched back on.
+                if not governed and info.login_type == GOVERNED_LOGIN_TYPE:
                     continue
                 return info
 
