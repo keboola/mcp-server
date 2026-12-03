@@ -231,6 +231,19 @@ _OIDC_NO_SECRET = {key: value for key, value in _OIDC_WITH_SECRET.items() if key
             _SIMPLE_AUTH,
             [{'id': 'oidc-1', 'type': 'oidc', 'client_id': 'c', 'issuer_url': 'https://i'}],
         ),
+        (
+            'oidc',
+            OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=[]),
+            _stored(_STORED_OIDC_ROLES),
+            [
+                {
+                    **{k: v for k, v in _STORED_OIDC_ROLES.items() if k != 'allowed_roles'},
+                    'id': 'oidc-1',
+                    'client_id': 'c',
+                    'issuer_url': 'https://accounts.google.com',
+                }
+            ],
+        ),
     ],
     ids=[
         'basic-auth',
@@ -241,6 +254,7 @@ _OIDC_NO_SECRET = {key: value for key, value in _OIDC_WITH_SECRET.items() if key
         'oidc-empty-removes-optional',
         'oidc-replaces-optional',
         'oidc-drops-simple-auth',
+        'oidc-google-empty-removes-roles',
     ],
 )
 def test_build_authorization(authentication_type, oidc, existing, expected_providers):
@@ -254,6 +268,19 @@ def test_build_authorization(authentication_type, oidc, existing, expected_provi
     assert rule['auth_required'] is ('auth' in rule)
     assert set(rule.get('auth', [])) <= {p['id'] for p in proxy['auth_providers']}
     assert existing == snapshot
+
+
+@pytest.mark.parametrize(
+    ('oidc', 'existing'),
+    [
+        (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['b']), None),
+        (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com'), _stored(_STORED_OIDC_ROLES)),
+    ],
+    ids=['new-roles', 'stored-roles'],
+)
+def test_build_authorization_rejects_roles_on_google(oidc, existing):
+    with pytest.raises(ValueError, match=r'allowed_roles=\[\]'):
+        _build_authorization('oidc', oidc, existing)
 
 
 @pytest.mark.parametrize(
@@ -1978,8 +2005,8 @@ async def test_modify_streamlit_data_app_oidc_rejected(
 _OIDC_OUTPUT_CASES = pytest.mark.parametrize(
     ('stored_secret', 'allowed_roles', 'expect_setup_required', 'expected_phrases', 'unexpected_phrases'),
     [
-        (None, None, True, ['data-apps/cfg-1', 'Authentication', 'client secret'], ['allowed_roles']),
-        (None, ['admin'], True, ['data-apps/cfg-1', 'client secret'], ['allowed_roles', 'again']),
+        (None, None, True, ['data-apps/cfg-1', 'Authentication', 'client secret'], ['roles']),
+        (None, ['admin'], True, ['data-apps/cfg-1', 'client secret'], ['roles', 'again']),
         ('KBC::ProjectSecure::x', ['admin'], False, [], ['client secret', 'allowed_roles']),
         ('KBC::ProjectSecure::x', None, False, [], ['client secret', 'allowed_roles']),
     ],
@@ -2000,6 +2027,8 @@ def _assert_oidc_output(
     assert [(p['id'], p['type'], p['client_id']) for p in providers] == [('oidc-1', 'oidc', 'c')]
     assert result.oidc_setup_required is expect_setup_required
     assert result.oidc_callback_url == callback_url
+    if not expect_setup_required:
+        assert result.change_summary is None
     summary = result.change_summary or ''
     for phrase in expected_phrases:
         assert phrase in summary

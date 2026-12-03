@@ -2618,7 +2618,7 @@ Creates or updates a python-js data app.
             }
           ],
           "default": null,
-          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Not for Google (no `groups` claim) or Auth0 (`groups` is a restricted claim). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [
@@ -2885,7 +2885,7 @@ SQL & DATA TYPE RULES:
             }
           ],
           "default": null,
-          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Not for Google (no `groups` claim) or Auth0 (`groups` is a restricted claim). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [

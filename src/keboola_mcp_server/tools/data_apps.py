@@ -195,7 +195,8 @@ class OidcAuthConfig(BaseModel):
             'The identity provider groups that may open the app (the "Allowed Roles" field in the UI). '
             'The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups '
             'gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration '
-            'is set to emit names. Not for Google (no `groups` claim) or Auth0 (`groups` is a restricted claim). '
+            'is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 '
+            '(`groups` is a restricted claim there). '
             'Without roles (key absent), any user the provider logs in may open the app. '
             'Omit it or pass null to keep the stored value. Pass an empty list to remove it.'
         ),
@@ -3276,6 +3277,13 @@ def _build_authorization(
                 provider.pop(key, None)
             else:
                 provider[key] = value
+        # Same issuer test the UI uses to open its Google form, which has no roles field and drops them on save.
+        if 'google.com' in oidc.issuer_url and provider.get('allowed_roles'):
+            raise ValueError(
+                '`allowed_roles` cannot be used with Google: Google sends no `groups` claim, and the UI drops the '
+                'roles when the client secret is saved, which leaves the app open to any Google account. '
+                'Pass allowed_roles=[] to remove them, or use an identity provider that sends groups.'
+            )
         provider_id, providers = OIDC_PROVIDER_ID, [provider]
     else:
         return {

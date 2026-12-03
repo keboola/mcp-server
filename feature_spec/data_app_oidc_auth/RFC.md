@@ -106,6 +106,7 @@ Rejections, each with a message naming the fix:
 | `oidc` passed with any other `authentication_type` | `ValueError` — never silently ignored |
 | `authentication_type='oidc'` on create (no `configuration_id`) | `ValueError` — create with `'basic-auth'` first. The callback URL needs the app id, so the IdP cannot be set up before the app exists, and a create repeated after URL elicitation would make a second app |
 | `authentication_type='oidc'` on a python-js **draft** | `ValueError` — a draft has its own slug *and* its own app id, therefore its own callback URL; OIDC belongs on the prod app |
+| `allowed_roles` (new or stored) with an `issuer_url` containing `google.com` | `ValueError` — Google sends no `groups` claim and the UI's Google form drops the roles on the secret save; pass `allowed_roles=[]` |
 
 Streamlit apps have no draft concept, so the draft check is python-js only.
 
@@ -116,8 +117,10 @@ The UI's Generic OIDC, Azure OIDC (Entra ID), Okta and Auth0 forms have an "Allo
 including the mandatory secret save, keeps the roles the MCP wrote. The roles can be set in the
 same `authentication_type='oidc'` update as the other fields, before the secret is entered.
 
-The exception is a Google issuer: the UI picks the form by issuer URL, the Google form has no
-roles field, and its save drops them. Google sends no `groups` claim anyway, so roles never fit it.
+The exception is a Google issuer: the UI picks the form by issuer URL (`google.com` in it), the
+Google form has no roles field, and the secret save drops them, leaving the app open to any Google
+account. Google sends no `groups` claim anyway, so `_build_authorization` rejects `allowed_roles`
+(new or stored) with such an issuer, using the same `google.com` test as the UI.
 
 apps-proxy checks the roles against the `groups` claim, read from the ID token and then from
 `userinfo`. A user in none of the groups gets 403. Without `allowed_roles` (key absent), any user
