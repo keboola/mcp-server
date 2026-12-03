@@ -192,7 +192,10 @@ class OidcAuthConfig(BaseModel):
     allowed_roles: list[str] | None = Field(
         default=None,
         description=(
-            'The roles that may open the app. '
+            'The identity provider groups that may open the app (the "Allowed Roles" field in the UI). '
+            'The provider must put a `groups` claim in the ID token; a user in none of the groups gets 403. '
+            'Entra ID sends group object IDs, not names, unless the app registration emits names. '
+            'Without roles, any user the provider logs in may open the app. '
             'Omit it or pass null to keep the stored value. Pass an empty list to remove it.'
         ),
     )
@@ -907,8 +910,7 @@ async def modify_streamlit_data_app(
     - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).
     - **OIDC** (update only): first register the `oidc_callback_url` (returned on create) at the identity
     provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client secret in the
-    Keboola UI (see `change_summary` while `oidc_setup_required` is true); with `allowed_roles`, update with
-    `'oidc'` once more after that. Deploy last.
+    Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
 
     SQL & DATA TYPE RULES:
     - Use delimited identifiers for the current SQL dialect for all column names and aliases in SQL.
@@ -995,11 +997,7 @@ async def modify_streamlit_data_app(
             response = _update_response(data_app)
             written_authorization = updated_config.get('authorization') or {}
             config_link = links_manager.get_data_app_config_link(configuration_id, name, False).url
-            oidc_hint = _oidc_change_summary(
-                written_authorization,
-                config_link=config_link,
-                roles_requested=bool(oidc and oidc.allowed_roles),
-            )
+            oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
@@ -1380,8 +1378,7 @@ async def modify_python_js_data_app(
       managed repo, no git credential, no drafts and deploys in production mode only.
     - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
       identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
-      secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true); with
-      `allowed_roles`, update with `'oidc'` once more after that. Deploy last.
+      secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
     - **Slug**: the slug is the app URL. A never-deployed app's slug follows its name; a deployed app keeps
       it unless you pass `slug` (with the user's approval). The new URL applies on the next deploy and the old
       one stops working; tell the user. An OIDC app's slug never follows its name; a legacy draft's never changes.
@@ -1534,11 +1531,7 @@ async def modify_python_js_data_app(
             else None
         )
         config_link = links_manager.get_data_app_config_link(configuration_id, name or data_app.name, False).url
-        oidc_hint = _oidc_change_summary(
-            written_authorization,
-            config_link=config_link,
-            roles_requested=bool(oidc and oidc.allowed_roles),
-        )
+        oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
         if _oidc_setup_required(written_authorization):
             offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
         change_summary = (
@@ -3391,25 +3384,13 @@ _OIDC_SECRET_PAGE_MESSAGE = (
 )
 
 
-def _oidc_change_summary(authorization: Mapping[str, Any], config_link: str, roles_requested: bool) -> str | None:
+def _oidc_change_summary(authorization: Mapping[str, Any], config_link: str) -> str | None:
     """The next steps for an OIDC app, or None when there is nothing to tell."""
     if _oidc_setup_required(authorization):
-        roles_step = (
-            "After that, run this update again with authentication_type='oidc' and the same `allowed_roles`: "
-            'saving the form in the UI removes them. '
-            if roles_requested
-            else ''
-        )
         return (
             'OIDC login is set, but the app cannot log anyone in yet: the client secret is missing. '
             f'Ask the user to open {config_link}, go to the Authentication section, enter the client secret '
-            f'and save. {roles_step}Deploy the app (deploy_data_app) only as the last step.'
-        )
-    if roles_requested:
-        return (
-            'The UI form does not show `allowed_roles`, so any later save of the Authentication section in the UI '
-            "removes them. After such a save, run this update again with authentication_type='oidc' and "
-            '`allowed_roles`, then redeploy.'
+            'and save. Deploy the app (deploy_data_app) only as the last step.'
         )
     return None
 

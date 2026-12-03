@@ -438,8 +438,9 @@ The response reports the truth:
   2. The user registers `oidc_callback_url` at the identity provider and gives you the `client_id`.
   3. Update the app with `authentication_type='oidc'` and `oidc`.
   4. The user enters the client secret in the app's Authentication section in the Keboola UI. If the client can open URLs, it is asked to open that page.
-  5. Only if you use `allowed_roles`: update with `'oidc'` once more after the secret is saved.
-  6. Call `deploy_data_app` last.
+  5. Call `deploy_data_app` last.
+
+  `allowed_roles` lists the identity provider groups that may open the app; the UI shows them as "Allowed Roles" and keeps them on save. The provider must put a `groups` claim in the ID token, and a user in none of the groups gets 403. Entra ID sends group object IDs unless the app registration emits names. Without roles, any user the provider logs in may open the app.
 
   If the output has `oidc_setup_required=true`, the app has no client secret yet and cannot log anyone in; tell the user to follow `change_summary`. In `oidc`, null keeps the stored `logout_url` / `allowed_roles`; `''` or `[]` removes them. The slug stays fixed on OIDC apps. The `oidc` provider is always stored with the id `oidc-1`.
 - **Wire shape**: identical to Streamlit — `authorization.app_proxy.{auth_providers, auth_rules}`. The DSAPI's python-js endpoint accepts this block alongside `useManagedGitRepo: true`.

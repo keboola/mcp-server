@@ -1979,8 +1979,8 @@ _OIDC_OUTPUT_CASES = pytest.mark.parametrize(
     ('stored_secret', 'allowed_roles', 'expect_setup_required', 'expected_phrases', 'unexpected_phrases'),
     [
         (None, None, True, ['data-apps/cfg-1', 'Authentication', 'client secret'], ['allowed_roles']),
-        (None, ['admin'], True, ['data-apps/cfg-1', 'client secret', 'allowed_roles'], []),
-        ('KBC::ProjectSecure::x', ['admin'], False, ['allowed_roles', 'removes'], ['client secret']),
+        (None, ['admin'], True, ['data-apps/cfg-1', 'client secret'], ['allowed_roles', 'again']),
+        ('KBC::ProjectSecure::x', ['admin'], False, [], ['client secret', 'allowed_roles']),
         ('KBC::ProjectSecure::x', None, False, [], ['client secret', 'allowed_roles']),
     ],
     ids=['setup_required', 'setup_required_with_roles', 'roles_after_setup', 'setup_done'],

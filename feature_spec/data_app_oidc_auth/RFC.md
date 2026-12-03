@@ -86,7 +86,7 @@ Both `modify_streamlit_data_app` and `modify_python_js_data_app` accept `'oidc'`
 | `client_id` | yes | Written verbatim. |
 | `issuer_url` | yes | Written verbatim. No IdP presets — see *Rejected alternatives*. |
 | `logout_url` | no | Omitted or `null`: the stored value is kept (none on a fresh skeleton). `''`: the key is removed. |
-| `allowed_roles` | no | Omitted or `null`: the stored value is kept. `[]`: the key is removed, so there is no role requirement. Read the ordering constraint below, it is sharp. |
+| `allowed_roles` | no | Omitted or `null`: the stored value is kept. `[]`: the key is removed, so there is no role requirement. |
 
 There is no provider-id argument. The provider id is always **`'oidc-1'`**, the literal the UI
 hardcodes: the UI rebuilds the provider with that id on every save, including the required secret
@@ -94,8 +94,8 @@ save, so any other id would be overwritten anyway.
 
 Omitted and `null` mean the same thing on purpose. LLM callers often send every optional field as
 `null`, so `null` must never delete a stored value. Removing a value takes an explicit empty value:
-`''` or `[]`. `[]` is never written to the config, because apps-proxy treats an empty `allowedRoles` as an
-error; the key is removed instead.
+`''` or `[]`. `[]` is never written to the config, because apps-proxy treats an empty `allowedRoles` as
+"deny everyone"; the key is removed instead.
 
 Rejections, each with a message naming the fix:
 
@@ -110,20 +110,13 @@ Streamlit apps have no draft concept, so the draft check is python-js only.
 
 ### `allowed_roles` and the UI round trip
 
-The UI's OIDC branch rebuilds the provider from form state on every save, and its form has no
-roles input — it writes exactly `id`, `type`, `client_id`, `#client_secret`, `issuer_url`,
-`logout_url`. (Its GitLab and GitHub branches do write `allowed_roles`; OIDC does not.)
+The UI's OIDC form has an "Allowed Roles" field (AJDA-3866). It shows the stored `allowed_roles`
+and writes them back on save, so a UI save, including the mandatory secret save, keeps the roles
+the MCP wrote. The roles can be set in the same `authentication_type='oidc'` update as the other
+fields, before the secret is entered.
 
-So **any `allowed_roles` the MCP writes is discarded the moment a human saves the form** — including
-the mandatory save that enters the secret. Roles must therefore be applied *after* the secret, as a
-second `authentication_type='oidc'` update, and any later UI save drops them again. The deploy must
-come after that update: `deploy_data_app` publishes the latest saved config version, so a deploy
-before it would run the app without the role check.
-
-This is documented rather than designed around because the alternative is worse: silently dropping
-`allowed_roles` from the tool surface would remove a capability the ticket asks for (ČS role
-gating), and there is no way for the MCP to prevent a UI save. The tool docstring states the
-ordering, and the update output repeats it whenever `allowed_roles` is set.
+apps-proxy checks the roles against the `groups` claim of the ID token. A user in none of the
+groups gets 403. Without `allowed_roles`, any user the identity provider logs in may open the app.
 
 ### Stored shape
 
@@ -164,7 +157,7 @@ were checked against the UI, the config validator and apps-proxy, and the design
 - **Decrypt + rename:** `KBC::` ciphers are decrypted, then keys go snake_case → camelCase with the
   `#` prefix removed (`#client_secret` → `clientSecret`).
 - **Consumption:** apps-proxy reads `clientId`, `clientSecret`, `issuerUrl`, `logoutUrl`,
-  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list is an error**.
+  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list denies everyone**.
 - **Provider id:** shown only on the provider-selection page, which appears with 2+ providers. An
   OIDC app has one, so the id stays internal.
 - **Callback URL:** `<scheme>://<slug>-<appId>.<hostname>/_proxy/callback` — one per **app**, not
@@ -215,8 +208,7 @@ Both output models gain:
   login, which is otherwise indistinguishable from a misconfigured IdP.
 
 `change_summary` carries the human-readable next step, including the app's UI link (the links
-manager already produces it, and it is the page offered via URL elicitation) and, when
-`allowed_roles` was set, the ordering warning above.
+manager already produces it, and it is the page offered via URL elicitation).
 
 ### The slug stays fixed on OIDC apps
 
@@ -240,8 +232,7 @@ The docstrings document the full sequence:
 3. Update with `authentication_type='oidc'` and the `oidc` block → skeleton written; URL-capable
    clients are asked to open the app's configuration page.
 4. **Human opens the app's Authentication section in the UI, types the client secret, saves.**
-5. Only if using `allowed_roles`: a second `authentication_type='oidc'` update to reapply them.
-6. `deploy_data_app` — always last, so the published config version has the secret and the roles.
+5. `deploy_data_app` — always last, so the published config version has the secret.
 
 ## Resolution Strategy
 
@@ -325,8 +316,6 @@ would add a second place to update whenever the platform adds a field, with no v
 - OIDC support in kbagent and the ai-kit data app docs — follow-ups in their own repos, built on
   the shape this RFC defines.
 - `github` / `gitlab` / `jumpcloud` providers.
-- Exposing `allowed_roles` in the UI. Doing so would remove the round-trip footgun documented above
-  and is the natural follow-up if ČS actually uses roles.
 - Stack-level `enforcedAppsAuth`. Worth knowing while it stays out of scope: the platform
   uses the stack's enforced auth config *instead of* the app's own `app_proxy` block when set,
   rather than merging. On such a stack an agent can write a valid OIDC block and see it silently
@@ -346,7 +335,7 @@ adding parallel functions, per the project's testing conventions:
 | `oidc_callback_url` | Set on a `basic-auth` create and on every prod update, whatever the auth type; `None` for a python-js draft |
 | **`oidc` → `oidc` update with a stored `#client_secret`** | **Cipher preserved verbatim; other supplied fields overwritten** — the critical invariant |
 | `default` on an app with OIDC | `authorization` unchanged — explicit AI-1848 regression |
-| `allowed_roles` set | Written to the provider; `change_summary` carries the UI-round-trip warning |
+| `allowed_roles` set | Written to the provider; `change_summary` has no roles step |
 | Optional fields | Fresh skeleton: `logout_url` / `allowed_roles` keys absent, not null. Merge: omitted or `null` keeps the stored value; `logout_url=''` / `allowed_roles=[]` removes the key, and `[]` is never written |
 | Merge with a differently-named OIDC provider | Existing provider id `'oidc'` with a stored cipher: cipher kept, id becomes `'oidc-1'`, rule points at `'oidc-1'` |
 | Slug on an OIDC app | Rename of a never-deployed python-js app or of a Streamlit app keeps the slug and the callback URL; an explicit python-js `slug` moves it and `change_summary` says to re-register |
