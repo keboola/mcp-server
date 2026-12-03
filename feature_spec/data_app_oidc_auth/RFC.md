@@ -94,8 +94,9 @@ save, so any other id would be overwritten anyway.
 
 Omitted and `null` mean the same thing on purpose. LLM callers often send every optional field as
 `null`, so `null` must never delete a stored value. Removing a value takes an explicit empty value:
-`''` or `[]`. `[]` is never written to the config, because apps-proxy treats an empty `allowedRoles` as
-"deny everyone"; the key is removed instead.
+`''` or `[]`. `[]` is never written to the config, because apps-proxy rejects an empty `allowedRoles`
+(a provider config error today, a 403 for everyone after keboola/keboola-as-code#2710); the key is
+removed instead.
 
 Rejections, each with a message naming the fix:
 
@@ -110,10 +111,13 @@ Streamlit apps have no draft concept, so the draft check is python-js only.
 
 ### `allowed_roles` and the UI round trip
 
-The UI's OIDC form has an "Allowed Roles" field (AJDA-3866). It shows the stored `allowed_roles`
-and writes them back on save, so a UI save, including the mandatory secret save, keeps the roles
-the MCP wrote. The roles can be set in the same `authentication_type='oidc'` update as the other
-fields, before the secret is entered.
+The UI's Generic OIDC, Azure OIDC (Entra ID), Okta and Auth0 forms have an "Allowed Roles" field
+(AJDA-3866). They show the stored `allowed_roles` and write them back on save, so a UI save,
+including the mandatory secret save, keeps the roles the MCP wrote. The roles can be set in the
+same `authentication_type='oidc'` update as the other fields, before the secret is entered.
+
+The exception is a Google issuer: the UI picks the form by issuer URL, the Google form has no
+roles field, and its save drops them. Google sends no `groups` claim anyway, so roles never fit it.
 
 apps-proxy checks the roles against the `groups` claim of the ID token. A user in none of the
 groups gets 403. Without `allowed_roles`, any user the identity provider logs in may open the app.
@@ -157,7 +161,8 @@ were checked against the UI, the config validator and apps-proxy, and the design
 - **Decrypt + rename:** `KBC::` ciphers are decrypted, then keys go snake_case → camelCase with the
   `#` prefix removed (`#client_secret` → `clientSecret`).
 - **Consumption:** apps-proxy reads `clientId`, `clientSecret`, `issuerUrl`, `logoutUrl`,
-  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list denies everyone**.
+  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list is an error** (a 403 for everyone
+  after keboola/keboola-as-code#2710).
 - **Provider id:** shown only on the provider-selection page, which appears with 2+ providers. An
   OIDC app has one, so the id stays internal.
 - **Callback URL:** `<scheme>://<slug>-<appId>.<hostname>/_proxy/callback` — one per **app**, not
@@ -359,6 +364,8 @@ Manual verification on a dev stack, since neither unit tests nor CI can exercise
    configuration page. In its Authentication section confirm the form opens in OIDC mode with the
    preset preselected, `client_id` / `issuer_url` prefilled, and Save disabled until the secret is
    typed. Enter the secret and save.
+   If step 3 passed `allowed_roles`, confirm the form shows them and the saved provider still has
+   `allowed_roles`.
 5. `deploy_data_app`; confirm the browser is redirected to the IdP and login succeeds.
 6. Update with `allowed_roles` set to a role the test user lacks, then `deploy_data_app`; confirm
    login is refused. Add the role at the IdP; confirm login succeeds.
