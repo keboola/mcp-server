@@ -195,6 +195,7 @@ class OidcAuthConfig(BaseModel):
             'The identity provider groups that may open the app (the "Allowed Roles" field in the UI). '
             'The provider must put a `groups` claim in the ID token; a user in none of the groups gets 403. '
             'Entra ID sends group object IDs, not names, unless the app registration emits names. '
+            'Not for Google: it sends no `groups` claim. '
             'Without roles, any user the provider logs in may open the app. '
             'Omit it or pass null to keep the stored value. Pass an empty list to remove it.'
         ),
