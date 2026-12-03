@@ -95,7 +95,7 @@ save, so any other id would be overwritten anyway.
 Omitted and `null` mean the same thing on purpose. LLM callers often send every optional field as
 `null`, so `null` must never delete a stored value. Removing a value takes an explicit empty value:
 `''` or `[]`. `[]` is never written to the config, because apps-proxy rejects an empty `allowedRoles`
-(a provider config error today, a 403 for everyone after keboola/keboola-as-code#2710); the key is
+(a provider config error); the key is
 removed instead.
 
 Rejections, each with a message naming the fix:
@@ -167,8 +167,7 @@ were checked against the UI, the config validator and apps-proxy, and the design
 - **Decrypt + rename:** `KBC::` ciphers are decrypted, then keys go snake_case → camelCase with the
   `#` prefix removed (`#client_secret` → `clientSecret`).
 - **Consumption:** apps-proxy reads `clientId`, `clientSecret`, `issuerUrl`, `logoutUrl`,
-  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list is an error** (a 403 for everyone
-  after keboola/keboola-as-code#2710).
+  `allowedRoles`. A missing `allowedRoles` means no requirement; an **empty list is an error**.
 - **Provider id:** shown only on the provider-selection page, which appears with 2+ providers. An
   OIDC app has one, so the id stays internal.
 - **Callback URL:** `<scheme>://<slug>-<appId>.<hostname>/_proxy/callback` — one per **app**, not
