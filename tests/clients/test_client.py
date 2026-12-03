@@ -11,7 +11,11 @@ from httpx_retries import RetryTransport
 from pytest_mock import MockerFixture
 
 from keboola_mcp_server.clients import client as client_module
-from keboola_mcp_server.clients.auth_bridge import StorageTokenExchangeError, StorageTokenResolver
+from keboola_mcp_server.clients.auth_bridge import (
+    READ_ONLY_CREDENTIAL_REFUSED,
+    StorageTokenExchangeError,
+    StorageTokenResolver,
+)
 from keboola_mcp_server.clients.base import KeboolaServiceClient, RawKeboolaClient
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient, get_metadata_property
 from keboola_mcp_server.clients.storage import AsyncStorageClient
@@ -957,6 +961,45 @@ class TestKeboolaClientCreate:
         assert client.bearer_token == 'kbc_at_abc'
         assert client.legacy_storage_token == 'legacy-project-42-token'
         resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_abc', project_id=42)
+
+    @pytest.mark.asyncio
+    async def test_resolution_subject_is_bridged_while_the_token_stays_the_bearer(self) -> None:
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(return_value='legacy-project-42-token')
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_readonly',
+            project_id='42',
+            token_resolver=resolver,
+            resolution_subject='kbc_at_parent',
+            readonly=True,
+        )
+
+        assert client.bearer_token == 'kbc_at_readonly'
+        assert client.legacy_storage_token == 'legacy-project-42-token'
+        assert client.readonly is True
+        resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_parent', project_id=42)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('code', 'expected_readonly'),
+        [(READ_ONLY_CREDENTIAL_REFUSED, True), ('manage.authBridge.mintRefused', None), (None, None)],
+        ids=['read_only_refused', 'other_code', 'no_code'],
+    )
+    async def test_read_only_refusal_makes_the_client_read_only(self, code, expected_readonly) -> None:
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(side_effect=StorageTokenExchangeError('rejected', status_code=403, code=code))
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_pat_abc',
+            project_id='42',
+            token_resolver=resolver,
+        )
+
+        assert client.bearer_token == 'kbc_pat_abc'
+        assert client.readonly is expected_readonly
 
     @pytest.mark.asyncio
     async def test_programmatic_token_resolves_legacy_token_for_the_given_project(self) -> None:

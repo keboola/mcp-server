@@ -10,6 +10,7 @@ import httpx
 
 from keboola_mcp_server.clients.ai_service import AIServiceClient
 from keboola_mcp_server.clients.auth_bridge import (
+    READ_ONLY_CREDENTIAL_REFUSED,
     StorageTokenExchangeError,
     StorageTokenResolver,
     is_programmatic_token,
@@ -152,6 +153,7 @@ class KeboolaClient:
         headers: Mapping[str, Any] | None = None,
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
+        resolution_subject: str | None = None,
     ) -> 'KeboolaClient':
         """
         Builds a client from the credential a caller was handed, classifying it and -- when it is
@@ -180,6 +182,10 @@ class KeboolaClient:
         :param token_resolver: The auth-bridge resolver, or None to skip the exchange (a local/
             non-deployed server, or a request that must add no auth round-trips -- see
             `SessionStateMiddleware.on_request`'s `is_list`).
+        :param resolution_subject: The programmatic token sent to the auth-bridge in place of
+            `storage_token` when resolving the legacy Storage token. It lets a read-only credential
+            stay the Storage Bearer (so Connection enforces read-only itself) while the bridge only
+            ever sees a writable parent credential. Defaults to `storage_token`.
         """
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
@@ -193,15 +199,31 @@ class KeboolaClient:
         legacy_storage_token = storage_token
         if is_programmatic_token(storage_token):
             bearer_token = strip_bearer(storage_token)
-        if token_resolver is not None and project_id is not None and is_programmatic_token(bearer_token):
+        subject_token = resolution_subject or bearer_token
+        if token_resolver is not None and project_id is not None and is_programmatic_token(subject_token):
             try:
                 # int() stays INSIDE the try: project_id can come from the caller-supplied
                 # X-KBC-ProjectId header, and a non-numeric value must degrade to the warning
                 # below, not 500 the request.
                 legacy_storage_token = await token_resolver.resolve(
-                    subject_token=cast(str, bearer_token), project_id=int(project_id)
+                    subject_token=cast(str, subject_token), project_id=int(project_id)
                 )
-            except (StorageTokenExchangeError, OSError, ValueError) as e:
+            except StorageTokenExchangeError as e:
+                if e.code == READ_ONLY_CREDENTIAL_REFUSED:
+                    # The caller's own credential is read-only and the bridge does not resolve those:
+                    # keep the credential as the Storage Bearer and enforce read-only in this server.
+                    LOG.warning(
+                        f'The credential is read-only; the Storage token for project {project_id} is not resolved '
+                        'and this session is read-only. Queue, AI-service and sync-action calls are unavailable.'
+                    )
+                    readonly = True
+                else:
+                    LOG.warning(
+                        'Could not resolve a legacy Storage token for jobs-queue/AI-service/sync-actions '
+                        f'calls on project {project_id}; those calls will keep 401ing: {e}',
+                        exc_info=True,
+                    )
+            except (OSError, ValueError) as e:
                 # OSError/ValueError: the projected ServiceAccount JWT file is missing or empty.
                 LOG.warning(
                     'Could not resolve a legacy Storage token for jobs-queue/AI-service/sync-actions '

@@ -415,6 +415,40 @@ def test_unwrap_results_all_exceptions():
 class TestToolsFilteringMiddleware:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ('scope', 'tool_name', 'tool_read_only', 'refused'),
+        [
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'update_config', False, True),
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'get_tables', True, False),
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'set_project_scope', False, False),
+            (SessionScope(project_ids=[11], read_only=False, confirmed=True), 'update_config', False, False),
+        ],
+        ids=['write_refused', 'read_allowed', 'bootstrap_allowed', 'writable_scope_allowed'],
+    )
+    async def test_read_only_scope_refuses_write_tools(self, scope, tool_name, tool_read_only, refused) -> None:
+        tool = MagicMock()
+        tool.name = tool_name
+        tool.annotations = MagicMock(read_only_hint=True) if tool_read_only else None
+        ctx = MagicMock()
+        ctx.session = SimpleNamespace(state={SCOPE_KEY: scope})
+        ctx.fastmcp.get_tool = AsyncMock(return_value=tool)
+        context = SimpleNamespace(message=SimpleNamespace(name=tool_name), fastmcp_context=ctx)
+        middleware = ToolsFilteringMiddleware()
+        # Past the scope check the middleware needs a project; stop there so only the scope gate is exercised.
+        middleware.get_token_info = AsyncMock(side_effect=RuntimeError('past the scope gate'))
+        call_next = AsyncMock()
+
+        if refused:
+            with pytest.raises(ToolError, match='scoped read-only'):
+                await middleware.on_call_tool(context, call_next)
+        elif tool_name == 'set_project_scope':
+            await middleware.on_call_tool(context, call_next)
+            call_next.assert_awaited_once()
+        else:
+            with pytest.raises(RuntimeError, match='past the scope gate'):
+                await middleware.on_call_tool(context, call_next)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ('bearer_token', 'listed_branch_id', 'branch_detail', 'expect_filtered'),
         [
             (None, None, None, False),
@@ -2175,17 +2209,6 @@ class TestResolveLocalTokens:
             out_config, _out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_not_awaited()
         assert out_config.storage_token == 'kbc_at_live'
-
-    @pytest.mark.asyncio
-    async def test_read_only_scope_builds_the_active_client_on_the_parent_token(self, monkeypatch) -> None:
-        monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
-        config = Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_old')
-        scope = SessionScope(
-            project_ids=[11, 22], read_only=True, scoped_token='kbc_at_live', scoped_expires_at=time.time() + 3600
-        )
-        with patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')):
-            out_config, _out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
-        assert out_config.storage_token == 'kbc_at_parent'
 
     @pytest.mark.asyncio
     async def test_near_expiry_scoped_token_is_reminted(self, monkeypatch) -> None:

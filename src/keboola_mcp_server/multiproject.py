@@ -145,8 +145,11 @@ class MultiProjectMiddleware(fmw.Middleware):
         # bearer token -- the whole-stack kbc_at_/kbc_pat_ subject token. `.legacy_storage_token`
         # is the wrong property here: for a deployed, project-scoped session it may be the
         # *active* project's resolved legacy Storage token (see KeboolaClient.create), which must
-        # not be reused as the subject token for a *different* target project below.
-        base_token = scope.resolution_token(original_client.bearer_token if is_real_client else '')
+        # not be reused as the subject token for a *different* target project below. A read-only
+        # scope keeps its read-only token as the Bearer and resolves through this parent.
+        parent_token = original_client.bearer_token if is_real_client else ''
+        base_token = scope.storage_bearer(parent_token)
+        resolution_subject = scope.bridge_subject(parent_token)
         # The active client's own URL — the current request/session's, not the startup config's
         # (which can differ or be unset for streamable-HTTP setups that supply it per request).
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
@@ -166,6 +169,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     target,
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, target),
+                    resolution_subject=resolution_subject,
                 )
                 return await call_next(context)
             finally:
@@ -184,6 +188,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     project_id,
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, project_id),
+                    resolution_subject=resolution_subject,
                 )
                 # Isolate per-project failures: one project's error (e.g. Queue 401, a transient 5xx)
                 # must not discard the other projects' good results. Collect it and keep going, so the
@@ -284,7 +289,9 @@ class MultiProjectMiddleware(fmw.Middleware):
         is_real_client = isinstance(original_client, KeboolaClient)
         # See the identical fallback in on_call_tool above for why .bearer_token, not
         # .legacy_storage_token.
-        base_token = scope.resolution_token(original_client.bearer_token if is_real_client else '')
+        parent_token = original_client.bearer_token if is_real_client else ''
+        base_token = scope.storage_bearer(parent_token)
+        resolution_subject = scope.bridge_subject(parent_token)
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
         try:
             await self._swap_project(
@@ -295,6 +302,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 target,
                 scope.read_only,
                 self._pinned_workspace_id(scope, original_workspace, target),
+                resolution_subject=resolution_subject,
             )
             return await call_next(context)
         finally:
@@ -361,6 +369,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         project_id: int,
         read_only: bool,
         workspace_id: str | int | None = None,
+        resolution_subject: str | None = None,
     ) -> None:
         """Points the session state at `project_id` for the duration of one fanned-out tool call.
 
@@ -371,7 +380,9 @@ class MultiProjectMiddleware(fmw.Middleware):
         Note: rebuilt per call; caching across calls would need a store that survives the
         per-request state rebuild — add if provisioning latency shows up in practice.
         """
-        client = await cls.client_for_project(server_state, storage_api_url, base_token, project_id, read_only)
+        client = await cls.client_for_project(
+            server_state, storage_api_url, base_token, project_id, read_only, resolution_subject=resolution_subject
+        )
         state[KeboolaClient.STATE_KEY] = client
         state[WorkspaceManager.STATE_KEY] = await WorkspaceManager.create(
             client,
@@ -395,7 +406,12 @@ class MultiProjectMiddleware(fmw.Middleware):
 
     @staticmethod
     async def client_for_project(
-        server_state: ServerState, storage_api_url: str, token: str, project_id: int, read_only: bool
+        server_state: ServerState,
+        storage_api_url: str,
+        token: str,
+        project_id: int,
+        read_only: bool,
+        resolution_subject: str | None = None,
     ) -> KeboolaClient:
         # `storage_api_url` is the current request/session URL (e.g. the active `KeboolaClient`'s),
         # not `server_state.config.storage_api_url` — that's the startup/lifespan config, which can
@@ -414,6 +430,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 'X-KBC-ProjectId': str(project_id),
             },
             readonly=read_only or None,
+            resolution_subject=resolution_subject,
         )
 
     @staticmethod
