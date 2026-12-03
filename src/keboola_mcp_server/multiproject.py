@@ -146,7 +146,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         # is the wrong property here: for a deployed, project-scoped session it may be the
         # *active* project's resolved legacy Storage token (see KeboolaClient.create), which must
         # not be reused as the subject token for a *different* target project below.
-        base_token = scope.scoped_token or (original_client.bearer_token if is_real_client else '')
+        base_token = scope.resolution_token(original_client.bearer_token if is_real_client else '')
         # The active client's own URL — the current request/session's, not the startup config's
         # (which can differ or be unset for streamable-HTTP setups that supply it per request).
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
@@ -284,7 +284,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         is_real_client = isinstance(original_client, KeboolaClient)
         # See the identical fallback in on_call_tool above for why .bearer_token, not
         # .legacy_storage_token.
-        base_token = scope.scoped_token or (original_client.bearer_token if is_real_client else '')
+        base_token = scope.resolution_token(original_client.bearer_token if is_real_client else '')
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
         try:
             await self._swap_project(

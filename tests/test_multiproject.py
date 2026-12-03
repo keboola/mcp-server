@@ -438,6 +438,66 @@ class TestMultiProjectMiddleware:
         assert seen_tokens == ['kbc_at_whole_stack']
         assert result.content[0].text == 'updated'
 
+    @pytest.mark.parametrize(
+        ('tool_name', 'tool_read_only', 'arguments', 'expected_projects'),
+        [
+            ('get_tables', True, {}, [11, 22]),  # fan-out
+            ('get_tables', True, {'project_ids': [22]}, [22]),  # non-active project
+            ('update_config', False, {'project_id': '22'}, [22]),  # write on a non-active project
+        ],
+        ids=['fan_out_read', 'non_active_read', 'non_active_write'],
+    )
+    @pytest.mark.parametrize(
+        ('read_only', 'expected_token'),
+        [(True, 'kbc_at_whole_stack'), (False, 'kbc_at_scoped')],
+        ids=['read_only_scope_uses_parent', 'writable_scope_keeps_scoped_token'],
+    )
+    @pytest.mark.asyncio
+    async def test_read_only_scope_resolves_through_parent_token(
+        self, tool_name, tool_read_only, arguments, expected_projects, read_only, expected_token
+    ) -> None:
+        # A read-only scope must never hand its (read-only) scoped token to the per-project client --
+        # that token would be resolved through the auth bridge. The parent credential is used instead
+        # and the per-project client is built read-only.
+        scope = SessionScope(project_ids=[11, 22], read_only=read_only, scoped_token='kbc_at_scoped', confirmed=True)
+        context, state = self._ctx(scope, tool_name, read_only=tool_read_only, arguments=dict(arguments))
+        state[KeboolaClient.STATE_KEY] = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='legacy-project-11-token',
+            bearer_token='kbc_at_whole_stack',
+        )
+        seen: list = []
+
+        async def fake_client_for_project(_ss, _url, token, pid, ro):
+            seen.append((pid, token, ro))
+            return f'client-{pid}'
+
+        async def call_next(_):
+            return self._result('rows')
+
+        with (
+            patch.object(MultiProjectMiddleware, 'client_for_project', AsyncMock(side_effect=fake_client_for_project)),
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+        ):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        assert seen == [(pid, expected_token, read_only) for pid in expected_projects]
+
+    @pytest.mark.parametrize(('read_only', 'expected_readonly'), [(True, True), (False, None)])
+    @pytest.mark.asyncio
+    async def test_client_for_project_is_read_only_in_read_only_scope(self, read_only, expected_readonly) -> None:
+        server_state = ServerState(
+            config=Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_x'),
+            runtime_info=ServerRuntimeInfo(transport='stdio'),
+        )
+        with patch.object(KeboolaClient, 'create', AsyncMock(return_value='client')) as create:
+            await MultiProjectMiddleware.client_for_project(
+                server_state, 'https://connection.keboola.com', 'kbc_at_whole_stack', 22, read_only
+            )
+
+        assert create.await_args.kwargs['readonly'] is expected_readonly
+        assert create.await_args.kwargs['storage_token'] == 'kbc_at_whole_stack'
+
     @pytest.mark.asyncio
     async def test_query_data_targets_single_project_workspace(self) -> None:
         # query_data is no longer excluded: with the project_ids filter it runs once against that

@@ -1350,7 +1350,7 @@ class SessionStateMiddleware(fmw.Middleware):
                         # Don't break the session if re-minting fails; fall back to the parent token.
                         LOG.warning(f'Could not refresh the scoped token; using the parent token: {e}', exc_info=True)
                         scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
-                token = scope.scoped_token or parent
+                token = scope.resolution_token(parent)
 
         config = dataclasses.replace(config, storage_token=token, project_id=project_id)
         return config, scope

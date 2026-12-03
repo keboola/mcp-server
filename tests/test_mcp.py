@@ -2177,6 +2177,17 @@ class TestResolveLocalTokens:
         assert out_config.storage_token == 'kbc_at_live'
 
     @pytest.mark.asyncio
+    async def test_read_only_scope_builds_the_active_client_on_the_parent_token(self, monkeypatch) -> None:
+        monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
+        config = Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_old')
+        scope = SessionScope(
+            project_ids=[11, 22], read_only=True, scoped_token='kbc_at_live', scoped_expires_at=time.time() + 3600
+        )
+        with patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')):
+            out_config, _out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
+        assert out_config.storage_token == 'kbc_at_parent'
+
+    @pytest.mark.asyncio
     async def test_near_expiry_scoped_token_is_reminted(self, monkeypatch) -> None:
         monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
         config = Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_old')

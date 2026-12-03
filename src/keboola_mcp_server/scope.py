@@ -161,6 +161,17 @@ class SessionScope:
     def active_project_id(self) -> int | None:
         return self.project_ids[0] if self.project_ids else None
 
+    def resolution_token(self, parent_token: str) -> str:
+        """The token a per-project client is built on.
+
+        A read-only scope resolves every project through the writable parent credential and enforces
+        read-only in the server (the clients are built read-only), so a read-only scoped token is
+        never used to resolve a project's Storage token.
+        """
+        if self.read_only:
+            return parent_token
+        return self.scoped_token or parent_token
+
     @property
     def is_near_expiry(self) -> bool:
         if self.scoped_expires_at is None:
