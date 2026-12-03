@@ -119,8 +119,11 @@ same `authentication_type='oidc'` update as the other fields, before the secret 
 The exception is a Google issuer: the UI picks the form by issuer URL, the Google form has no
 roles field, and its save drops them. Google sends no `groups` claim anyway, so roles never fit it.
 
-apps-proxy checks the roles against the `groups` claim of the ID token. A user in none of the
-groups gets 403. Without `allowed_roles`, any user the identity provider logs in may open the app.
+apps-proxy checks the roles against the `groups` claim, read from the ID token and then from
+`userinfo`. A user in none of the groups gets 403. Without `allowed_roles` (key absent), any user
+the identity provider logs in may open the app. Auth0 cannot send `groups` (a restricted claim,
+AJDA-3928), so roles deny every Auth0 user. The public page [Limit sign-in to groups](https://help.keboola.com/data-apps/authentication/#limit-sign-in-to-groups-allowed-roles) is
+the reference for per-provider setup.
 
 ### Stored shape
 
