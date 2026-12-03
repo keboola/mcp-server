@@ -161,6 +161,22 @@ class SessionScope:
     def active_project_id(self) -> int | None:
         return self.project_ids[0] if self.project_ids else None
 
+    def storage_bearer(self, parent_token: str) -> str:
+        """The Bearer a per-project client sends to Storage and the other Connection services.
+
+        The scoped token when there is one (a read-only scope's token is read-only, so Connection
+        enforces it too), otherwise the parent.
+        """
+        return self.scoped_token or parent_token
+
+    def bridge_subject(self, parent_token: str) -> str | None:
+        """The credential the auth-bridge resolves a project's Storage token from, or None to use the Bearer.
+
+        A read-only scope resolves through the writable parent: the bridge never receives a
+        read-only credential, and read-only is enforced by the read-only clients of this server.
+        """
+        return parent_token if self.read_only else None
+
     @property
     def is_near_expiry(self) -> bool:
         if self.scoped_expires_at is None:

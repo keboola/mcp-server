@@ -652,7 +652,10 @@ async def set_project_scope(
     ] = None,
     read_only: Annotated[
         bool,
-        Field(description='If true, mint a read-only scoped token (no write operations in any scoped project).'),
+        Field(
+            description='If true, the session is read-only: write tools are refused in every scoped project '
+            '(enforced by this server, and by Connection through a read-only scoped token).'
+        ),
     ] = False,
 ) -> ProjectScope:
     """
@@ -737,10 +740,9 @@ async def set_project_scope(
         else 'The server does not remember this scope between calls -- pass "scope_token" as an argument on '
         'every subsequent tool call in this conversation.'
     )
-    # Read-only is always enforced locally (this server blocks write operations regardless of
-    # scoped_token) -- but only backed by Connection itself when a real scoped_token exists. The
-    # exchange-failure fallback above has none, so say so explicitly rather than implying the same
-    # server-side guarantee the success path gets.
+    # Read-only is always enforced by this server (its clients refuse write operations regardless of
+    # scoped_token) -- and additionally by Connection when a real read-only scoped_token exists. The
+    # exchange-failure fallback above has none, so say so explicitly.
     read_only_note = (
         ' (enforced by this server only -- the scoped-token exchange was unavailable, so Connection '
         'itself does not additionally restrict this token.)'

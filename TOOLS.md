@@ -4819,7 +4819,7 @@ which persist the confirmed scope server-side instead -- `scope_token` is null t
     },
     "read_only": {
       "default": false,
-      "description": "If true, mint a read-only scoped token (no write operations in any scoped project).",
+      "description": "If true, the session is read-only: write tools are refused in every scoped project (enforced by this server, and by Connection through a read-only scoped token).",
       "type": "boolean"
     }
   },
