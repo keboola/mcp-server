@@ -55,6 +55,7 @@ current production version with the chosen content.
 - [create_oauth_url](#create_oauth_url): Generates an OAuth authorization URL for a Keboola component configuration.
 
 ### Other Tools
+- [change_data_app_git_repository](#change_data_app_git_repository): Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
 - [create_python_js_data_app_draft](#create_python_js_data_app_draft): Creates a draft of a python-js data app: its own workload on its own host, serving `git_branch`.
 - [create_python_js_data_app_git_credential](#create_python_js_data_app_git_credential): Mints an HTTPS token for the git repo of a python-js **prod** data app.
 - [delete_python_js_data_app_draft](#delete_python_js_data_app_draft): Deletes a draft of a python-js data app.
@@ -2173,6 +2174,158 @@ Example 4 - Update storage mappings:
 ---
 
 # Other Tools
+<a name="change_data_app_git_repository"></a>
+## change_data_app_git_repository
+**Annotations**: `destructive, idempotent, open-world`
+
+**Tags**: `data-apps`
+
+**Description**:
+
+Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
+
+- Managed to external, external to managed, or external to another external repository, with a check
+  that the target repository and branch can be read.
+- **It does not copy code and does not deploy.** To leave a managed repository, copy the code first: push
+  the app's code to the (existing) target repository, then call this tool, then `deploy_data_app`. Going
+  back to "managed" gives a new empty repository: push the code with a token from
+  `create_python_js_data_app_git_credential`, then deploy.
+- **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
+- Credentials on the old managed repository are revoked after a switch away from it.
+- Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
+  it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
+- Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
+
+
+**Input JSON Schema**:
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "configuration_id": {
+      "description": "Storage configuration ID of the **prod** data app.",
+      "type": "string"
+    },
+    "target": {
+      "description": "\"external\": deploy from the customer repository `repository`. \"managed\": deploy from the app's Keboola-managed repository (a new empty one when the app has none; it never takes back a repository the app left).",
+      "enum": [
+        "managed",
+        "external"
+      ],
+      "type": "string"
+    },
+    "repository": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Required with target \"external\": the HTTP(S) or SSH URL of the repository, without credentials. None keeps the stored one."
+    },
+    "branch": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The branch to deploy; it must exist in the repository. None keeps the stored branch."
+    },
+    "auth_type": {
+      "anyOf": [
+        {
+          "enum": [
+            "organization",
+            "password",
+            "ssh_key",
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "How the platform reads the external repository. \"organization\": the Keboola organization's GitHub connection (HTTPS GitHub URL). \"password\": `username` + `password` (HTTPS URL). \"ssh_key\": `ssh_key` (SSH URL). \"none\": a public repository (HTTPS URL). None keeps the stored credentials; allowed only when `repository` is the stored one."
+    },
+    "entrypoint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Streamlit apps only: the entrypoint file in the repository. None keeps the stored one."
+    },
+    "username": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "password": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only: a token or password the user gave you."
+    },
+    "ssh_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"ssh_key\" only: the OpenSSH private key the user gave you."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target Keboola project id for this write. Required when the session is scoped to 2+ projects; optional (defaults to the single scoped project) otherwise."
+    }
+  },
+  "required": [
+    "configuration_id",
+    "target"
+  ],
+  "type": "object"
+}
+```
+
+---
 <a name="create_python_js_data_app_draft"></a>
 ## create_python_js_data_app_draft
 **Annotations**: 
@@ -2565,10 +2718,14 @@ Creates or updates a python-js data app.
 - Preview changes in a draft (`create_python_js_data_app_draft`) on a branch; merge an approved branch
   into `main`, then `deploy_data_app` serves it.
 - Update (`configuration_id`) changes name, description, auth, auto-suspend, storage, Storage access,
-  image, slug, and an external-git app's branch; code changes go through git. A legacy draft
-  (`isDraft=true`) can be updated but is no longer created.
+  image and slug; code changes go through git. A legacy draft (`isDraft=true`) can be updated but is no
+  longer created.
+- **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
+  the platform's git-repo change, never an edit of the config's Git section: here with `branch`, or
+  `git_repository` + `git_auth='organization'`; `change_data_app_git_repository` also takes the other auth
+  types, the managed target and the Streamlit entrypoint. It does not copy code and does not deploy.
 - **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
-  app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
+  app from the customer's repo (on update: rebind an existing app). Code goes there through the user's own GitHub access; such an app has no
   managed repo, no git credential, no drafts and deploys in production mode only.
 - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
   identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
@@ -2670,7 +2827,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update without it: repoints an external-git app (a legacy draft or an app on an external repository); rejected for a Keboola-managed repo. Redeploy to serve it."
+      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update it changes the branch through the platform's git-repo change, like `change_data_app_git_repository`. Redeploy to serve it."
     },
     "git_repository": {
       "anyOf": [
@@ -2682,7 +2839,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds an app already on an external repository; rejected for a managed-repo app."
+      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds the app through the platform's git-repo change (the target is checked); for any other auth use `change_data_app_git_repository`."
     },
     "git_auth": {
       "anyOf": [
