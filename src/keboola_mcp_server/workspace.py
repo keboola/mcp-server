@@ -956,7 +956,7 @@ class WorkspaceManager:
                 async_run=True,
                 read_only_storage_access=True,
             )
-        except Exception:
+        except Exception as e:
             try:
                 await provisioning_client.configuration_delete(component_id, config_id)
             except Exception as cleanup_err:
@@ -965,6 +965,19 @@ class WorkspaceManager:
                     f'after workspace creation failure: {cleanup_err}',
                     exc_info=True,
                 )
+            if (
+                isinstance(e, HTTPStatusError)
+                and e.response.status_code == 403
+                and not token_info.get('admin')
+                and not token_info.get('canManageBuckets')
+            ):
+                # A workspace without read-only access cannot read any Storage table, so there is no useful fallback.
+                raise InvalidArgumentError(
+                    'SQL tools are not available for this Storage API token: the MCP workspace reads the whole '
+                    'Storage, and a token without admin rights and without the "canManageBuckets" permission '
+                    'cannot create a workspace with read-only Storage access. Use an admin token or a token '
+                    'with the "canManageBuckets" permission.'
+                ) from e
             raise
 
         assert 'id' in resp, f'Expected job ID in response: {resp}'
