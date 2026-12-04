@@ -54,7 +54,7 @@ from keboola_mcp_server.tools.data_apps import (
     _resolve_app_image,
     _update_existing_data_app_config,
     _uses_basic_authentication,
-    change_python_js_data_app_git_repository,
+    change_data_app_git_repository,
     create_python_js_data_app_draft,
     deploy_data_app,
     get_data_apps,
@@ -2450,7 +2450,7 @@ async def test_modify_python_js_data_app_update_branch_rejected_on_managed_repo_
     )
     keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
 
-    with pytest.raises(ValueError, match='change_python_js_data_app_git_repository'):
+    with pytest.raises(ValueError, match='change_data_app_git_repository'):
         await modify_python_js_data_app(
             ctx=mcp_context_client,
             name='',
@@ -4868,7 +4868,7 @@ async def test_modify_python_js_data_app_update_rebinds_to_organization_repo(
     [
         pytest.param(
             _make_external_git_data_app(is_managed_git_repo=True),
-            'change_python_js_data_app_git_repository',
+            'change_data_app_git_repository',
             id='managed_repo',
         ),
         pytest.param(_make_external_git_data_app(is_managed_git_repo=None), 'could not determine', id='unknown'),
@@ -5499,7 +5499,7 @@ async def test_draft_tools_refuse_a_draft_id_that_is_not_one(
     keboola_client.data_science_client.create_draft_preview_link.assert_not_called()
 
 
-# ===== Tests for change_python_js_data_app_git_repository =====
+# ===== Tests for change_data_app_git_repository =====
 
 
 def _git_change_error(status: int, body: dict) -> httpx.HTTPStatusError:
@@ -5597,7 +5597,7 @@ def git_change_setup(mocker, mcp_context_client: Context):
     ],
 )
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_sends_the_change_and_never_echoes_secrets(
+async def test_change_data_app_git_repository_sends_the_change_and_never_echoes_secrets(
     git_change_setup, mcp_context_client: Context, kwargs: dict, expected_call: dict
 ) -> None:
     git_change_setup.change_app_git_repository.return_value = GitRepositoryChangeResponse(
@@ -5608,11 +5608,11 @@ async def test_change_python_js_data_app_git_repository_sends_the_change_and_nev
         config_version='5',
     )
 
-    result = await change_python_js_data_app_git_repository(
+    result = await change_data_app_git_repository(
         ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs
     )
 
-    git_change_setup.change_app_git_repository.assert_awaited_once_with('app-pyjs-1', **expected_call)
+    git_change_setup.change_app_git_repository.assert_awaited_once_with('app-pyjs-1', entrypoint=None, **expected_call)
     assert isinstance(result, ChangedGitRepositoryOutput)
     assert result.response == 'changed'
     assert result.config_version == '5'
@@ -5623,12 +5623,12 @@ async def test_change_python_js_data_app_git_repository_sends_the_change_and_nev
 
 
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_reports_nothing_changed_on_204(
+async def test_change_data_app_git_repository_reports_nothing_changed_on_204(
     git_change_setup, mcp_context_client: Context
 ) -> None:
     git_change_setup.change_app_git_repository.return_value = None
 
-    result = await change_python_js_data_app_git_repository(
+    result = await change_data_app_git_repository(
         ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed'
     )
 
@@ -5683,11 +5683,11 @@ async def test_change_python_js_data_app_git_repository_reports_nothing_changed_
     ],
 )
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_rejects_bad_arguments_before_any_call(
+async def test_change_data_app_git_repository_rejects_bad_arguments_before_any_call(
     git_change_setup, mcp_context_client: Context, kwargs: dict, error_match: str
 ) -> None:
     with pytest.raises(ValueError, match=error_match) as excinfo:
-        await change_python_js_data_app_git_repository(
+        await change_data_app_git_repository(
             ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs
         )
 
@@ -5697,7 +5697,7 @@ async def test_change_python_js_data_app_git_repository_rejects_bad_arguments_be
 
 
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_rejects_a_draft(
+async def test_change_data_app_git_repository_rejects_a_draft(
     mocker, git_change_setup, mcp_context_client: Context
 ) -> None:
     draft = _make_python_js_draft_data_app(
@@ -5706,35 +5706,88 @@ async def test_change_python_js_data_app_git_repository_rejects_a_draft(
     mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=draft))
 
     with pytest.raises(ValueError, match='is a draft.*cfg-prod-1'):
-        await change_python_js_data_app_git_repository(
+        await change_data_app_git_repository(
             ctx=mcp_context_client, configuration_id='cfg-draft-1', target='managed'
         )
 
     git_change_setup.change_app_git_repository.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_rejects_streamlit(
-    mocker, git_change_setup, mcp_context_client: Context
-) -> None:
-    app = DataApp(
-        name='st',
+def _git_change_app(app_type: str) -> DataApp:
+    return DataApp(
+        name='app',
         component_id=DATA_APP_COMPONENT_ID,
-        configuration_id='cfg-st',
-        data_app_id='app-st',
+        configuration_id='cfg-1',
+        data_app_id='app-1',
         project_id='p',
         branch_id='b',
         config_version='1',
-        type='streamlit',
-        configuration={'parameters': {'id': 'app-st'}},
+        type=app_type,
+        configuration={'parameters': {'id': 'app-1'}},
         state='running',
     )
-    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=app))
 
-    with pytest.raises(ValueError, match='only supports python-js'):
-        await change_python_js_data_app_git_repository(
-            ctx=mcp_context_client, configuration_id='cfg-st', target='managed'
+
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_passes_entrypoint_for_streamlit(
+    mocker, git_change_setup, mcp_context_client: Context
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_git_change_app('streamlit')),
+    )
+    git_change_setup.change_app_git_repository.return_value = GitRepositoryChangeResponse(
+        https_url='https://github.com/acme/st', is_managed_git_repo=False, branch='main', config_version='3'
+    )
+
+    result = await change_data_app_git_repository(
+        ctx=mcp_context_client,
+        configuration_id='cfg-1',
+        target='external',
+        repository='https://github.com/acme/st',
+        auth_type='none',
+        entrypoint='app/main.py',
+    )
+
+    git_change_setup.change_app_git_repository.assert_awaited_once_with(
+        'app-1',
+        target='external',
+        repository='https://github.com/acme/st',
+        branch=None,
+        entrypoint='app/main.py',
+        auth={'type': 'none'},
+    )
+    assert result.response == 'changed'
+
+
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_refuses_entrypoint_for_python_js(
+    mocker, git_change_setup, mcp_context_client: Context
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_git_change_app('python-js')),
+    )
+
+    with pytest.raises(ValueError, match='entrypoint.*Streamlit'):
+        await change_data_app_git_repository(
+            ctx=mcp_context_client, configuration_id='cfg-1', target='managed', entrypoint='main.py'
         )
+
+    git_change_setup.change_app_git_repository.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_rejects_unknown_app_type(
+    mocker, git_change_setup, mcp_context_client: Context
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_git_change_app('other')),
+    )
+
+    with pytest.raises(ValueError, match='python-js or streamlit'):
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-1', target='managed')
 
 
 @pytest.mark.parametrize(
@@ -5753,7 +5806,7 @@ async def test_change_python_js_data_app_git_repository_rejects_streamlit(
     ],
 )
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_explains_each_conflict(
+async def test_change_data_app_git_repository_explains_each_conflict(
     git_change_setup, mcp_context_client: Context, body: dict, message_part: str
 ) -> None:
     git_change_setup.change_app_git_repository.side_effect = _git_change_error(409, body)
@@ -5762,7 +5815,7 @@ async def test_change_python_js_data_app_git_repository_explains_each_conflict(
     ]
 
     with pytest.raises(ValueError, match=message_part) as excinfo:
-        await change_python_js_data_app_git_repository(
+        await change_data_app_git_repository(
             ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed'
         )
 
@@ -5772,14 +5825,14 @@ async def test_change_python_js_data_app_git_repository_explains_each_conflict(
 
 
 @pytest.mark.asyncio
-async def test_change_python_js_data_app_git_repository_passes_other_api_errors_through(
+async def test_change_data_app_git_repository_passes_other_api_errors_through(
     git_change_setup, mcp_context_client: Context
 ) -> None:
     error = _git_change_error(403, {'error': 'Admin token required'})
     git_change_setup.change_app_git_repository.side_effect = error
 
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
-        await change_python_js_data_app_git_repository(
+        await change_data_app_git_repository(
             ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed'
         )
 

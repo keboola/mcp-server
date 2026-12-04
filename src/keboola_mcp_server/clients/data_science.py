@@ -808,6 +808,7 @@ class DataScienceClient(KeboolaServiceClient):
         target: Literal['managed', 'external'],
         repository: str | None = None,
         branch: str | None = None,
+        entrypoint: str | None = None,
         auth: dict[str, str] | None = None,
     ) -> GitRepositoryChangeResponse | None:
         """
@@ -820,6 +821,7 @@ class DataScienceClient(KeboolaServiceClient):
         :param target: 'managed' or 'external'
         :param repository: The repository URL, for 'external'
         :param branch: The branch to deploy from
+        :param entrypoint: The entrypoint file, Streamlit apps only
         :param auth: `{'type': 'organization' | 'password' | 'sshKey' | 'none', ...}`
         :return: The repository the app uses now, or None when nothing had to change (204).
         """
@@ -828,6 +830,8 @@ class DataScienceClient(KeboolaServiceClient):
             data['repository'] = repository
         if branch is not None:
             data['branch'] = branch
+        if entrypoint is not None:
+            data['entrypoint'] = entrypoint
         if auth is not None:
             data['auth'] = auth
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)

@@ -76,7 +76,7 @@ def add_data_app_tools(mcp: FastMCP) -> None:
     )
     mcp.add_tool(
         FunctionTool.from_function(
-            change_python_js_data_app_git_repository,
+            change_data_app_git_repository,
             tags={DATA_APP_TOOLS_TAG},
             annotations=ToolAnnotations(
                 readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
@@ -739,7 +739,7 @@ class ModifiedPythonJsDataAppOutput(BaseModel):
 
 
 class ChangedGitRepositoryOutput(BaseModel):
-    """Output for `change_python_js_data_app_git_repository`. Holds no secret."""
+    """Output for `change_data_app_git_repository`. Holds no secret."""
 
     response: str = Field(description='"changed", or "unchanged" when the app already used what was asked for.')
     configuration_id: str = Field(description='The Storage configuration ID of the python-js data app.')
@@ -1313,7 +1313,7 @@ async def modify_python_js_data_app(
             description=(
                 'Git branch the app deploys. With `git_repository`: the branch of that repository (default '
                 '`main`). On update without it: repoints an external-git app (a legacy draft or an app on an '
-                "external repository); for a Keboola-managed repo use `change_python_js_data_app_git_repository`. Redeploy "
+                "external repository); for a Keboola-managed repo use `change_data_app_git_repository`. Redeploy "
                 'to serve it.'
             ),
         ),
@@ -1325,7 +1325,7 @@ async def modify_python_js_data_app(
                 "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a "
                 '`*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. '
                 'On update it rebinds an app already on an external repository; to move a managed-repo app use '
-                '`change_python_js_data_app_git_repository`.'
+                '`change_data_app_git_repository`.'
             ),
         ),
     ] = None,
@@ -1821,9 +1821,9 @@ GitChangeAuthType = Literal['organization', 'password', 'ssh_key', 'none']
 
 
 @tool_errors()
-async def change_python_js_data_app_git_repository(
+async def change_data_app_git_repository(
     ctx: Context,
-    configuration_id: Annotated[str, Field(description='Storage configuration ID of the python-js **prod** data app.')],
+    configuration_id: Annotated[str, Field(description='Storage configuration ID of the **prod** data app.')],
     target: Annotated[
         Literal['managed', 'external'],
         Field(
@@ -1858,6 +1858,10 @@ async def change_python_js_data_app_git_repository(
             ),
         ),
     ] = None,
+    entrypoint: Annotated[
+        str | None,
+        Field(description='Streamlit apps only: the entrypoint file in the repository. None keeps the stored one.'),
+    ] = None,
     username: Annotated[str | None, Field(description='With auth_type "password" only.')] = None,
     password: Annotated[
         str | None, Field(description='With auth_type "password" only: a token or password the user gave you.')
@@ -1867,7 +1871,7 @@ async def change_python_js_data_app_git_repository(
     ] = None,
     project_id: ProjectIdArg = None,
 ) -> ChangedGitRepositoryOutput:
-    """Switches the git repository a python-js **prod** data app deploys from.
+    """Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
 
     - Managed to external, external to managed, or external to another external repository, with a check
       that the target repository and branch can be read.
@@ -1879,7 +1883,7 @@ async def change_python_js_data_app_git_repository(
     - Credentials on the old managed repository are revoked after a switch away from it.
     - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
       it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
-    - Streamlit apps and drafts are rejected.
+    - Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
     """
     _validate_git_change_args(target, repository, auth_type, username, password, ssh_key)
 
@@ -1887,10 +1891,14 @@ async def change_python_js_data_app_git_repository(
     links_manager = await ProjectLinksManager.from_client(client)
 
     data_app = await _fetch_data_app(client, configuration_id=configuration_id)
-    if data_app.type != 'python-js':
+    if data_app.type not in ('python-js', 'streamlit'):
         raise ValueError(
-            f'change_python_js_data_app_git_repository only supports python-js data apps, but configuration '
+            f'change_data_app_git_repository supports python-js or streamlit data apps, but configuration '
             f'"{configuration_id}" is type "{data_app.type}".'
+        )
+    if entrypoint is not None and data_app.type != 'streamlit':
+        raise ValueError(
+            f'entrypoint is for Streamlit apps only; configuration "{configuration_id}" is a {data_app.type} app.'
         )
     if _is_draft_config(data_app.configuration):
         parent = _data_app_block(data_app.configuration).get('parentConfigurationId')
@@ -1907,6 +1915,7 @@ async def change_python_js_data_app_git_repository(
             target=target,
             repository=repository if target == 'external' else None,
             branch=branch,
+            entrypoint=entrypoint,
             auth=auth,
         )
     except httpx.HTTPStatusError as e:
@@ -1950,7 +1959,7 @@ def _validate_git_change_args(
     password: str | None,
     ssh_key: str | None,
 ) -> None:
-    """Check the arguments of `change_python_js_data_app_git_repository`; messages never carry a secret."""
+    """Check the arguments of `change_data_app_git_repository`; messages never carry a secret."""
     if target == 'managed':
         if any(value is not None for value in (repository, auth_type, username, password, ssh_key)):
             raise ValueError(
@@ -1988,8 +1997,8 @@ def _git_change_next_steps(result: GitRepositoryChangeResponse) -> str:
     if result.is_managed_git_repo:
         where = (
             'The app now uses its Keboola-managed repository. It is new and empty unless it already held code: push '
-            'the code with a token from create_python_js_data_app_git_credential (the first push creates the '
-            'branch).'
+            'the code (python-js apps: with a token from create_python_js_data_app_git_credential; the first push '
+            'creates the branch).'
         )
     else:
         where = (
@@ -3318,7 +3327,7 @@ def _validate_branch_update(branch: str, data_app: 'DataApp', configuration_id: 
             f'Cannot change branch on configuration "{configuration_id}": it runs on a Keboola-managed git '
             'repo. This tool repoints only external-git apps (a draft, or an app bound to an external '
             'repository). Change the branch of a managed-repo app with '
-            'change_python_js_data_app_git_repository(target="managed", branch=...).'
+            'change_data_app_git_repository(target="managed", branch=...).'
         )
     return _normalize_branch_name(branch)
 
@@ -3335,7 +3344,7 @@ def _validate_git_repository_args(git_repository: str | None, git_auth: GitAuthT
 def _validate_git_rebind(data_app: 'DataApp', configuration_id: str) -> None:
     """Allow a `git_repository` rebind only for a prod app that is already bound to an external repository.
 
-    An app on a Keboola-managed repo moves with `change_python_js_data_app_git_repository`, which checks the
+    An app on a Keboola-managed repo moves with `change_data_app_git_repository`, which checks the
     target repository; this tool writes the config without that check.
     """
     if _is_draft_config(data_app.configuration):
@@ -3352,7 +3361,7 @@ def _validate_git_rebind(data_app: 'DataApp', configuration_id: str) -> None:
     if data_app.is_managed_git_repo:
         raise ValueError(
             f'Cannot set git_repository on configuration "{configuration_id}": it runs on a Keboola-managed git '
-            'repo. Switch it with change_python_js_data_app_git_repository(target="external", repository=..., '
+            'repo. Switch it with change_data_app_git_repository(target="external", repository=..., '
             'auth_type=...): it does not copy code, so push the code to the target repository first, and deploy '
             'afterwards.'
         )

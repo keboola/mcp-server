@@ -1,4 +1,4 @@
-# RFC: `change_python_js_data_app_git_repository` — switch a data app's Git repository
+# RFC: `change_data_app_git_repository` — switch a data app's Git repository
 
 Linear: [AJDA-3942](https://linear.app/keboola/issue/AJDA-3942/mcp-server-support-git-repochange-for-data-apps)
 
@@ -12,11 +12,12 @@ The platform can now switch the repository in place.
 
 ## Required Behavior
 
-New tool `change_python_js_data_app_git_repository`, data-apps tag, main branch only.
+New tool `change_data_app_git_repository`, data-apps tag, main branch only.
 
 | Parameter | Meaning |
 | --- | --- |
-| `configuration_id` | prod python-js app (drafts and Streamlit apps are rejected) |
+| `configuration_id` | prod python-js or Streamlit app (legacy drafts are rejected) |
+| `entrypoint` | Streamlit only; refused early for python-js (the API answers 400); omitted keeps the stored one |
 | `target` | `external` or `managed` |
 | `repository` | required with `external`; URL without credentials |
 | `branch` | omitted keeps the stored branch |
@@ -48,11 +49,10 @@ New tool `change_python_js_data_app_git_repository`, data-apps tag, main branch 
 
 ## Scope
 
-In: the tool, the `appBusy` repeat, docs. Out: copying code, deploying, `entrypoint` (the API takes it for Streamlit
-apps only), listing credentials of the old repository.
+In: the tool, the `appBusy` repeat, docs. Out: copying code, deploying, listing credentials of the old repository.
 
 ## Testing / Verification
 
 Unit tests with mocks: client request body and `204`; tool arguments for every `auth_type`; secrets absent from output
-and errors; each `409` reason; draft and Streamlit rejection; `appBusy` repeat count, `retry=False`, other `409`.
+and errors; each `409` reason; draft rejection; `entrypoint` for Streamlit and its refusal for python-js; `appBusy` repeat count, `retry=False`, other `409`.
 The endpoint may not be live on every stack yet; no live test is part of this change.
