@@ -318,6 +318,13 @@ async def test_create_app_git_access_token_posts_read_write_and_parses_the_token
             id='managed_omits_unset_fields',
         ),
         pytest.param({'target': 'managed'}, {'target': 'managed'}, {}, None, id='nothing_changed'),
+        pytest.param(
+            {'target': 'managed', 'entrypoint': 'app/main.py'},
+            {'target': 'managed', 'entrypoint': 'app/main.py'},
+            {},
+            None,
+            id='entrypoint',
+        ),
     ],
 )
 @pytest.mark.asyncio

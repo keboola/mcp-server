@@ -55,7 +55,7 @@ current production version with the chosen content.
 - [create_oauth_url](#create_oauth_url): Generates an OAuth authorization URL for a Keboola component configuration.
 
 ### Other Tools
-- [change_python_js_data_app_git_repository](#change_python_js_data_app_git_repository): Switches the git repository a python-js **prod** data app deploys from.
+- [change_data_app_git_repository](#change_data_app_git_repository): Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
 - [create_python_js_data_app_draft](#create_python_js_data_app_draft): Creates a draft of a python-js data app: its own workload on its own host, serving `git_branch`.
 - [create_python_js_data_app_git_credential](#create_python_js_data_app_git_credential): Mints an HTTPS token for the git repo of a python-js **prod** data app.
 - [delete_python_js_data_app_draft](#delete_python_js_data_app_draft): Deletes a draft of a python-js data app.
@@ -2208,15 +2208,15 @@ existing input and output mapping unchanged and only add the layout keys to the 
 ---
 
 # Other Tools
-<a name="change_python_js_data_app_git_repository"></a>
-## change_python_js_data_app_git_repository
+<a name="change_data_app_git_repository"></a>
+## change_data_app_git_repository
 **Annotations**: `destructive, idempotent, open-world`
 
 **Tags**: `data-apps`
 
 **Description**:
 
-Switches the git repository a python-js **prod** data app deploys from.
+Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
 
 - Managed to external, external to managed, or external to another external repository, with a check
   that the target repository and branch can be read.
@@ -2228,7 +2228,7 @@ Switches the git repository a python-js **prod** data app deploys from.
 - Credentials on the old managed repository are revoked after a switch away from it.
 - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
   it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
-- Streamlit apps and drafts are rejected.
+- Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
 
 
 **Input JSON Schema**:
@@ -2237,7 +2237,7 @@ Switches the git repository a python-js **prod** data app deploys from.
   "additionalProperties": false,
   "properties": {
     "configuration_id": {
-      "description": "Storage configuration ID of the python-js **prod** data app.",
+      "description": "Storage configuration ID of the **prod** data app.",
       "type": "string"
     },
     "target": {
@@ -2289,6 +2289,18 @@ Switches the git repository a python-js **prod** data app deploys from.
       ],
       "default": null,
       "description": "How the platform reads the external repository. \"organization\": the Keboola organization's GitHub connection (HTTPS GitHub URL). \"password\": `username` + `password` (HTTPS URL). \"ssh_key\": `ssh_key` (SSH URL). \"none\": a public repository (HTTPS URL). None keeps the stored credentials; allowed only when `repository` is the stored one."
+    },
+    "entrypoint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Streamlit apps only: the entrypoint file in the repository. None keeps the stored one."
     },
     "username": {
       "anyOf": [
@@ -2845,7 +2857,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update without it: repoints an external-git app (a legacy draft or an app on an external repository); for a Keboola-managed repo use `change_python_js_data_app_git_repository`. Redeploy to serve it."
+      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update without it: repoints an external-git app (a legacy draft or an app on an external repository); for a Keboola-managed repo use `change_data_app_git_repository`. Redeploy to serve it."
     },
     "git_repository": {
       "anyOf": [
@@ -2857,7 +2869,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds an app already on an external repository; to move a managed-repo app use `change_python_js_data_app_git_repository`."
+      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds an app already on an external repository; to move a managed-repo app use `change_data_app_git_repository`."
     },
     "git_auth": {
       "anyOf": [
