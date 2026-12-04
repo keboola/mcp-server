@@ -282,7 +282,10 @@ def test_build_authorization(authentication_type, oidc, existing, expected_provi
     [
         (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['b']), None),
         (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com'), _stored(_STORED_OIDC_ROLES)),
-        (OidcAuthConfig(client_id='c', issuer_url='https://sso.example.com/google.com', allowed_roles=['b']), None),
+        (
+            OidcAuthConfig(client_id='c', issuer_url='https://sso.example.com/google.com/oidc', allowed_roles=['b']),
+            None,
+        ),
     ],
     ids=['new-roles', 'stored-roles', 'google-com-anywhere-in-url'],
 )
