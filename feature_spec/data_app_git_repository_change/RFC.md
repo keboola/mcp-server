@@ -32,8 +32,9 @@ New tool `change_data_app_git_repository`, data-apps tag, main branch only.
   `configurationNotFound`, `managedRepositoryNotFound` likewise. Other statuses pass through unchanged.
 - `RawKeboolaClient.post` repeats a POST answered with `409` `appBusy` up to three times (1 s, 2 s, 4 s), then
   raises. Calls with `retry=False` (drafts) are never repeated. Any other `409` is final.
-- `modify_python_js_data_app` keeps its external-to-external organization rebind. Its managed-repository refusals
-  now point to the new tool.
+- `modify_python_js_data_app` on an existing app no longer writes the Git section of the configuration: `branch`
+  and `git_repository` + `git_auth='organization'` call the same endpoint (so a managed app can be rebound too).
+  Create paths are unchanged.
 
 ## Resolution Strategy
 
@@ -42,10 +43,10 @@ New tool `change_data_app_git_repository`, data-apps tag, main branch only.
   `context.reason`.
 - `tools/data_apps.py`: the tool, argument validation (no credentials in the URL, auth fields match `auth_type`),
   conflict messages.
-- A separate tool, not new parameters of `modify_python_js_data_app`: it is a separate API call with its own
+- A separate tool for the full switch, not new parameters of `modify_python_js_data_app`: it is a separate API call with its own
   preconditions, while `modify_*` writes the configuration through Storage.
-- Alternative rejected: moving the external-to-external rebind of `modify_*` onto the endpoint. It would change a
-  recently shipped behavior and mix a Storage write with a platform call in one tool call.
+- In `modify_*` the endpoint runs first; the app is then re-read and the remaining updates (name, auth, storage,
+  slug) are written on top of the new configuration version.
 
 ## Scope
 
