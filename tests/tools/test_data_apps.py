@@ -244,6 +244,12 @@ _OIDC_NO_SECRET = {key: value for key, value in _OIDC_WITH_SECRET.items() if key
                 }
             ],
         ),
+        (
+            'oidc',
+            OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com'),
+            None,
+            [{'id': 'oidc-1', 'type': 'oidc', 'client_id': 'c', 'issuer_url': 'https://accounts.google.com'}],
+        ),
     ],
     ids=[
         'basic-auth',
@@ -255,6 +261,7 @@ _OIDC_NO_SECRET = {key: value for key, value in _OIDC_WITH_SECRET.items() if key
         'oidc-replaces-optional',
         'oidc-drops-simple-auth',
         'oidc-google-empty-removes-roles',
+        'oidc-google-without-roles',
     ],
 )
 def test_build_authorization(authentication_type, oidc, existing, expected_providers):
@@ -275,8 +282,9 @@ def test_build_authorization(authentication_type, oidc, existing, expected_provi
     [
         (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['b']), None),
         (OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com'), _stored(_STORED_OIDC_ROLES)),
+        (OidcAuthConfig(client_id='c', issuer_url='https://sso.example.com/google.com', allowed_roles=['b']), None),
     ],
-    ids=['new-roles', 'stored-roles'],
+    ids=['new-roles', 'stored-roles', 'google-com-anywhere-in-url'],
 )
 def test_build_authorization_rejects_roles_on_google(oidc, existing):
     with pytest.raises(ValueError, match=r'allowed_roles=\[\]'):
@@ -2022,9 +2030,11 @@ def _assert_oidc_output(
     expect_setup_required: bool,
     expected_phrases: list[str],
     unexpected_phrases: list[str],
+    allowed_roles: list[str] | None,
 ) -> None:
     providers = written['authorization']['app_proxy']['auth_providers']
     assert [(p['id'], p['type'], p['client_id']) for p in providers] == [('oidc-1', 'oidc', 'c')]
+    assert providers[0].get('allowed_roles') == allowed_roles
     assert result.oidc_setup_required is expect_setup_required
     assert result.oidc_callback_url == callback_url
     if not expect_setup_required:
@@ -2092,6 +2102,7 @@ async def test_modify_python_js_data_app_update_oidc_output(
         expect_setup_required,
         expected_phrases,
         unexpected_phrases,
+        allowed_roles,
     )
 
 
@@ -2187,6 +2198,7 @@ async def test_modify_streamlit_data_app_update_oidc_output(
         expect_setup_required,
         expected_phrases,
         unexpected_phrases,
+        allowed_roles,
     )
 
 
