@@ -2572,8 +2572,7 @@ Creates or updates a python-js data app.
   managed repo, no git credential, no drafts and deploys in production mode only.
 - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
   identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
-  secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true); with
-  `allowed_roles`, update with `'oidc'` once more after that. Deploy last.
+  secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
 - **Slug**: the slug is the app URL. A never-deployed app's slug follows its name; a deployed app keeps
   it unless you pass `slug` (with the user's approval). The new URL applies on the next deploy and the old
   one stops working; tell the user. An OIDC app's slug never follows its name; a legacy draft's never changes.
@@ -2619,7 +2618,7 @@ Creates or updates a python-js data app.
             }
           ],
           "default": null,
-          "description": "The roles that may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [
@@ -2836,8 +2835,7 @@ new app does not start and a running app keeps the previous code.
 - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).
 - **OIDC** (update only): first register the `oidc_callback_url` (returned on create) at the identity
 provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client secret in the
-Keboola UI (see `change_summary` while `oidc_setup_required` is true); with `allowed_roles`, update with
-`'oidc'` once more after that. Deploy last.
+Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
 
 SQL & DATA TYPE RULES:
 - Use delimited identifiers for the current SQL dialect for all column names and aliases in SQL.
@@ -2887,7 +2885,7 @@ SQL & DATA TYPE RULES:
             }
           ],
           "default": null,
-          "description": "The roles that may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [

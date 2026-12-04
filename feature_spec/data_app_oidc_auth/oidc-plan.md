@@ -1,5 +1,8 @@
 # OIDC Authentication for Data Apps — Implementation Plan
 
+> **Historical.** This is the plan as it was executed. Since AJDA-3879 the UI keeps `allowed_roles`, so the
+> `roles_requested` step in Task 2 no longer exists; [RFC.md](RFC.md) describes the current behavior.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let `modify_python_js_data_app` and `modify_streamlit_data_app` switch an existing prod app to OIDC
