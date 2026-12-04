@@ -2755,10 +2755,11 @@ Creates or updates a python-js data app.
   image and slug; code changes go through git. A legacy draft (`isDraft=true`) can be updated but is no
   longer created.
 - **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
-  `change_data_app_git_repository`, which checks the target and never edits the config's Git section by
-  hand.
-- **Customer GitHub repository**: on create, pass `git_repository` with `git_auth='organization'` to deploy
-  a prod app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
+  the platform's git-repo change, never an edit of the config's Git section: here with `branch`, or
+  `git_repository` + `git_auth='organization'`; `change_data_app_git_repository` also takes the other auth
+  types, the managed target and the Streamlit entrypoint. It does not copy code and does not deploy.
+- **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
+  app from the customer's repo (on update: rebind an existing app). Code goes there through the user's own GitHub access; such an app has no
   managed repo, no git credential, no drafts and deploys in production mode only.
 - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
   identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
@@ -2860,7 +2861,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). Use it on create only. To change the branch of an existing app, use `change_data_app_git_repository`, not this tool."
+      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update it changes the branch through the platform's git-repo change, like `change_data_app_git_repository`. Redeploy to serve it."
     },
     "git_repository": {
       "anyOf": [
@@ -2872,7 +2873,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On create only. To change the repository of an existing app, use `change_data_app_git_repository`, not this tool."
+      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds the app through the platform's git-repo change (the target is checked); for any other auth use `change_data_app_git_repository`."
     },
     "git_auth": {
       "anyOf": [

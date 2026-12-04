@@ -2339,125 +2339,93 @@ async def test_modify_python_js_data_app_update_patches_storage_config(
     assert 'secrets' not in new_cfg['parameters']['dataApp']
 
 
-@pytest.mark.asyncio
-async def test_modify_python_js_data_app_update_repoints_external_git_branch(
-    mocker,
-    mcp_context_client: Context,
-    workspace_manager,
-) -> None:
-    """Update path repoints an external-git app's branch: the PATCH carries the new
-    `parameters.dataApp.git.branch`, the encrypted `#password`/`repository`/`username` are
-    preserved, no re-encryption happens, and the change_summary hints at redeploy (CFTL-714)."""
+def _git_update_setup(mocker, mcp_context_client: Context, workspace_manager, existing: DataApp, results: list):
+    """Mocks of an update through git-repo/change: `_fetch_data_app` answers `results` in turn."""
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
     workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='branch-1')
-
-    git_block = {
-        'repository': 'https://github.com/org/repo.git',
-        'username': 'kai',
-        '#password': 'KBC::cipher::secret',
-        'branch': 'main',
-    }
-    existing_data_app = DataApp(
-        name='Repo App',
-        component_id=DATA_APP_COMPONENT_ID,
-        configuration_id='cfg-1',
-        data_app_id='app-1',
-        project_id='proj-1',
-        branch_id='branch-1',
-        config_version='2',
-        type='python-js',
-        configuration={
-            'parameters': {'autoSuspendAfterSeconds': 900, 'dataApp': {'slug': 'repo-app', 'git': git_block}},
-        },
-        state='stopped',
-        is_managed_git_repo=False,
-    )
-    updated_data_app = existing_data_app.model_copy(update={'config_version': '3'})
-
-    mocker.patch(
-        'keboola_mcp_server.tools.data_apps._fetch_data_app',
-        mocker.AsyncMock(side_effect=[existing_data_app, updated_data_app]),
-    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(side_effect=results))
     keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
     keboola_client.data_science_client = mocker.AsyncMock()
-    keboola_client.data_science_client.get_app_git_repo = mocker.AsyncMock(
-        return_value=AppGitRepoResponse(ssh_url=None, https_url=None, is_managed_git_repo=False)
-    )
-    # Encryption must NOT be called on a branch-only repoint (the token stays encrypted verbatim).
     keboola_client.encryption_client = mocker.AsyncMock()
     mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_update_metadata', mocker.AsyncMock())
     mocker.patch('keboola_mcp_server.tools.data_apps.apply_configuration_folder', mocker.AsyncMock(return_value=None))
-
-    result = await modify_python_js_data_app(
-        ctx=mcp_context_client,
-        name='',
-        description='',
-        configuration_id='cfg-1',
-        change_description='Flip to feature branch',
-        branch='feature-x',
-    )
-
-    assert isinstance(result, ModifiedPythonJsDataAppOutput)
-    assert result.response == 'updated'
-    new_cfg = keboola_client.storage_client.configuration_update.await_args.kwargs['configuration']
-    assert new_cfg['parameters']['dataApp']['git'] == {
-        'repository': 'https://github.com/org/repo.git',
-        'username': 'kai',
-        '#password': 'KBC::cipher::secret',
-        'branch': 'feature-x',
-    }
-    keboola_client.encryption_client.encrypt.assert_not_called()
-    assert result.change_summary is not None
-    assert 'feature-x' in result.change_summary
+    return keboola_client
 
 
 @pytest.mark.asyncio
-async def test_modify_python_js_data_app_update_branch_rejected_on_managed_repo_app(
-    mocker,
-    mcp_context_client: Context,
-    workspace_manager,
+@pytest.mark.parametrize(
+    ('is_managed', 'expected_call'),
+    [
+        pytest.param(
+            False,
+            {'target': 'external', 'repository': 'r', 'branch': 'feature-x', 'entrypoint': None, 'auth': None},
+            id='external_sends_the_stored_repository',
+        ),
+        pytest.param(
+            True,
+            {'target': 'managed', 'repository': None, 'branch': 'feature-x', 'entrypoint': None, 'auth': None},
+            id='managed',
+        ),
+    ],
+)
+async def test_modify_python_js_data_app_update_branch_goes_through_git_repo_change(
+    mocker, mcp_context_client: Context, workspace_manager, is_managed: bool, expected_call: dict
 ) -> None:
-    """A Keboola-managed-repo app is rejected on the gate `is_managed_git_repo=True`, NOT on the
-    git block — it carries one here to prove block-presence is no longer the discriminator. Nothing
-    is written (CFTL-714 review)."""
-    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='branch-1')
-
-    managed_repo_app = DataApp(
-        name='Prod App',
-        component_id=DATA_APP_COMPONENT_ID,
-        configuration_id='cfg-1',
-        data_app_id='app-1',
-        project_id='proj-1',
-        branch_id='branch-1',
-        config_version='2',
-        type='python-js',
-        configuration={
-            'parameters': {
-                'autoSuspendAfterSeconds': 900,
-                'dataApp': {
-                    'slug': 'prod-app',
-                    'git': {'repository': 'r', 'username': 'kai', '#password': 'p', 'branch': 'main'},
-                },
-            }
-        },
-        state='stopped',
-        is_managed_git_repo=True,
+    existing = _make_external_git_data_app(is_managed_git_repo=is_managed)
+    refreshed = existing.model_copy(update={'config_version': '2'})
+    keboola_client = _git_update_setup(
+        mocker, mcp_context_client, workspace_manager, existing, [existing, refreshed, refreshed]
     )
-    mocker.patch(
-        'keboola_mcp_server.tools.data_apps._fetch_data_app',
-        mocker.AsyncMock(return_value=managed_repo_app),
+    keboola_client.data_science_client.change_app_git_repository.return_value = GitRepositoryChangeResponse(
+        is_managed_git_repo=is_managed, branch='feature-x', auth_type='password', config_version='2'
     )
-    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
 
-    with pytest.raises(ValueError, match='change_data_app_git_repository'):
+    result = await modify_python_js_data_app(
+        ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='feature-x'
+    )
+
+    keboola_client.data_science_client.change_app_git_repository.assert_awaited_once_with('app-1', **expected_call)
+    written = keboola_client.storage_client.configuration_update.await_args.kwargs['configuration']
+    assert written['parameters']['dataApp']['git'] == existing.configuration['parameters']['dataApp']['git']
+    keboola_client.encryption_client.encrypt.assert_not_called()
+    assert result.response == 'updated'
+    assert result.change_summary is not None
+    assert 'feature-x' in result.change_summary
+    assert 'deploy_data_app' in result.change_summary
+
+
+@pytest.mark.asyncio
+async def test_modify_python_js_data_app_update_reports_a_git_change_that_changed_nothing(
+    mocker, mcp_context_client: Context, workspace_manager
+) -> None:
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
+    keboola_client = _git_update_setup(mocker, mcp_context_client, workspace_manager, existing, [existing] * 3)
+    keboola_client.data_science_client.change_app_git_repository.return_value = None
+
+    result = await modify_python_js_data_app(
+        ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='main'
+    )
+
+    assert result.change_summary is not None
+    assert 'already' in result.change_summary
+
+
+@pytest.mark.asyncio
+async def test_modify_python_js_data_app_update_git_conflict_stops_before_any_config_write(
+    mocker, mcp_context_client: Context, workspace_manager
+) -> None:
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
+    keboola_client = _git_update_setup(mocker, mcp_context_client, workspace_manager, existing, [existing])
+    keboola_client.data_science_client.change_app_git_repository.side_effect = _git_change_error(
+        409, {'context': {'reason': 'openDrafts'}}
+    )
+    keboola_client.data_science_client.list_drafts.return_value = []
+
+    with pytest.raises(ValueError, match='open drafts'):
         await modify_python_js_data_app(
-            ctx=mcp_context_client,
-            name='',
-            description='',
-            configuration_id='cfg-1',
-            branch='feature-x',
+            ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='feature-x'
         )
+
     keboola_client.storage_client.configuration_update.assert_not_called()
 
 
@@ -3106,45 +3074,6 @@ def test_update_existing_code_data_app_config_storage_semantics(
         assert new['storage'] == expected_storage
 
 
-def test_update_existing_code_data_app_config_repoints_git_branch() -> None:
-    """`branch` rewrites only `parameters.dataApp.git.branch`; the encrypted `#password`,
-    `repository`, and `username` are preserved verbatim (no re-encryption). CFTL-714."""
-    existing = {
-        'parameters': {
-            'autoSuspendAfterSeconds': 900,
-            'dataApp': {
-                'slug': 'x',
-                'git': {
-                    'repository': 'https://github.com/org/repo.git',
-                    'username': 'kai',
-                    '#password': 'KBC::cipher::secret',
-                    'branch': 'main',
-                },
-            },
-        },
-    }
-    new = _update_existing_code_data_app_config(existing, auto_suspend_after_seconds=900, branch='feature-x')
-    assert new['parameters']['dataApp']['git'] == {
-        'repository': 'https://github.com/org/repo.git',
-        'username': 'kai',
-        '#password': 'KBC::cipher::secret',
-        'branch': 'feature-x',
-    }
-    # branch=None must leave the existing branch untouched.
-    unchanged = _update_existing_code_data_app_config(existing, auto_suspend_after_seconds=900)
-    assert unchanged['parameters']['dataApp']['git']['branch'] == 'main'
-    # original must not be mutated
-    assert existing['parameters']['dataApp']['git']['branch'] == 'main'
-
-
-def test_update_existing_code_data_app_config_branch_without_git_block_raises() -> None:
-    """Setting `branch` on a config without a git block is a programming error the helper rejects
-    (the tool validates external-git-ness first, but the invariant holds here too)."""
-    existing = {'parameters': {'autoSuspendAfterSeconds': 900, 'dataApp': {'slug': 'x'}}}
-    with pytest.raises(ValueError, match='no parameters.dataApp.git block'):
-        _update_existing_code_data_app_config(existing, auto_suspend_after_seconds=900, branch='feature-x')
-
-
 def _make_external_git_data_app(*, is_managed_git_repo: bool | None = False) -> DataApp:
     """A python-js DataApp with an external-git block, as `_fetch_data_app` would return it."""
     return DataApp(
@@ -3177,19 +3106,11 @@ def test_validate_branch_update_rejects_invalid_branch_name(bad_branch: str) -> 
         _validate_branch_update(bad_branch, app, 'cfg-1')
 
 
-@pytest.mark.parametrize(
-    ('is_managed_git_repo', 'error_match'),
-    [
-        (True, 'Keboola-managed git repo'),
-        (None, 'could not determine'),
-    ],
-)
-def test_validate_branch_update_rejects_managed_and_unknown(is_managed_git_repo: bool | None, error_match: str) -> None:
-    """The repoint is gated on `is_managed_git_repo`, NOT on the presence of a git block: a managed
-    app (which can carry a git block too) is rejected, and an undetermined flag is refused rather
-    than risking a change to a managed app (CFTL-714 review)."""
-    app = _make_external_git_data_app(is_managed_git_repo=is_managed_git_repo)
-    with pytest.raises(ValueError, match=error_match):
+def test_validate_branch_update_refuses_an_undetermined_repository_kind() -> None:
+    """An undetermined `is_managed_git_repo` (lookup failed, or not a python-js app) refuses the change
+    rather than guessing the `target` of the git-repo change."""
+    app = _make_external_git_data_app(is_managed_git_repo=None)
+    with pytest.raises(ValueError, match='could not determine'):
         _validate_branch_update('feature-x', app, 'cfg-1')
 
 
@@ -4818,27 +4739,24 @@ async def test_modify_python_js_data_app_create_rejects_invalid_git_repository_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('branch', 'expected_branch'), [(None, 'main'), ('release', 'release')])
+@pytest.mark.parametrize('is_managed', [False, True], ids=['from_external', 'from_managed'])
+@pytest.mark.parametrize('branch', [None, 'release'])
 async def test_modify_python_js_data_app_update_rebinds_to_organization_repo(
-    mocker,
-    mcp_context_client: Context,
-    workspace_manager,
-    branch: str | None,
-    expected_branch: str,
+    mocker, mcp_context_client: Context, workspace_manager, branch: str | None, is_managed: bool
 ) -> None:
-    """An app on an external repo with a stored PAT is rebound: the stored credentials are dropped, nothing is
-    encrypted, and the change summary points at the repo and the production-only deploy."""
-    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='branch-1')
-    existing = _make_external_git_data_app(is_managed_git_repo=False)
-    mocker.patch(
-        'keboola_mcp_server.tools.data_apps._fetch_data_app',
-        mocker.AsyncMock(side_effect=[existing, existing.model_copy(update={'config_version': '2'})]),
+    """The rebind goes through git-repo/change with organization auth, for an app on an external or a managed
+    repository; nothing is encrypted and the change summary points at the repo and the deploy."""
+    existing = _make_external_git_data_app(is_managed_git_repo=is_managed)
+    keboola_client = _git_update_setup(
+        mocker, mcp_context_client, workspace_manager, existing, [existing, existing, existing]
     )
-    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
-    keboola_client.encryption_client = mocker.AsyncMock()
-    mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_update_metadata', mocker.AsyncMock())
-    mocker.patch('keboola_mcp_server.tools.data_apps.apply_configuration_folder', mocker.AsyncMock(return_value=None))
+    keboola_client.data_science_client.change_app_git_repository.return_value = GitRepositoryChangeResponse(
+        https_url=_ORG_REPOSITORY,
+        is_managed_git_repo=False,
+        branch=branch or 'main',
+        auth_type='organization',
+        config_version='2',
+    )
 
     result = await modify_python_js_data_app(
         ctx=mcp_context_client,
@@ -4850,28 +4768,24 @@ async def test_modify_python_js_data_app_update_rebinds_to_organization_repo(
         branch=branch,
     )
 
-    new_cfg = keboola_client.storage_client.configuration_update.await_args.kwargs['configuration']
-    assert new_cfg['parameters']['dataApp']['git'] == {
-        'repository': _ORG_REPOSITORY,
-        'authType': 'organization',
-        'private': True,
-        'branch': expected_branch,
-    }
+    keboola_client.data_science_client.change_app_git_repository.assert_awaited_once_with(
+        'app-1',
+        target='external',
+        repository=_ORG_REPOSITORY,
+        branch=branch,
+        entrypoint=None,
+        auth={'type': 'organization'},
+    )
     keboola_client.encryption_client.encrypt.assert_not_called()
     assert result.change_summary is not None
-    assert f'Rebound the app to {_ORG_REPOSITORY}' in result.change_summary
+    assert _ORG_REPOSITORY in result.change_summary
+    assert '#connect-github' in result.change_summary
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('data_app', 'error_match'),
     [
-        pytest.param(
-            _make_external_git_data_app(is_managed_git_repo=True),
-            'change_data_app_git_repository',
-            id='managed_repo',
-        ),
-        pytest.param(_make_external_git_data_app(is_managed_git_repo=None), 'could not determine', id='unknown'),
         pytest.param(
             _make_python_js_draft_data_app(
                 configuration_id='cfg-1', data_app_id='app-1', parent_configuration_id='cfg-prod-1'

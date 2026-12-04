@@ -1312,8 +1312,8 @@ async def modify_python_js_data_app(
         Field(
             description=(
                 'Git branch the app deploys. With `git_repository`: the branch of that repository (default '
-                '`main`). Use it on create only. To change the branch of an existing app, use '
-                '`change_data_app_git_repository`, not this tool.'
+                '`main`). On update it changes the branch through the platform\'s git-repo change, like '
+                '`change_data_app_git_repository`. Redeploy to serve it.'
             ),
         ),
     ] = None,
@@ -1323,8 +1323,8 @@ async def modify_python_js_data_app(
             description=(
                 "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a "
                 '`*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. '
-                'On create only. To change the repository of an existing app, use '
-                '`change_data_app_git_repository`, not this tool.'
+                'On update it rebinds the app through the platform\'s git-repo change (the target is checked); '
+                'for any other auth use `change_data_app_git_repository`.'
             ),
         ),
     ] = None,
@@ -1409,10 +1409,11 @@ async def modify_python_js_data_app(
       image and slug; code changes go through git. A legacy draft (`isDraft=true`) can be updated but is no
       longer created.
     - **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
-      `change_data_app_git_repository`, which checks the target and never edits the config's Git section by
-      hand.
-    - **Customer GitHub repository**: on create, pass `git_repository` with `git_auth='organization'` to deploy
-      a prod app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
+      the platform's git-repo change, never an edit of the config's Git section: here with `branch`, or
+      `git_repository` + `git_auth='organization'`; `change_data_app_git_repository` also takes the other auth
+      types, the managed target and the Streamlit entrypoint. It does not copy code and does not deploy.
+    - **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
+      app from the customer's repo (on update: rebind an existing app). Code goes there through the user's own GitHub access; such an app has no
       managed repo, no git credential, no drafts and deploys in production mode only.
     - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
       identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
@@ -1451,19 +1452,37 @@ async def modify_python_js_data_app(
 
     if configuration_id:
         # Update existing python-js data app; the repo is read only for the rebind and branch checks.
-        data_app = await _fetch_data_app(
-            client, configuration_id=configuration_id, with_repo=bool(git_repository or branch)
-        )
+        data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=bool(branch))
         if _is_draft_config(data_app.configuration):
             _reject_no_auth_on_draft(authentication_type)
             _reject_oidc_on_draft(authentication_type)
-        normalized_branch: str | None = None
-        git_rebind: CodeDataAppConfig.Parameters.DataApp.Git | None = None
+        git_change: GitRepositoryChangeResponse | None = None
+        git_change_requested = bool(git_repository or branch)
         if git_repository:
             _validate_git_rebind(data_app, configuration_id)
-            git_rebind = _organization_git_block(git_repository, branch)
+            git_change = await _change_git_repository(
+                client,
+                data_app,
+                target='external',
+                repository=git_repository,
+                branch=_normalize_branch_name(branch) if branch is not None else None,
+                entrypoint=None,
+                auth={'type': ORGANIZATION_GIT_AUTH},
+            )
         elif branch:
             normalized_branch = _validate_branch_update(branch, data_app, configuration_id)
+            git_change = await _change_git_repository(
+                client,
+                data_app,
+                target='managed' if data_app.is_managed_git_repo else 'external',
+                repository=None if data_app.is_managed_git_repo else _stored_git_repository(data_app, configuration_id),
+                branch=normalized_branch,
+                entrypoint=None,
+                auth=None,
+            )
+        if git_change_requested:
+            # git-repo/change wrote a new configuration version: build the rest of the update on top of it.
+            data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
         oidc_app = authentication_type == 'oidc' or (
             authentication_type == 'default'
             and _oidc_provider(data_app.configuration.get('authorization') or {}) is not None
@@ -1476,8 +1495,6 @@ async def modify_python_js_data_app(
             oidc=oidc,
             storage_access=storage_access,
             storage=validated_storage,
-            branch=normalized_branch,
-            git=git_rebind,
             slug=new_slug,
             image_version=image_version,
         )
@@ -1554,14 +1571,7 @@ async def modify_python_js_data_app(
                 f"The URL slug followed the new name to '{new_slug}': the app has never been deployed, so its "
                 'URL still tracks its name. Nothing to do or undo.'
             )
-        branch_hint = (
-            f"Repointed the external-git branch to '{normalized_branch}'. Redeploy the app "
-            '(deploy_data_app) to serve the new branch.'
-            if normalized_branch is not None
-            else None
-        )
-        if git_rebind is not None:
-            branch_hint = _organization_git_hint(git_rebind, rebound=True)
+        branch_hint = _git_update_hint(git_change) if git_change_requested else None
         storage_access_hint = (
             f'Storage access {"enabled" if storage_access else "disabled"}. Redeploy the app '
             '(deploy_data_app) to apply it to the running app.'
@@ -1910,20 +1920,15 @@ async def change_data_app_git_repository(
             "serves a branch of the prod app's repository."
         )
 
-    auth = _git_change_auth(auth_type, username, password, ssh_key)
-    try:
-        result = await client.data_science_client.change_app_git_repository(
-            data_app.data_app_id,
-            target=target,
-            repository=repository if target == 'external' else None,
-            branch=branch,
-            entrypoint=entrypoint,
-            auth=auth,
-        )
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == HTTPStatus.CONFLICT:
-            raise ValueError(await _git_change_conflict_message(client, data_app, e.response)) from e
-        raise
+    result = await _change_git_repository(
+        client,
+        data_app,
+        target=target,
+        repository=repository if target == 'external' else None,
+        branch=branch,
+        entrypoint=entrypoint,
+        auth=_git_change_auth(auth_type, username, password, ssh_key),
+    )
 
     links = links_manager.get_data_app_links(
         configuration_id=data_app.configuration_id,
@@ -1951,6 +1956,32 @@ async def change_data_app_git_repository(
         hint=_git_change_next_steps(result),
         links=links,
     )
+
+
+async def _change_git_repository(
+    client: KeboolaClient,
+    data_app: DataApp,
+    *,
+    target: Literal['managed', 'external'],
+    repository: str | None,
+    branch: str | None,
+    entrypoint: str | None,
+    auth: dict[str, str] | None,
+) -> GitRepositoryChangeResponse | None:
+    """Call git-repo/change; a 409 becomes a ValueError that says what to do, any other error passes through."""
+    try:
+        return await client.data_science_client.change_app_git_repository(
+            data_app.data_app_id,
+            target=target,
+            repository=repository,
+            branch=branch,
+            entrypoint=entrypoint,
+            auth=auth,
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == HTTPStatus.CONFLICT:
+            raise ValueError(await _git_change_conflict_message(client, data_app, e.response)) from e
+        raise
 
 
 def _validate_git_change_args(
@@ -1998,14 +2029,14 @@ def _git_change_auth(
 def _git_change_next_steps(result: GitRepositoryChangeResponse) -> str:
     if result.is_managed_git_repo:
         where = (
-            'The app now uses its Keboola-managed repository. It is new and empty unless it already held code: push '
-            'the code (python-js apps: with a token from create_python_js_data_app_git_credential; the first push '
-            'creates the branch).'
+            f"The app now uses its Keboola-managed repository (branch '{result.branch}'). A repository the app had "
+            'just got is new and empty: push the code (python-js apps: with a token from '
+            'create_python_js_data_app_git_credential; the first push creates the branch).'
         )
     else:
         where = (
-            f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}'). Credentials on the "
-            'old managed repository, if there were any, are revoked.'
+            f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}'). Credentials on a "
+            'managed repository the app left are revoked.'
         )
     return (
         f'{where} It did not copy any code and did not deploy: the code must already be in the repository. '
@@ -2216,8 +2247,6 @@ def _update_existing_code_data_app_config(
     authentication_type: AuthenticationType = 'default',
     storage_access: bool | None = None,
     storage: dict[str, Any] | None = None,
-    branch: str | None = None,
-    git: CodeDataAppConfig.Parameters.DataApp.Git | None = None,
     slug: str | None = None,
     image_version: str | None = None,
     oidc: OidcAuthConfig | None = None,
@@ -2242,14 +2271,8 @@ def _update_existing_code_data_app_config(
     an empty dict — or one that prunes down to nothing — is an explicit wipe that removes the
     `storage` key entirely). Whatever storage ends up in the config is normalized so empty mapping
     containers never persist as `[]` and break the Writable Tables editor (AI-3135).
-    `branch` repoints the external-git binding's `parameters.dataApp.git.branch` (None leaves it
-    untouched). Only the `branch` field is rewritten — the encrypted `#password`, `repository`, and
-    `username` are preserved verbatim via the deepcopy, so no re-encryption is needed. The caller
-    must have verified the app is external-git; if the git block is missing this raises, so the
-    invariant holds even when the helper is called directly.
-    `git` replaces the whole `parameters.dataApp.git` block (a rebind onto another external repository),
-    dropping any stored credentials with it; pass `branch=None` alongside it. The caller must have
-    verified the app is not on a Keboola-managed repo.
+    The `parameters.dataApp.git` block is never written here: a Git change of an existing app goes through
+    git-repo/change (`_change_git_repository`).
     """
     new_config = cast(dict[str, Any], copy.deepcopy(existing_config))
     new_config.setdefault('parameters', {})
@@ -2259,17 +2282,6 @@ def _update_existing_code_data_app_config(
         new_config['authorization'] = _build_authorization(
             authentication_type, oidc, existing_config.get('authorization')
         )
-    if branch is not None:
-        data_app_block = new_config['parameters'].get('dataApp')
-        git_block = data_app_block.get('git') if isinstance(data_app_block, dict) else None
-        if not isinstance(git_block, dict):
-            raise ValueError(
-                'Cannot set branch: the configuration has no parameters.dataApp.git block '
-                '(not an external-git data app).'
-            )
-        git_block['branch'] = branch
-    if git is not None:
-        new_config['parameters'].setdefault('dataApp', {})['git'] = git.model_dump(by_alias=True, exclude_none=True)
     if slug is not None:
         new_config['parameters'].setdefault('dataApp', {})['slug'] = slug
     if storage_access is not None:
@@ -3304,34 +3316,41 @@ def _data_app_block(configuration: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _validate_branch_update(branch: str, data_app: 'DataApp', configuration_id: str) -> str:
-    """Validate a `branch` repoint requested on the update path and return the normalized name.
+    """Validate a `branch` change requested on the update path and return the normalized name.
 
-    The repoint is only for **external-git** python-js apps — a draft, or an app bound to an
-    external repository. An app on a **Keboola-managed** git repo is rejected: its branch is
-    owned by the platform (prod is expected to track the platform default), and this tool must
-    not change that behavior. The authoritative signal is `is_managed_git_repo` from the
-    data-science `.../git-repo` endpoint, NOT the presence of a `parameters.dataApp.git` block
-    (managed apps can carry one too). When the flag could not be determined (`None` — e.g. the
-    lookup failed, or the app is not python-js), the repoint is refused rather than risking a
-    change to a managed app.
-
-    Unlike the draft create path, `main` is allowed here — repointing a repo-backed app back to
-    `main` is a normal operation.
+    The `target` of git-repo/change depends on whether the app is on a Keboola-managed repository. The
+    authoritative signal is `is_managed_git_repo` from the data-science `.../git-repo` endpoint, NOT the
+    presence of a `parameters.dataApp.git` block. When it could not be determined (`None` — the lookup
+    failed, the app is not python-js, or it is a legacy draft), the change is refused rather than guessed.
     """
     if data_app.is_managed_git_repo is None:
         raise ValueError(
             f'Cannot change branch on configuration "{configuration_id}": could not determine whether it '
-            'is an external-git app (the git-repo lookup failed or it is not a python-js app). Not changing '
-            'the branch — retry, or verify the configuration.'
-        )
-    if data_app.is_managed_git_repo:
-        raise ValueError(
-            f'Cannot change branch on configuration "{configuration_id}": it runs on a Keboola-managed git '
-            'repo. This tool repoints only external-git apps (a draft, or an app bound to an external '
-            'repository). Change the branch of a managed-repo app with '
-            'change_data_app_git_repository(target="managed", branch=...).'
+            'runs on a Keboola-managed git repo (the git-repo lookup failed, it is a draft, or it is not a '
+            'python-js app). Not changing the branch — retry, or verify the configuration.'
         )
     return _normalize_branch_name(branch)
+
+
+def _stored_git_repository(data_app: 'DataApp', configuration_id: str) -> str:
+    """The repository stored in the config's Git section, which git-repo/change needs to keep the repository."""
+    git = _data_app_block(data_app.configuration).get('git')
+    repository = git.get('repository') if isinstance(git, Mapping) else None
+    if not isinstance(repository, str) or not repository:
+        raise ValueError(
+            f'Cannot change branch on configuration "{configuration_id}": the configuration stores no repository. '
+            'Use change_data_app_git_repository(target="external", repository=..., auth_type=...).'
+        )
+    return repository
+
+
+def _git_update_hint(result: GitRepositoryChangeResponse | None) -> str:
+    if result is None:
+        return 'The Git settings were already as requested. Nothing was changed.'
+    hint = _git_change_next_steps(result)
+    if result.auth_type == ORGANIZATION_GIT_AUTH:
+        hint += ' ' + _ORGANIZATION_CONNECTION_HINT
+    return hint
 
 
 def _validate_git_repository_args(git_repository: str | None, git_auth: GitAuthType | None) -> None:
@@ -3344,28 +3363,11 @@ def _validate_git_repository_args(git_repository: str | None, git_auth: GitAuthT
 
 
 def _validate_git_rebind(data_app: 'DataApp', configuration_id: str) -> None:
-    """Allow a `git_repository` rebind only for a prod app that is already bound to an external repository.
-
-    An app on a Keboola-managed repo moves with `change_data_app_git_repository`, which checks the
-    target repository; this tool writes the config without that check.
-    """
+    """Allow a `git_repository` rebind only on a prod app: a draft serves a branch of its prod app's repository."""
     if _is_draft_config(data_app.configuration):
         raise ValueError(
             f'Cannot set git_repository on configuration "{configuration_id}": it is a draft. Set it on the prod app; '
             "a draft serves a branch of the prod app's repository."
-        )
-    if data_app.is_managed_git_repo is None:
-        raise ValueError(
-            f'Cannot set git_repository on configuration "{configuration_id}": could not determine whether it '
-            'runs on a Keboola-managed git repo (the git-repo lookup failed or it is not a python-js app). '
-            'Retry, or verify the configuration.'
-        )
-    if data_app.is_managed_git_repo:
-        raise ValueError(
-            f'Cannot set git_repository on configuration "{configuration_id}": it runs on a Keboola-managed git '
-            'repo. Switch it with change_data_app_git_repository(target="external", repository=..., '
-            'auth_type=...): it does not copy code, so push the code to the target repository first, and deploy '
-            'afterwards.'
         )
 
 
