@@ -1312,9 +1312,8 @@ async def modify_python_js_data_app(
         Field(
             description=(
                 'Git branch the app deploys. With `git_repository`: the branch of that repository (default '
-                '`main`). On update without it: repoints an external-git app (a legacy draft or an app on an '
-                "external repository); for a Keboola-managed repo use `change_data_app_git_repository`. Redeploy "
-                'to serve it.'
+                '`main`). Use it on create only. To change the branch of an existing app, use '
+                '`change_data_app_git_repository`, not this tool.'
             ),
         ),
     ] = None,
@@ -1324,8 +1323,8 @@ async def modify_python_js_data_app(
             description=(
                 "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a "
                 '`*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. '
-                'On update it rebinds an app already on an external repository; to move a managed-repo app use '
-                '`change_data_app_git_repository`.'
+                'On create only. To change the repository of an existing app, use '
+                '`change_data_app_git_repository`, not this tool.'
             ),
         ),
     ] = None,
@@ -1407,10 +1406,13 @@ async def modify_python_js_data_app(
     - Preview changes in a draft (`create_python_js_data_app_draft`) on a branch; merge an approved branch
       into `main`, then `deploy_data_app` serves it.
     - Update (`configuration_id`) changes name, description, auth, auto-suspend, storage, Storage access,
-      image, slug, and an external-git app's branch; code changes go through git. A legacy draft
-      (`isDraft=true`) can be updated but is no longer created.
-    - **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
-      app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
+      image and slug; code changes go through git. A legacy draft (`isDraft=true`) can be updated but is no
+      longer created.
+    - **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
+      `change_data_app_git_repository`, which checks the target and never edits the config's Git section by
+      hand.
+    - **Customer GitHub repository**: on create, pass `git_repository` with `git_auth='organization'` to deploy
+      a prod app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
       managed repo, no git credential, no drafts and deploys in production mode only.
     - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
       identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
