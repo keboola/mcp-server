@@ -1913,14 +1913,33 @@ async def test_modify_python_js_data_app_no_auth_rejected_only_on_drafts(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('configuration_id', 'target_is_draft', 'authentication_type', 'with_oidc', 'match'),
+    ('configuration_id', 'target_is_draft', 'authentication_type', 'oidc', 'match'),
     [
-        ('cfg-prod-1', False, 'oidc', False, 'oidc.*settings|`oidc`'),
-        ('cfg-prod-1', False, 'basic-auth', True, "authentication_type='oidc'"),
-        ('', False, 'oidc', True, "'basic-auth' first"),
-        ('cfg-draft-1', True, 'oidc', True, 'draft'),
+        ('cfg-prod-1', False, 'oidc', None, 'oidc.*settings|`oidc`'),
+        (
+            'cfg-prod-1',
+            False,
+            'basic-auth',
+            OidcAuthConfig(client_id='c', issuer_url='https://i'),
+            "authentication_type='oidc'",
+        ),
+        ('', False, 'oidc', OidcAuthConfig(client_id='c', issuer_url='https://i'), "'basic-auth' first"),
+        ('cfg-draft-1', True, 'oidc', OidcAuthConfig(client_id='c', issuer_url='https://i'), 'draft'),
+        (
+            'cfg-prod-1',
+            False,
+            'oidc',
+            OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['b']),
+            '`groups` claim.*Leave `allowed_roles` out',
+        ),
     ],
-    ids=['oidc_without_settings', 'settings_without_oidc', 'oidc_on_create', 'oidc_on_draft_update'],
+    ids=[
+        'oidc_without_settings',
+        'settings_without_oidc',
+        'oidc_on_create',
+        'oidc_on_draft_update',
+        'google_with_roles',
+    ],
 )
 async def test_modify_python_js_data_app_oidc_rejected(
     mocker,
@@ -1929,7 +1948,7 @@ async def test_modify_python_js_data_app_oidc_rejected(
     configuration_id: str,
     target_is_draft: bool,
     authentication_type: str,
-    with_oidc: bool,
+    oidc: OidcAuthConfig | None,
     match: str,
 ) -> None:
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
@@ -1964,7 +1983,7 @@ async def test_modify_python_js_data_app_oidc_rejected(
             description='desc',
             configuration_id=configuration_id,
             authentication_type=cast(Literal['no-auth', 'basic-auth', 'oidc', 'default'], authentication_type),
-            oidc=OidcAuthConfig(client_id='c', issuer_url='https://i') if with_oidc else None,
+            oidc=oidc,
         )
     keboola_client.data_science_client.create_data_app.assert_not_called()
     keboola_client.storage_client.configuration_update.assert_not_called()
@@ -1972,13 +1991,19 @@ async def test_modify_python_js_data_app_oidc_rejected(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('configuration_id', 'authentication_type', 'with_oidc', 'match'),
+    ('configuration_id', 'authentication_type', 'oidc', 'match'),
     [
-        ('cfg-1', 'oidc', False, 'oidc.*settings|`oidc`'),
-        ('cfg-1', 'basic-auth', True, "authentication_type='oidc'"),
-        ('', 'oidc', True, "'basic-auth' first"),
+        ('cfg-1', 'oidc', None, 'oidc.*settings|`oidc`'),
+        ('cfg-1', 'basic-auth', OidcAuthConfig(client_id='c', issuer_url='https://i'), "authentication_type='oidc'"),
+        ('', 'oidc', OidcAuthConfig(client_id='c', issuer_url='https://i'), "'basic-auth' first"),
+        (
+            'cfg-1',
+            'oidc',
+            OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['b']),
+            '`groups` claim.*Leave `allowed_roles` out',
+        ),
     ],
-    ids=['oidc_without_settings', 'settings_without_oidc', 'oidc_on_create'],
+    ids=['oidc_without_settings', 'settings_without_oidc', 'oidc_on_create', 'google_with_roles'],
 )
 async def test_modify_streamlit_data_app_oidc_rejected(
     mocker,
@@ -1986,13 +2011,26 @@ async def test_modify_streamlit_data_app_oidc_rejected(
     workspace_manager,
     configuration_id: str,
     authentication_type: str,
-    with_oidc: bool,
+    oidc: OidcAuthConfig | None,
     match: str,
 ) -> None:
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
     keboola_client.data_science_client = mocker.AsyncMock()
     keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
-    fetch = mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock())
+    existing = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='default',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={'parameters': {'dataApp': {'slug': 'my-app', 'secrets': {}}, 'script': ['print(1)']}},
+        state='notDeployed',
+    )
+    fetch = mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=existing))
 
     with pytest.raises(ValueError, match=match):
         await modify_streamlit_data_app(
@@ -2003,9 +2041,10 @@ async def test_modify_streamlit_data_app_oidc_rejected(
             packages=[],
             authentication_type=cast(Literal['no-auth', 'basic-auth', 'oidc', 'default'], authentication_type),
             configuration_id=configuration_id,
-            oidc=OidcAuthConfig(client_id='c', issuer_url='https://i') if with_oidc else None,
+            oidc=oidc,
         )
-    fetch.assert_not_called()
+    if oidc is None or not oidc.allowed_roles:
+        fetch.assert_not_called()
     keboola_client.data_science_client.create_data_app.assert_not_called()
     keboola_client.storage_client.configuration_update.assert_not_called()
 

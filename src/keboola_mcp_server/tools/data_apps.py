@@ -3277,12 +3277,11 @@ def _build_authorization(
                 provider.pop(key, None)
             else:
                 provider[key] = value
-        # Same issuer test the UI uses to open its Google form, which has no roles field and drops them on save.
+        # Same issuer test the UI uses to pick its Google form.
         if 'google.com' in oidc.issuer_url and provider.get('allowed_roles'):
             raise ValueError(
-                '`allowed_roles` cannot be used with Google: Google sends no `groups` claim, and the UI drops the '
-                'roles when the client secret is saved, which leaves the app open to any Google account. '
-                'Pass allowed_roles=[] to remove them, or use an identity provider that sends groups.'
+                '`allowed_roles` cannot be used with Google: Google sends no `groups` claim, so the roles would '
+                'deny every user. Leave `allowed_roles` out, or pass allowed_roles=[] to remove stored roles.'
             )
         provider_id, providers = OIDC_PROVIDER_ID, [provider]
     else:
