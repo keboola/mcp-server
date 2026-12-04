@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -18,6 +19,10 @@ JsonList = list[Union[JsonPrimitive, 'JsonStruct']]
 JsonStruct = Union[JsonDict, JsonList]  # noqa: UP007
 
 LOG = logging.getLogger(__name__)
+
+# Delays before the repeats of a POST answered with 409 `context.reason == 'appBusy'`: the app is being changed by
+# another request and the call is safe to repeat. Anything else behind a 409 is a final answer.
+_APP_BUSY_RETRY_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 
 # A genuine Keboola stack host: a `connection.` label, any number of region/cloud-provider
 # subdomain labels, ending in `.keboola.com`/`.keboola.dev` (multi-tenant stacks), `.keboola.cloud`
@@ -157,6 +162,10 @@ class RawKeboolaClient:
                         # Stream API puts an error code into "error" and the human readable text into "message"
                         message_parts.append(f'API error detail: {detail}')
 
+                context = error_data.get('context')
+                if isinstance(context, dict) and isinstance(reason := context.get('reason'), str):
+                    message_parts.append(f'API error reason: {reason}')
+
                 if exception_id := error_data.get('exceptionId'):
                     message_parts.append(f'Exception ID: {exception_id}')
                     message_parts.append('When contacting Keboola support please provide the exception ID.')
@@ -259,15 +268,33 @@ class RawKeboolaClient:
 
         headers = self.headers | (headers or {})
         transport = self._create_transport(retry=retry)
+        content = json.dumps(data or {}, ensure_ascii=False).encode('utf-8')
         async with httpx.AsyncClient(timeout=timeout or self.timeout, transport=transport) as client:
-            response = await client.post(
-                f'{self.base_api_url}/{endpoint}',
-                params=params,
-                headers=headers,
-                content=json.dumps(data or {}, ensure_ascii=False).encode('utf-8'),
-            )
+            delays = iter(_APP_BUSY_RETRY_DELAYS_SECONDS if retry else ())
+            while True:
+                response = await client.post(
+                    f'{self.base_api_url}/{endpoint}', params=params, headers=headers, content=content
+                )
+                delay = next(delays, None)
+                if delay is None or not self._is_app_busy(response):
+                    break
+                LOG.info('POST %s: the app is busy, repeating in %.0fs', endpoint, delay)
+                await asyncio.sleep(delay)
             self._raise_for_status(response)
+            if response.status_code == HTTPStatus.NO_CONTENT or not response.content:
+                return {}
             return cast(JsonStruct, response.json())
+
+    @staticmethod
+    def _is_app_busy(response: httpx.Response) -> bool:
+        if response.status_code != HTTPStatus.CONFLICT:
+            return False
+        try:
+            body = response.json()
+        except ValueError:
+            return False
+        context = body.get('context') if isinstance(body, dict) else None
+        return isinstance(context, dict) and context.get('reason') == 'appBusy'
 
     async def put(
         self,
