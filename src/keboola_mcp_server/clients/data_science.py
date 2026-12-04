@@ -443,6 +443,29 @@ class AppGitRepoResponse(BaseModel):
     )
 
 
+class GitRepositoryChangeResponse(BaseModel):
+    """Result of `POST /v2/apps/{appId}/git-repo/change`: the repository the app uses now. Holds no secret."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    https_url: str | None = Field(validation_alias=AliasChoices('httpsUrl', 'https_url'), default=None)
+    ssh_url: str | None = Field(validation_alias=AliasChoices('sshUrl', 'ssh_url'), default=None)
+    is_managed_git_repo: bool | None = Field(
+        validation_alias=AliasChoices('isManagedGitRepo', 'is_managed_git_repo'), default=None
+    )
+    branch: str | None = None
+    auth_type: str | None = Field(
+        validation_alias=AliasChoices('authType', 'auth_type'),
+        default=None,
+        description='organization, password, sshKey or none; None for a managed repository.',
+    )
+    config_version: str | None = Field(
+        validation_alias=AliasChoices('configVersion', 'config_version'),
+        default=None,
+        description='The configuration version that holds the change.',
+    )
+
+
 class AppGitAccessTokenResponse(BaseModel):
     """A short-lived token for the Git repository of an app cloned through the organization's GitHub connection.
 
@@ -777,6 +800,38 @@ class DataScienceClient(KeboolaServiceClient):
             endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': 'readWrite'}
         )
         return AppGitAccessTokenResponse.model_validate(response)
+
+    async def change_app_git_repository(
+        self,
+        data_app_id: str,
+        *,
+        target: Literal['managed', 'external'],
+        repository: str | None = None,
+        branch: str | None = None,
+        auth: dict[str, str] | None = None,
+    ) -> GitRepositoryChangeResponse | None:
+        """
+        Change the Git repository the app's configuration uses. Never copies code and never deploys.
+
+        - Fields left None keep the stored value.
+        - The `auth` dict may hold a secret: never log it.
+
+        :param data_app_id: The ID of the data app
+        :param target: 'managed' or 'external'
+        :param repository: The repository URL, for 'external'
+        :param branch: The branch to deploy from
+        :param auth: `{'type': 'organization' | 'password' | 'sshKey' | 'none', ...}`
+        :return: The repository the app uses now, or None when nothing had to change (204).
+        """
+        data: dict[str, Any] = {'target': target}
+        if repository is not None:
+            data['repository'] = repository
+        if branch is not None:
+            data['branch'] = branch
+        if auth is not None:
+            data['auth'] = auth
+        response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)
+        return GitRepositoryChangeResponse.model_validate(response) if response else None
 
     async def get_app_git_repo(self, data_app_id: str) -> AppGitRepoResponse:
         """

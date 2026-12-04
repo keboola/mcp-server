@@ -15,6 +15,7 @@ from keboola_mcp_server.clients.data_science import (
     CodeDataAppConfig,
     CreatedGitCredentialResponse,
     DataScienceClient,
+    GitRepositoryChangeResponse,
     RuntimeResponse,
 )
 
@@ -283,6 +284,53 @@ async def test_create_app_git_access_token_posts_read_write_and_parses_the_token
     client.post.assert_awaited_once_with(
         endpoint='v2/apps/app-123/git-repo/access-token', data={'permissions': 'readWrite'}
     )
+
+
+@pytest.mark.parametrize(
+    ('kwargs', 'expected_body', 'response', 'expected'),
+    [
+        pytest.param(
+            {'target': 'external', 'repository': 'https://github.com/acme/app', 'auth': {'type': 'organization'}},
+            {'target': 'external', 'repository': 'https://github.com/acme/app', 'auth': {'type': 'organization'}},
+            {
+                'httpsUrl': 'https://github.com/acme/app',
+                'sshUrl': None,
+                'isManagedGitRepo': False,
+                'branch': 'main',
+                'authType': 'organization',
+                'configVersion': '7',
+            },
+            GitRepositoryChangeResponse(
+                https_url='https://github.com/acme/app',
+                ssh_url=None,
+                is_managed_git_repo=False,
+                branch='main',
+                auth_type='organization',
+                config_version='7',
+            ),
+            id='external_with_auth',
+        ),
+        pytest.param(
+            {'target': 'managed', 'branch': 'dev'},
+            {'target': 'managed', 'branch': 'dev'},
+            {'isManagedGitRepo': True, 'branch': 'dev', 'authType': None, 'configVersion': '8'},
+            GitRepositoryChangeResponse(is_managed_git_repo=True, branch='dev', auth_type=None, config_version='8'),
+            id='managed_omits_unset_fields',
+        ),
+        pytest.param({'target': 'managed'}, {'target': 'managed'}, {}, None, id='nothing_changed'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_change_app_git_repository_posts_the_change_and_maps_204_to_none(
+    kwargs: dict, expected_body: dict, response: dict, expected: GitRepositoryChangeResponse | None
+) -> None:
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.post = AsyncMock(return_value=response)  # type: ignore[assignment]
+
+    result = await client.change_app_git_repository('app-123', **kwargs)
+
+    assert result == expected
+    client.post.assert_awaited_once_with(endpoint='v2/apps/app-123/git-repo/change', data=expected_body)
 
 
 @pytest.mark.parametrize(('payload', 'expected'), [({'supportsAccessToken': True}, True), ({}, False)])

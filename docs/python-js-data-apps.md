@@ -326,10 +326,24 @@ Rules (mirroring sandboxes-service `GitNode` and `OrganizationRepositoryValidato
 - `git_repository` and `git_auth` go together; only `git_auth='organization'` is supported.
 - The URL must be `https://<host>/<owner>/<repository>[.git]` on `github.com` or a `*.ghe.com` host — no embedded credentials, port, query, fragment or extra path. The stack's own list of GitHub hosts is authoritative; a host the stack has no GitHub App for fails at deploy time with an actionable message.
 - `authType: organization` and explicit credentials (`username`/`#password`/`#sshKey`) are mutually exclusive.
-- **Rebind**: `modify_python_js_data_app(configuration_id=PROD, git_repository=..., git_auth='organization')` rebinds an app that is already on an external repository (e.g. one bound with a personal access token); the stored credentials are dropped. An app on a Keboola-managed repo cannot be rebound (the managed repo is fixed when the app is created and the platform refuses organization auth on it) — create a new app instead. A `branch`-only update repoints the branch as for any external-git app.
+- **Rebind**: `modify_python_js_data_app(configuration_id=PROD, git_repository=..., git_auth='organization')` rebinds an app that is already on an external repository (e.g. one bound with a personal access token); the stored credentials are dropped. It writes the configuration without reading the target. To move an app off a Keboola-managed repository, or to any repository with a readability check, use `change_python_js_data_app_git_repository` (see **Switch the git repository**). A `branch`-only update repoints the branch as for any external-git app.
 - Drafts and their preview links work as on a Keboola-managed repo. `deploy_data_app(mode='dev')` is rejected for every app.
 - `get_data_apps` / `modify_python_js_data_app` report such apps with `git_auth_type='organization'`.
 - When the deploy or the app run fails because the organization is not connected, or the GitHub App is not installed on the repository owner, the error carries the hint: someone who is both a Keboola organization admin and an owner of the GitHub organization installs the Keboola GitHub App first, then connects the GitHub organization, following https://help.keboola.com/management/organization/#connect-github (not a menu path, which most customer admins do not see). When the stack has no GitHub App for the repository's host, the error says so.
+
+---
+
+## Switch the git repository
+
+`change_python_js_data_app_git_repository(configuration_id=PROD, target='external'|'managed', repository=..., branch=..., auth_type=..., username=..., password=..., ssh_key=...)` calls `POST /v2/apps/{appId}/git-repo/change` of the sandboxes service. It moves a prod app between a Keboola-managed and an external repository, in both directions, or between two external repositories.
+
+- **It never copies code and never deploys.** To leave a managed repository: push the code to the target repository first, call the tool, then `deploy_data_app`. To go back to `managed`: the repository is new and empty; push the code with `create_python_js_data_app_git_credential`, then deploy.
+- **Close drafts first.** An app with open drafts answers `409 openDrafts`; the tool lists the drafts and asks for `delete_python_js_data_app_draft` on each.
+- **PATCH semantics.** An omitted `repository`, `branch` or `auth_type` keeps the stored value. `auth_type` may be omitted only when `repository` is the stored one.
+- **Auth.** `organization` (HTTPS GitHub URL, no stored credential), `password` (`username` + `password`, HTTPS URL), `ssh_key` (`ssh_key`, SSH URL), `none` (public repository). A URL with embedded credentials is refused locally. Secrets are sent once and are not part of the output or the logs.
+- **Result.** `response='changed'` with the repository, branch, `auth_type` and `config_version`, or `'unchanged'` when the platform answered `204`.
+- **Conflicts.** Each `409` reason (`openDrafts`, `targetUnreachable`, `branchNotFound`, `appBusy`, `configurationChanged`, `configurationNotFound`, `managedRepositoryNotFound`) becomes a message that says what to do. `appBusy` on any POST is first repeated a few times with a short delay.
+- Credentials on the old managed repository are revoked after a switch away from it.
 
 ---
 

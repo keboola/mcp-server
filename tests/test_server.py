@@ -72,6 +72,7 @@ class TestServer:
         assert sorted(tool.name for tool in tools) == [
             'add_config_row',
             'approve_merge_request',
+            'change_python_js_data_app_git_repository',
             'create_conditional_flow',
             'create_config',
             'create_flow',
@@ -576,6 +577,7 @@ TOOL_ANNOTATIONS = [
     # data apps
     ('modify_streamlit_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG, CONFIG_DIFF_PREVIEW_TAG}),
     ('modify_python_js_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG}),
+    ('change_python_js_data_app_git_repository', False, True, True, True, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_draft', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_git_credential', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('delete_python_js_data_app_draft', False, True, False, False, {DATA_APP_TOOLS_TAG}),
