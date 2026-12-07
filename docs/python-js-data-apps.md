@@ -342,8 +342,8 @@ Rules (mirroring sandboxes-service `GitNode` and `OrganizationRepositoryValidato
 - **PATCH semantics.** An omitted `repository`, `branch` or `auth_type` keeps the stored value. `auth_type` may be omitted only when `repository` is the stored one.
 - **Auth.** `organization` (HTTPS GitHub URL, no stored credential), `password` (`username` + `password`, HTTPS URL), `ssh_key` (`ssh_key`, SSH URL), `none` (public repository). A URL with embedded credentials is refused locally. Secrets are sent once and are not part of the output or the logs.
 - **Result.** `response='changed'` with the repository, branch, `auth_type` and `config_version`, or `'unchanged'` when the platform answered `204`.
-- **Conflicts.** Each `409` reason (`openDrafts`, `targetUnreachable`, `branchNotFound`, `appBusy`, `configurationChanged`, `configurationNotFound`, `managedRepositoryNotFound`) becomes a message that says what to do. `appBusy` on any POST is first repeated a few times with a short delay.
-- Credentials on the old managed repository are revoked after a switch away from it.
+- **Conflicts.** Each `409` reason (`openDrafts`, `targetUnreachable`, `branchNotFound`, `appBusy`, `configurationChanged`, `configurationNotFound`, `managedRepositoryNotFound`) becomes a message that says what to do. `appBusy` on any POST is first repeated a few times with a short delay. A `400` shows the API's own message.
+- A Keboola-managed repository the app leaves is deleted with its credentials; the hint tells the agent to have the user update every reference to it. An app already on an external repository keeps its stored repository (and credentials) when `repository` / `auth_type` are omitted.
 
 ---
 

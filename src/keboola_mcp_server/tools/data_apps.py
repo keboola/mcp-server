@@ -1452,12 +1452,15 @@ async def modify_python_js_data_app(
 
     if configuration_id:
         # Update existing python-js data app; the repo is read only for the rebind and branch checks.
-        data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=bool(branch))
+        data_app = await _fetch_data_app(
+            client, configuration_id=configuration_id, with_repo=bool(branch or git_repository)
+        )
         if _is_draft_config(data_app.configuration):
             _reject_no_auth_on_draft(authentication_type)
             _reject_oidc_on_draft(authentication_type)
         git_change: GitRepositoryChangeResponse | None = None
         git_change_requested = bool(git_repository or branch)
+        left_managed = data_app.is_managed_git_repo is True
         if git_repository:
             _validate_git_rebind(data_app, configuration_id)
             git_change = await _change_git_repository(
@@ -1571,7 +1574,7 @@ async def modify_python_js_data_app(
                 f"The URL slug followed the new name to '{new_slug}': the app has never been deployed, so its "
                 'URL still tracks its name. Nothing to do or undo.'
             )
-        branch_hint = _git_update_hint(git_change) if git_change_requested else None
+        branch_hint = _git_update_hint(git_change, left_managed=left_managed) if git_change_requested else None
         storage_access_hint = (
             f'Storage access {"enabled" if storage_access else "disabled"}. Redeploy the app '
             '(deploy_data_app) to apply it to the running app.'
@@ -1850,8 +1853,9 @@ async def change_data_app_git_repository(
         str | None,
         Field(
             description=(
-                'Required with target "external": the HTTP(S) or SSH URL of the repository, without credentials. '
-                'None keeps the stored one.'
+                'HTTP(S) or SSH URL of the repository, without credentials. Required with target "external" when '
+                'the app is on a Keboola-managed repository; an app already on an external repository keeps its '
+                'stored one when this is None.'
             ),
         ),
     ] = None,
@@ -1892,7 +1896,8 @@ async def change_data_app_git_repository(
       back to "managed" gives a new empty repository: push the code with a token from
       `create_python_js_data_app_git_credential`, then deploy.
     - **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
-    - Credentials on the old managed repository are revoked after a switch away from it.
+    - A Keboola-managed repository the app leaves is deleted with its credentials: tell the user to update every
+      reference to it.
     - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
       it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
     - Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
@@ -1902,7 +1907,7 @@ async def change_data_app_git_repository(
     client = KeboolaClient.from_state(ctx.session.state)
     links_manager = await ProjectLinksManager.from_client(client)
 
-    data_app = await _fetch_data_app(client, configuration_id=configuration_id)
+    data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
     if data_app.type not in ('python-js', 'streamlit'):
         raise ValueError(
             f'change_data_app_git_repository supports python-js or streamlit data apps, but configuration '
@@ -1920,6 +1925,13 @@ async def change_data_app_git_repository(
             "serves a branch of the prod app's repository."
         )
 
+    if target == 'external' and not repository:
+        if data_app.is_managed_git_repo is not False:
+            raise ValueError(
+                'repository is required with target "external": the app runs on a Keboola-managed repository, or '
+                'the kind of its repository could not be read.'
+            )
+        repository = _stored_git_repository(data_app, configuration_id)
     result = await _change_git_repository(
         client,
         data_app,
@@ -1953,7 +1965,7 @@ async def change_data_app_git_repository(
         branch=result.branch,
         auth_type=result.auth_type,
         config_version=result.config_version,
-        hint=_git_change_next_steps(result),
+        hint=_git_change_next_steps(result, left_managed=data_app.is_managed_git_repo is True),
         links=links,
     )
 
@@ -1981,6 +1993,11 @@ async def _change_git_repository(
     except httpx.HTTPStatusError as e:
         if e.response.status_code == HTTPStatus.CONFLICT:
             raise ValueError(await _git_change_conflict_message(client, data_app, e.response)) from e
+        if e.response.status_code == HTTPStatus.BAD_REQUEST:
+            raise ValueError(
+                f'Could not change the repository of data app "{data_app.configuration_id}": '
+                f'{_api_error_text(e.response)}'
+            ) from e
         raise
 
 
@@ -1999,11 +2016,12 @@ def _validate_git_change_args(
                 'target "managed" takes no repository or auth: it uses the app\'s Keboola-managed repository.'
             )
         return
-    if not repository:
-        raise ValueError('repository is required with target "external".')
-    parts = urlsplit(repository)
-    if parts.password is not None or (parts.scheme in ('http', 'https') and parts.username):
-        raise ValueError('The repository URL must not contain credentials: pass them as username/password or ssh_key.')
+    if repository:
+        parts = urlsplit(repository)
+        if parts.password is not None or (parts.scheme in ('http', 'https') and parts.username):
+            raise ValueError(
+                'The repository URL must not contain credentials: pass them as username/password or ssh_key.'
+            )
     if auth_type == 'password' and not (username and password):
         raise ValueError('auth_type "password" needs both username and password.')
     if auth_type == 'ssh_key' and not ssh_key:
@@ -2026,7 +2044,7 @@ def _git_change_auth(
     return {'type': auth_type}
 
 
-def _git_change_next_steps(result: GitRepositoryChangeResponse) -> str:
+def _git_change_next_steps(result: GitRepositoryChangeResponse, *, left_managed: bool = False) -> str:
     if result.is_managed_git_repo:
         where = (
             f"The app now uses its Keboola-managed repository (branch '{result.branch}'). A repository the app had "
@@ -2035,9 +2053,13 @@ def _git_change_next_steps(result: GitRepositoryChangeResponse) -> str:
         )
     else:
         where = (
-            f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}'). Credentials on a "
-            'managed repository the app left are revoked.'
+            f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}')."
         )
+        if left_managed and not result.is_managed_git_repo:
+            where += (
+                ' The Keboola-managed repository the app left will be deleted, with its credentials: tell the user '
+                'to update every reference to it (clones, remotes, CI, links).'
+            )
     return (
         f'{where} It did not copy any code and did not deploy: the code must already be in the repository. '
         'Call deploy_data_app to serve it.'
@@ -3338,16 +3360,16 @@ def _stored_git_repository(data_app: 'DataApp', configuration_id: str) -> str:
     repository = git.get('repository') if isinstance(git, Mapping) else None
     if not isinstance(repository, str) or not repository:
         raise ValueError(
-            f'Cannot change branch on configuration "{configuration_id}": the configuration stores no repository. '
+            f'Cannot keep the repository of configuration "{configuration_id}": the configuration stores none. '
             'Use change_data_app_git_repository(target="external", repository=..., auth_type=...).'
         )
     return repository
 
 
-def _git_update_hint(result: GitRepositoryChangeResponse | None) -> str:
+def _git_update_hint(result: GitRepositoryChangeResponse | None, *, left_managed: bool) -> str:
     if result is None:
         return 'The Git settings were already as requested. Nothing was changed.'
-    hint = _git_change_next_steps(result)
+    hint = _git_change_next_steps(result, left_managed=left_managed)
     if result.auth_type == ORGANIZATION_GIT_AUTH:
         hint += ' ' + _ORGANIZATION_CONNECTION_HINT
     return hint

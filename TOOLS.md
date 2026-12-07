@@ -2225,7 +2225,8 @@ Switches the git repository a **prod** data app (python-js or Streamlit) deploys
   back to "managed" gives a new empty repository: push the code with a token from
   `create_python_js_data_app_git_credential`, then deploy.
 - **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
-- Credentials on the old managed repository are revoked after a switch away from it.
+- A Keboola-managed repository the app leaves is deleted with its credentials: tell the user to update every
+  reference to it.
 - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
   it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
 - Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
@@ -2258,7 +2259,7 @@ Switches the git repository a **prod** data app (python-js or Streamlit) deploys
         }
       ],
       "default": null,
-      "description": "Required with target \"external\": the HTTP(S) or SSH URL of the repository, without credentials. None keeps the stored one."
+      "description": "HTTP(S) or SSH URL of the repository, without credentials. Required with target \"external\" when the app is on a Keboola-managed repository; an app already on an external repository keeps its stored one when this is None."
     },
     "branch": {
       "anyOf": [

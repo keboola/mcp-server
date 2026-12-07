@@ -5611,6 +5611,102 @@ async def test_change_data_app_git_repository_rejects_bad_arguments_before_any_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('kwargs', 'expected_call'),
+    [
+        pytest.param(
+            {'branch': 'dev'},
+            {'repository': 'r', 'branch': 'dev', 'auth': None},
+            id='branch_only_keeps_stored_repository_and_auth',
+        ),
+        pytest.param(
+            {'auth_type': 'none'},
+            {'repository': 'r', 'branch': None, 'auth': {'type': 'none'}},
+            id='auth_only_keeps_stored_repository',
+        ),
+    ],
+)
+async def test_change_data_app_git_repository_external_app_keeps_the_stored_repository(
+    mocker, git_change_setup, mcp_context_client: Context, kwargs: dict, expected_call: dict
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=False)),
+    )
+    git_change_setup.change_app_git_repository.return_value = None
+
+    await change_data_app_git_repository(
+        ctx=mcp_context_client, configuration_id='cfg-1', target='external', **kwargs
+    )
+
+    git_change_setup.change_app_git_repository.assert_awaited_once_with(
+        'app-1', target='external', entrypoint=None, **expected_call
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('is_managed', [True, None], ids=['managed', 'unknown'])
+async def test_change_data_app_git_repository_external_needs_a_repository_unless_already_external(
+    mocker, git_change_setup, mcp_context_client: Context, is_managed: bool | None
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=is_managed)),
+    )
+
+    with pytest.raises(ValueError, match='repository is required'):
+        await change_data_app_git_repository(
+            ctx=mcp_context_client, configuration_id='cfg-1', target='external', branch='dev'
+        )
+
+    git_change_setup.change_app_git_repository.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('is_managed', 'warns'), [(True, True), (False, False)], ids=['left_managed', 'was_external']
+)
+async def test_change_data_app_git_repository_warns_that_a_left_managed_repository_is_deleted(
+    mocker, git_change_setup, mcp_context_client: Context, is_managed: bool, warns: bool
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=is_managed)),
+    )
+    git_change_setup.change_app_git_repository.return_value = GitRepositoryChangeResponse(
+        https_url='https://github.com/acme/app', is_managed_git_repo=False, branch='main', config_version='4'
+    )
+
+    result = await change_data_app_git_repository(
+        ctx=mcp_context_client,
+        configuration_id='cfg-1',
+        target='external',
+        repository='https://github.com/acme/app',
+        auth_type='organization',
+    )
+
+    assert result.hint is not None
+    assert ('will be deleted' in result.hint) is warns
+    assert ('every reference' in result.hint) is warns
+
+
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_shows_the_api_message_of_a_400(
+    git_change_setup, mcp_context_client: Context
+) -> None:
+    git_change_setup.change_app_git_repository.side_effect = _git_change_error(
+        400, {'error': 'Branch "x y" is not a valid Git reference.'}
+    )
+
+    with pytest.raises(ValueError, match='Branch "x y" is not a valid Git reference') as excinfo:
+        await change_data_app_git_repository(
+            ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed', branch='x y'
+        )
+
+    assert 'Client error' not in str(excinfo.value)
+
+
+@pytest.mark.asyncio
 async def test_change_data_app_git_repository_rejects_a_draft(
     mocker, git_change_setup, mcp_context_client: Context
 ) -> None:
