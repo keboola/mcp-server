@@ -326,10 +326,24 @@ Rules (mirroring sandboxes-service `GitNode` and `OrganizationRepositoryValidato
 - `git_repository` and `git_auth` go together; only `git_auth='organization'` is supported.
 - The URL must be `https://<host>/<owner>/<repository>[.git]` on `github.com` or a `*.ghe.com` host — no embedded credentials, port, query, fragment or extra path. The stack's own list of GitHub hosts is authoritative; a host the stack has no GitHub App for fails at deploy time with an actionable message.
 - `authType: organization` and explicit credentials (`username`/`#password`/`#sshKey`) are mutually exclusive.
-- **Rebind**: `modify_python_js_data_app(configuration_id=PROD, git_repository=..., git_auth='organization')` rebinds an app that is already on an external repository (e.g. one bound with a personal access token); the stored credentials are dropped. An app on a Keboola-managed repo cannot be rebound (the managed repo is fixed when the app is created and the platform refuses organization auth on it) — create a new app instead. A `branch`-only update repoints the branch as for any external-git app.
+- **Changing the repository, branch or Git auth of an existing app**: always `change_data_app_git_repository` (see **Switch the git repository**), never an edit of the configuration's Git section. It checks that the target repository and branch can be read, handles managed and external apps, and revokes credentials on a repository the app left. `modify_python_js_data_app` on an existing app does the same for `branch`, and for `git_repository` + `git_auth='organization'` on an app already on an external repository: both call the same endpoint, they never write the Git section of the configuration. It refuses to move an app off a Keboola-managed repository (that deletes the repository); `change_data_app_git_repository` does that, and also covers the other auth types, the `managed` target and the Streamlit `entrypoint`.
 - Drafts and their preview links work as on a Keboola-managed repo. `deploy_data_app(mode='dev')` is rejected for every app.
 - `get_data_apps` / `modify_python_js_data_app` report such apps with `git_auth_type='organization'`.
 - When the deploy or the app run fails because the organization is not connected, or the GitHub App is not installed on the repository owner, the error carries the hint: someone who is both a Keboola organization admin and an owner of the GitHub organization installs the Keboola GitHub App first, then connects the GitHub organization, following https://help.keboola.com/management/organization/#connect-github (not a menu path, which most customer admins do not see). When the stack has no GitHub App for the repository's host, the error says so.
+
+---
+
+## Switch the git repository
+
+`change_data_app_git_repository(configuration_id=PROD, target='external'|'managed', repository=..., branch=..., entrypoint=..., auth_type=..., username=..., password=..., ssh_key=...)` calls `POST /v2/apps/{appId}/git-repo/change` of the sandboxes service. It serves every data app type (python-js and Streamlit; `entrypoint` is for Streamlit only). It moves a prod app between a Keboola-managed and an external repository, in both directions, or between two external repositories.
+
+- **It never copies code and never deploys.** To leave a managed repository: push the code to the target repository first, call the tool, then `deploy_data_app`. To go back to `managed`: the repository is new and empty; push the code with `create_python_js_data_app_git_credential`, then deploy.
+- **Close drafts first.** An app with open drafts answers `409 openDrafts`; the tool lists the drafts and asks for `delete_python_js_data_app_draft` on each.
+- **PATCH semantics.** An omitted `repository`, `branch` or `auth_type` keeps the stored value. `auth_type` may be omitted only when `repository` is the stored one.
+- **Auth.** `organization` (HTTPS GitHub URL, no stored credential), `password` (`username` + `password`, HTTPS URL), `ssh_key` (`ssh_key`, SSH URL), `none` (public repository). A URL with embedded credentials is refused locally. Secrets are sent once and are not part of the output or the logs.
+- **Result.** `response='changed'` with the repository, branch, `auth_type` and `config_version`, or `'unchanged'` when the platform answered `204`.
+- **Conflicts.** Each `409` reason (`openDrafts`, `targetUnreachable`, `branchNotFound`, `appBusy`, `configurationChanged`, `configurationNotFound`, `managedRepositoryNotFound`) becomes a message that says what to do. `appBusy` on any POST is first repeated a few times with a short delay. A `400` shows the API's own message.
+- A Keboola-managed repository the app leaves is deleted with its credentials; the hint tells the agent to have the user update every reference to it. An app already on an external repository keeps its stored repository (and credentials) when `repository` / `auth_type` are omitted.
 
 ---
 
@@ -377,7 +391,7 @@ Always call against the **prod** app's configuration ID — the draft has no man
 ### `modify_python_js_data_app(branch=...)`
 
 - **Type**: `Optional[str]`
-- **When valid**: draft create (paired with `parent_configuration_id`), create or rebind with `git_repository` (defaults to `main` there), and update of an external-git app. Rejected on other prod creates.
+- **When valid**: draft create (paired with `parent_configuration_id`) and create with `git_repository` (defaults to `main` there). On update it changes the branch through git-repo/change, like `change_data_app_git_repository(branch=...)`. Rejected on other prod creates.
 - **Semantics**: pins the draft to this branch (`parameters.dataApp.git.branch`). When unset, defaults to a freshly generated `'draft-<6-hex>'` (`_generate_default_draft_branch`), unique per draft. Must not be `main` (reserved for the prod app); must be non-empty and contain no whitespace.
 - **Uniqueness**: the generated default cannot collide. A branch the **agent supplies** still can — a descriptive name like `'add-revenue-filter'` reused across sessions already exists on the repo. That does not fail loudly: a bare `git checkout add-revenue-filter` in a fresh clone resolves to the stale `origin/add-revenue-filter` tip instead of branching off `main`. The tool's `change_summary` therefore instructs the agent to branch explicitly (`git fetch origin && git checkout -B <branch> --no-track origin/main` — `--no-track` so `origin/main` does not become the draft branch's upstream, which would make a bare `git push` target `main`) and, when deliberately resuming a branch, to verify `git rev-list --count <branch>..origin/main` is 0. If the push is then rejected as non-fast-forward, the branch holds unmerged commits from an abandoned draft — `git push --force-with-lease` or delete the remote branch first, never a bare `git checkout`. See **The stale-branch failure mode** below.
 

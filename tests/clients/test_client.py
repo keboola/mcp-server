@@ -120,6 +120,56 @@ class TestRawKeboolaClient:
         create_transport.assert_called_once_with(retry=retry)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('responses', 'retry', 'expected_calls', 'expected_error'),
+        [
+            pytest.param(
+                [(409, {'context': {'reason': 'appBusy'}}), (201, {'ok': True})], True, 2, None, id='busy_then_ok'
+            ),
+            pytest.param([(409, {'context': {'reason': 'appBusy'}})] * 5, True, 4, 'appBusy', id='busy_gives_up'),
+            pytest.param([(409, {'context': {'reason': 'openDrafts'}})], True, 1, 'openDrafts', id='other_reason'),
+            pytest.param([(409, {'error': 'no reason'})], True, 1, '409', id='no_reason'),
+            pytest.param([(409, {'context': {'reason': 'appBusy'}})], False, 1, 'appBusy', id='retry_opt_out'),
+        ],
+    )
+    async def test_post_retries_app_busy_conflict_a_few_times(
+        self,
+        raw_client: RawKeboolaClient,
+        mocker,
+        responses: list[tuple[int, dict]],
+        retry: bool,
+        expected_calls: int,
+        expected_error: str | None,
+    ) -> None:
+        """A 409 `appBusy` is repeated a bounded number of times; any other 409 and an opted-out call are not."""
+        sleep = mocker.patch('keboola_mcp_server.clients.base.asyncio.sleep', new_callable=AsyncMock)
+        queue = list(responses)
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            status, body = queue.pop(0)
+            return httpx.Response(status, json=body)
+
+        mocker.patch.object(raw_client, '_create_transport', return_value=httpx.MockTransport(handler))
+
+        if expected_error is None:
+            assert await raw_client.post('x', data={'a': 1}, retry=retry) == {'ok': True}
+        else:
+            with pytest.raises(httpx.HTTPStatusError, match=expected_error):
+                await raw_client.post('x', data={'a': 1}, retry=retry)
+
+        assert len(calls) == expected_calls
+        assert sleep.await_count == (expected_calls - 1 if retry else 0)
+
+    @pytest.mark.asyncio
+    async def test_post_returns_an_empty_dict_for_no_content(self, raw_client: RawKeboolaClient, mocker) -> None:
+        transport = httpx.MockTransport(lambda request: httpx.Response(204))
+        mocker.patch.object(raw_client, '_create_transport', return_value=transport)
+
+        assert await raw_client.post('x', data={}) == {}
+
+    @pytest.mark.asyncio
     async def test_service_client_post_forwards_the_retry_opt_out(self) -> None:
         """A service client's non-idempotent POST reaches the raw client still opted out of retries."""
         raw_client = Mock(spec=RawKeboolaClient)
