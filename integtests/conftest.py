@@ -468,10 +468,9 @@ def keboola_project(
     tables = _create_tables(storage_client)
     configs = _create_configs(storage_client)
 
-    if 'global-search' in token_info['owner'].get('features', []):
-        # Give the global search time to catch up on the changes done in the testing project.
-        # See https://help.keboola.com/management/global-search/#limitations for more info.
-        time.sleep(10)
+    # Give the global search time to catch up on the changes done in the testing project.
+    # See https://help.keboola.com/management/global-search/#limitations for more info.
+    time.sleep(10)
 
     LOG.info(f'Test setup for project {project_id} complete')
     yield ProjectDef(project_id=project_id, buckets=buckets, tables=tables, configs=configs)

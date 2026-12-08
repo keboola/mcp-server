@@ -63,7 +63,6 @@ SEARCH_ITEM_TYPE_TO_COMPONENT_TYPES: Mapping[SearchItemType, Sequence[str]] = {
     'workspace': ['other'],
 }
 
-GLOBAL_SEARCH_FEATURE = 'global-search'
 WORKSPACE_COMPONENT_ID = 'keboola.sandboxes'
 
 # Maps the tool's item types to the API types requested from the global-search endpoint. Some tool

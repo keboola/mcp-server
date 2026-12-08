@@ -28,10 +28,13 @@ class TestSearch:
 
     @pytest.fixture(autouse=True)
     def _mock_features(self, mocker: MockerFixture, mcp_context_client: Context):
-        """Disable storage-branches (no dual-fetch) and global-search (legacy textual path) features."""
+        """
+        Disables storage-branches (no dual-fetch). The global search finds nothing here (e.g. an index that has not
+        caught up yet), so textual search falls back to the client-side enumeration these tests cover.
+        """
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         keboola_client.has_feature = mocker.AsyncMock(return_value=False)
-        keboola_client.storage_client.is_enabled = mocker.AsyncMock(return_value=False)
+        keboola_client.storage_client.global_search = mocker.AsyncMock(return_value=_global_search_response())
 
     @pytest.mark.asyncio
     async def test_search_no_patterns(self, mcp_context_client: Context):
@@ -179,48 +182,20 @@ class TestSearch:
 
     @pytest.mark.asyncio
     async def test_search_with_regex_pattern(self, mocker: MockerFixture, mcp_context_client: Context):
-        """Test search with regex patterns."""
+        """A regex pattern in textual search is refused as documented; nothing is searched or enumerated."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-        project_id = await keboola_client.storage_client.project_id()
+        keboola_client.storage_client.bucket_list = mocker.AsyncMock(return_value=[])
 
-        # Mock bucket_list
-        keboola_client.storage_client.bucket_list = mocker.AsyncMock(
-            return_value=[
-                {'id': 'in.c-customer-data', 'name': 'customer-data', 'created': '2024-01-01T00:00:00Z'},
-                {'id': 'in.c-product-data', 'name': 'product-data', 'created': '2024-01-02T00:00:00Z'},
-            ]
-        )
+        with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
+            await search(
+                ctx=mcp_context_client,
+                patterns=['customer.*'],
+                item_types=(cast(SearchItemType, 'bucket'),),
+                mode='regex',
+            )
 
-        # Mock other endpoints
-        keboola_client.storage_client.table_list = mocker.AsyncMock(return_value=[])
-        keboola_client.storage_client.component_list = mocker.AsyncMock(return_value=[])
-        keboola_client.storage_client.workspace_list = mocker.AsyncMock(return_value=[])
-
-        result = await search(
-            ctx=mcp_context_client,
-            patterns=['customer.*'],
-            item_types=(cast(SearchItemType, 'bucket'),),
-            mode='regex',
-        )
-
-        assert result.hits == [
-            SearchHit(
-                bucket_id='in.c-customer-data',
-                item_type='bucket',
-                updated='2024-01-01T00:00:00Z',
-                name='customer-data',
-                links=[
-                    Link(
-                        type='ui-detail',
-                        title='Bucket: customer-data',
-                        url=(
-                            f'https://connection.test.keboola.com/admin/projects/{project_id}'
-                            '/storage/in.c-customer-data'
-                        ),
-                    )
-                ],
-            ),
-        ]
+        keboola_client.storage_client.global_search.assert_not_called()
+        keboola_client.storage_client.bucket_list.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_search_default_parameters(self, mocker: MockerFixture, mcp_context_client: Context):
@@ -343,6 +318,9 @@ class TestSearch:
         keboola_client.storage_client.workspace_list = mocker.AsyncMock(return_value=[])
 
         # Test pagination
+        # An empty global search falls back to the enumeration only on the first page, so this enumeration paging
+        # test drives the fallback through a failing global search, which falls back on every page.
+        keboola_client.storage_client.global_search = mocker.AsyncMock(side_effect=RuntimeError('index unavailable'))
         result = await search(ctx=mcp_context_client, patterns=['test'], limit=2, offset=0)
         assert result.hits == [
             SearchHit(
@@ -1045,10 +1023,12 @@ class TestGlobalTextualSearch:
     """Test cases for the textual search backed by the SAPI global-search endpoint."""
 
     @pytest.fixture(autouse=True)
-    def _enable_global_search(self, mocker: MockerFixture, mcp_context_client: Context):
-        """Enable the global-search feature so that textual search uses the server-side endpoint."""
+    def _no_feature_lookup(self, mocker: MockerFixture, mcp_context_client: Context):
+        """No project feature gates the global-search endpoint (Connection removed `global-search`, DMD-1728)."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-        keboola_client.storage_client.is_enabled = mocker.AsyncMock(return_value=True)
+        keboola_client.storage_client.is_enabled = mocker.AsyncMock(
+            side_effect=AssertionError('textual search must not look up a project feature')
+        )
 
     @pytest.mark.asyncio
     async def test_search_maps_global_search_items(self, mocker: MockerFixture, mcp_context_client: Context):

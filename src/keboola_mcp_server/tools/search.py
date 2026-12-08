@@ -25,7 +25,6 @@ from keboola_mcp_server.tools.components.utils import get_nested
 from keboola_mcp_server.tools.search_global import _global_textual_search
 from keboola_mcp_server.tools.search_models import (
     DEFAULT_GLOBAL_SEARCH_LIMIT,
-    GLOBAL_SEARCH_FEATURE,
     MAX_GLOBAL_SEARCH_LIMIT,
     WORKSPACE_COMPONENT_ID,
     PatternMatch,
@@ -556,16 +555,16 @@ async def search(
     tables_in_result = not spec.item_types or 'table' in spec.item_types
     governed = tables_in_result and await workspace_manager.is_governed()
 
-    if not governed and search_type == 'textual' and await client.storage_client.is_enabled(GLOBAL_SEARCH_FEATURE):
+    if not governed and search_type == 'textual':
         if mode == 'regex':
             raise ToolError(
                 'Regex patterns are not supported for textual search — it is a tokenized full-text name search. '
                 'Pass the plain name as the pattern, or use search_type="config-based" for regex matching inside '
                 'configurations.'
             )
-        # The global-search feature flag does not guarantee the project's index is populated (the bulk
-        # backfill is asynchronous) and the endpoint can fail transiently, so global search is a fast path
-        # with a safety net: fall back to client-side enumeration on any error, or when it finds nothing.
+        # No project feature gates the endpoint (Connection removed `global-search`, DMD-1728). The index can lag
+        # behind recent changes and the endpoint can fail transiently, so global search is a fast path with a
+        # safety net: fall back to client-side enumeration on any error, or when it finds nothing.
         try:
             output = await _global_textual_search(client, spec, limit=limit, offset=offset)
         except Exception:
@@ -576,8 +575,8 @@ async def search(
                 LOG.info('Global search returned no hits; falling back to client-side enumeration.')
                 output = await _enumeration_search(client, spec, limit=limit, offset=offset)
     else:
-        # Projects without the global-search feature use the legacy client-side enumeration;
-        # config-based search has no server-side equivalent and always runs client-side.
+        # Config-based search has no server-side equivalent, and a project that enforces row-level security is
+        # searched by the enumeration so that hidden tables stay hidden.
         output = await _enumeration_search(
             client, spec, limit=limit, offset=offset, workspace_manager=workspace_manager if governed else None
         )
@@ -607,8 +606,8 @@ async def _enumeration_search(
 ) -> SearchOutput:
     """
     Searches by enumerating the project's items client-side. Used for config-based search (which has no
-    server-side equivalent) and as the legacy fallback for textual search in projects without the
-    global-search feature.
+    server-side equivalent), for a project that enforces row-level security, and as the fallback when the
+    global search fails or finds nothing.
 
     :param workspace_manager: Set for a project that enforces row-level security, see `_fetch_tables`.
     """

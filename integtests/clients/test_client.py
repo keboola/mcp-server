@@ -32,11 +32,6 @@ class TestAsyncStorageClient:
     @pytest.mark.skip(reason='Unstable')
     async def test_global_search_with_results(self, storage_client: AsyncStorageClient, tables: list[TableDef]):
         search_for_name = 'test'
-        is_global_search_enabled = await storage_client.is_enabled('global-search')
-        if not is_global_search_enabled:
-            LOG.warning('Global search is not enabled in the project. Skipping test. Please enable it in the project.')
-            pytest.skip('Global search is not enabled in the project. Skipping test.')
-
         ret = await storage_client.global_search(query=search_for_name, types=['table'])
         assert isinstance(ret, GlobalSearchResponse)
         assert ret.all == len(tables)

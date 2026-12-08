@@ -26,7 +26,7 @@ ComponentResource = Literal['configuration', 'rows', 'state']
 StorageEventType = Literal['info', 'success', 'warn', 'error']
 
 # Project features that can be checked with the is_enabled method
-ProjectFeature = Literal['global-search', 'storage-branches', 'branches-merge-requests']
+ProjectFeature = Literal['storage-branches', 'branches-merge-requests']
 
 ItemType = Literal[
     'flow',
