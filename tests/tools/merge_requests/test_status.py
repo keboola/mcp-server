@@ -390,6 +390,12 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
             id='12a_merge_in_progress_reader',
         ),
         pytest.param(
+            12.1,
+            {'merge_blockers': ['merge_in_progress'], 'allowed_actions': ['request_review', 'update']},
+            'Another merge request of this project is being merged; this one can be merged after it finishes.',
+            id='12a_merge_in_progress_without_the_merge_action',
+        ),
+        pytest.param(
             13,
             {'session': PRODUCTION_WRITER},
             'Ready to merge; merge it from here with merge_merge_request(merge_request_id=42) (irreversible; branch '

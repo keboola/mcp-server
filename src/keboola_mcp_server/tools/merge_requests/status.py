@@ -328,7 +328,7 @@ def build_next_step(
         return f'Changes were requested{reason}; address them on the branch, then merge again.'
     if 'merge_in_progress' in merge_blockers:  # 12a: another merge request of the project is being merged
         lead = 'Another merge request of this project is being merged'
-        if not session.can_write:
+        if not (session.can_write and 'merge' in allowed_actions):
             return f'{lead}; this one can be merged after it finishes.'
         if session.on_mr_branch:
             return f'{lead}; wait until it finishes, then merge this one again with merge_merge_request.'
