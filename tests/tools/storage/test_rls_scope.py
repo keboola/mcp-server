@@ -518,6 +518,21 @@ async def test_search_looks_up_the_governed_state_only_when_a_table_can_be_in_th
 
 
 @pytest.mark.asyncio
+async def test_textual_regex_is_rejected_before_the_governed_state_is_looked_up(
+    mcp_context_client: Context, searchable_project: KeboolaClient
+) -> None:
+    """A project with row-level security is searched by the enumeration, which must not run a textual regex either."""
+    manager = _workspace_manager(mcp_context_client)
+    manager.is_governed.return_value = True
+
+    with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
+        await search(mcp_context_client, patterns=['us.*'], mode='regex', limit=20, offset=0)
+
+    manager.is_governed.assert_not_awaited()
+    searchable_project.storage_client.table_list.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_global_search_that_does_not_ask_for_tables_carries_no_table_count(
     mocker: MockerFixture, mcp_context_client: Context, searchable_project: KeboolaClient
 ) -> None:

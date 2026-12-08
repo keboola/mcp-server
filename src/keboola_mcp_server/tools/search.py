@@ -527,6 +527,15 @@ async def search(
         -> Returns data apps where script/config sections contain the keyword and includes `match_scopes`
     """
 
+    # Rejected up front, in every project: textual search is a tokenized full-text name search, also where a project
+    # with row-level security is searched by the enumeration.
+    if search_type == 'textual' and mode == 'regex':
+        raise ToolError(
+            'Regex patterns are not supported for textual search — it is a tokenized full-text name search. '
+            'Pass the plain name as the pattern, or use search_type="config-based" for regex matching inside '
+            'configurations.'
+        )
+
     spec = SearchSpec(
         patterns=patterns,
         item_types=item_types,
@@ -556,12 +565,6 @@ async def search(
     governed = tables_in_result and await workspace_manager.is_governed()
 
     if not governed and search_type == 'textual':
-        if mode == 'regex':
-            raise ToolError(
-                'Regex patterns are not supported for textual search — it is a tokenized full-text name search. '
-                'Pass the plain name as the pattern, or use search_type="config-based" for regex matching inside '
-                'configurations.'
-            )
         # No project feature gates the endpoint (Connection removed `global-search`, DMD-1728). The index can lag
         # behind recent changes and the endpoint can fail transiently, so global search is a fast path with a
         # safety net: fall back to client-side enumeration on any error, or when it finds nothing.
