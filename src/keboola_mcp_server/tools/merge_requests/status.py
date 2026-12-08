@@ -331,7 +331,10 @@ def build_next_step(
         if not (session.can_write and 'merge' in allowed_actions):
             return f'{lead}; this one can be merged after it finishes.'
         if session.on_mr_branch:
-            return f'{lead}; wait until it finishes, then merge this one again with merge_merge_request.'
+            return (
+                f'{lead}; wait until it finishes, then merge this one again with merge_merge_request.'
+                f'{ui_read_only_note()}'
+            )
         if session.on_production:
             return f'{lead}; wait until it finishes, then merge this one from here with merge_merge_request({mr_arg}).'
         return (

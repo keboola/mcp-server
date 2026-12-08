@@ -366,7 +366,10 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
         pytest.param(
             12.1,
             {'state': 'approved', 'derived_state': 'approved', 'merge_blockers': ['merge_in_progress']},
-            'Another merge request of this project is being merged; wait until it finishes, then merge this one again with merge_merge_request.',
+            'Another merge request of this project is being merged; wait until it finishes, then merge this one '
+            'again with merge_merge_request. Note: the merge request is approved, which makes this branch read-only '
+            'in the Keboola UI; if Kai becomes unavailable on it, continue from a production chat with '
+            'merge_request_id=42',
             id='12a_merge_in_progress_on_branch',
         ),
         pytest.param(
