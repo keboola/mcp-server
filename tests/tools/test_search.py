@@ -1133,18 +1133,43 @@ class TestGlobalTextualSearch:
         assert result.hits[0].branch_name == 'my-dev-branch'
 
     @pytest.mark.asyncio
-    async def test_search_does_not_widen_when_paginating(self, mocker: MockerFixture, mcp_context_client: Context):
-        """An empty page with non-zero offset must not trigger the all-branches retry."""
+    async def test_search_later_page_keeps_the_all_branches_scope(
+        self, mocker: MockerFixture, mcp_context_client: Context
+    ):
+        """
+        Hits that live only in other branches widen the search on page 1; a later page of the same query widens too,
+        so it pages through the same all-branches results instead of falling back to the enumeration.
+        """
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-        keboola_client.storage_client.global_search = mocker.AsyncMock(return_value=_global_search_response())
-
-        result = await search(ctx=mcp_context_client, patterns=['users'], offset=10)
-
-        keboola_client.storage_client.global_search.assert_called_once_with(
-            query='users', types=[], limit=50, offset=10, branch_scope='current'
+        other_branch_page = GlobalSearchResponse.model_validate(
+            {
+                'all': 30,
+                'items': [
+                    _global_search_item(
+                        'in.c-dev.users',
+                        'users',
+                        'table',
+                        full_path={'bucket': {'id': 'in.c-dev'}, 'branch': {'id': 9, 'name': 'dev'}},
+                    )
+                ],
+                'byType': {'table': 30},
+                'byProject': {},
+            }
         )
-        assert result.hits == []
-        assert result.branch_scope == 'current-branch'
+        keboola_client.storage_client.global_search = mocker.AsyncMock(
+            side_effect=[_global_search_response(), other_branch_page]
+        )
+        enum_mock = mocker.patch('keboola_mcp_server.tools.search._enumeration_search', new=mocker.AsyncMock())
+
+        result = await search(ctx=mcp_context_client, patterns=['users'], limit=20, offset=20)
+
+        assert keboola_client.storage_client.global_search.call_args_list == [
+            call(query='users', types=[], limit=20, offset=20, branch_scope='current'),
+            call(query='users', types=[], limit=20, offset=20, branch_scope='all'),
+        ]
+        enum_mock.assert_not_awaited()
+        assert [h.table_id for h in result.hits] == ['in.c-dev.users']
+        assert result.branch_scope == 'all-branches'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -155,9 +155,11 @@ async def _global_textual_search(
     branch_scope: Literal['current', 'all'] = 'current'
     responses = await query(branch_scope)
     hits = collect(responses)
-    if not hits and offset == 0:
+    if sum(response.all for response in responses) == 0 or (not hits and offset == 0):
         # Nothing in the current branch context — widen to the whole project so that items living
         # in other branches can be discovered. Hits carry branch_id/branch_name for attribution.
+        # A query that matches nothing in the current branch widens on every page, so all its pages
+        # come from the same scope; the first page also widens when type narrowing dropped every hit.
         branch_scope = 'all'
         responses = await query(branch_scope)
         hits = collect(responses)
