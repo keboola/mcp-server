@@ -80,7 +80,7 @@ is `None` after a successful merge.
 |---|---|
 | `state` | Raw API state: `development`, `in_review`, `approved`, `in_merge`, `published`, `canceled`. Typed `str`: an unknown value never fails a response. |
 | `derived_state` | What the UI badge shows: `in_development`, `in_review`, `approved`, `in_merge`, `merged`, `closed`, `rejected`, or `unknown` for an unrecognized raw state. |
-| `merge_blockers` | Everything currently blocking a merge: `conflicts`, `approvals`, `state` (plus any kind the backend serializes). Informational: the backend's merge check is the authority. |
+| `merge_blockers` | Everything currently blocking a merge. The backend serializes them in the order `state`, `review_not_requested`, `approvals`, `merge_in_progress`, `conflicts`, and any kind it adds later is kept. The local fallback derives only `conflicts`, `approvals` and `state`. Informational: the backend's merge check is the authority. |
 | `mergeable` | `True` only when nothing blocks and conflicts were checked. `None` when conflicts were not fetched. `False` right after a backend refusal. |
 | `allowed_actions` | Actions the state machine permits (state only): `request_review`, `approve`, `request_changes`, `merge`, `update`, `resolve_conflicts`. |
 | `viewer` | `is_creator`, `has_approved`. Both `None` when the caller's admin id is unknown (OAuth or a scoped token). |
@@ -95,7 +95,9 @@ Derivation rules (`status.py`):
   state is mapped. An unknown raw state gives `unknown`.
 - `derive_merge_blockers`: `conflicts` when the live list is non-empty; `approvals` when `state ==
   in_review`; `state` for `in_merge`, `published`, `canceled` **and any unknown state**, so the answer is
-  "no" whenever the server is unsure, never "mergeable".
+  "no" whenever the server is unsure, never "mergeable". `review_not_requested` (a development MR in a
+  project that requires approvals) and `merge_in_progress` (another MR of the project is being merged) come
+  only from the backend; they are never derived locally.
 - **Server-first:** each derivation prefers the field Connection will serialize
   ([DMD-1988](https://linear.app/keboola/issue/DMD-1988)): `derivedState`, `mergeBlockers`,
   `allowedActions`, `viewer`. The local tables are fallbacks to delete once the backend ships the fields.
@@ -103,9 +105,11 @@ Derivation rules (`status.py`):
 
 ### `next_step` — the deterministic guide
 
-`build_next_step` (`status.py`) is a decision table. The first matching row wins. Rows are evaluated with
-the session context (`SessionContext`: on the MR's branch / on production / another development branch,
-and whether the caller can write).
+`build_next_step` (`status.py`) is a decision table, rows 0–15 plus 10a and 12a. The first matching row
+wins. Rows are evaluated with the session context (`SessionContext`: on the MR's branch / on production /
+another development branch, and whether the caller can write). A blocker that can be acted on now
+(conflicts, approvals, a review to request) wins over waiting for another merge, and waiting wins over the
+"Ready" rows 13/14. Rows 10a and 12a use the same sentences as the kbagent CLI.
 
 | # | Condition | Guidance |
 |---|---|---|
@@ -120,13 +124,15 @@ and whether the caller can write).
 | 8 | Approvals block, caller is the creator | Waiting for approval; you cannot approve your own MR. |
 | 9 | Approvals block, caller can write | Approve or request changes. |
 | 10 | Approvals block, caller cannot write | Waiting for a reviewer's approval. |
-| 11 | The backend just refused with `not_ready` | In `development`: the project requires approvals, request a review. Otherwise a merge lock or another MR in progress: wait, then merge again. |
+| 10a | `review_not_requested` | The project requires approvals and no review has been requested yet: request a review (`request_merge_request_review`; by id from production, hand-off from another branch). Without write access or without `request_review` in `allowed_actions`: ask the author or a project admin to request one. A rejected MR first gets "Changes were requested (reason); address them on the branch first." |
+| 11 | The backend just refused with `not_ready`, and `merge_in_progress` is not among the blockers | In `development`: the project requires approvals, request a review. Otherwise a merge lock or another MR in progress: wait, then merge again. |
 | 12 | `rejected` | Changes were requested (with the reason from the activity log); fix the branch, then merge again. |
+| 12a | `merge_in_progress` | Another MR of the project is being merged: wait until it finishes, then merge this one again (`merge_merge_request`; by id from production, hand-off from another branch). Without write access or without `merge` in `allowed_actions`: this one can be merged after it finishes. |
 | 13 | `merge` allowed, caller not on the MR's branch | From production and the caller can write: merge here with `merge_request_id` (irreversible); without write access it falls through to row 15. From another branch: hand off. |
 | 14 | `merge` allowed, caller on the MR's branch and can write | Ready: merge (irreversible, the branch is deleted afterwards). |
 | 15 | otherwise | Show the MR (read-only). |
 
-Rows 6 and 14 append a note when the MR is `in_review` or `approved`: the branch is read-only in the UI,
+Rows 6, 12a and 14 append a note when the MR is `in_review` or `approved`: the branch is read-only in the UI,
 so if Kai becomes unavailable there, continue from production with `merge_request_id`.
 
 ### Merge
@@ -230,7 +236,7 @@ docstring.
 | 8 tools; `update_merge_request` dropped | 9 tools, `update_merge_request` added | Tool docstring: disarming auto-merge (`auto_merge='none'`) and changing reviewers. |
 | `submit_merge_request_for_review`, `reject_merge_request`, `resolve_config_conflict` | `request_merge_request_review`, `request_merge_request_changes`, `resolve_merge_request_conflict` | Reason not recorded. The tool docstring stresses that the reviewer's "reject" is not terminal (the MR returns to `development`). |
 | Single module `tools/merge_requests.py` | Package `tools/merge_requests/` (`tools`, `status`, `conflicts`, `models`) | `status.py` / `conflicts.py` docstrings: pure functions, no I/O. |
-| Status: `mergeable`, `blocked_reason`, `action_required`; precedence state → conflicts → approvals; required approvals read from project metadata | `derived_state`, `merge_blockers` (a list, so blockers do not mask each other), `allowed_actions`, `viewer`, and a 16-row (0–15) `next_step` table; no required-approvals lookup (the `in_review` state carries it) | `status.py` docstring: a port of the kbagent CLI's tables "so the two clients cannot disagree", server-first for DMD-1988. |
+| Status: `mergeable`, `blocked_reason`, `action_required`; precedence state → conflicts → approvals; required approvals read from project metadata | `derived_state`, `merge_blockers` (a list, so blockers do not mask each other), `allowed_actions`, `viewer`, and a `next_step` table of rows 0–15 plus 10a and 12a; no required-approvals lookup (the `in_review` state carries it) | `status.py` docstring: a port of the kbagent CLI's tables "so the two clients cannot disagree", server-first for DMD-1988. |
 | Merge, request-review and the conflict tools are branch-only | Only `create_merge_request` is branch-only; the others also work from production with an explicit `merge_request_id` | `tools/constants.py` comment: kbc-ui blocks Kai on a branch whose MR is `in_review` or `approved` (K1), exactly when merge and conflicts are needed. |
 | Role gate: `admin` / `share` only | `admin` / `share` **or any OAuth session** | `mcp.py` comment: same carve-out as the flow tools. Whether an OAuth session's `verify_token` carries `admin.role` is not verified yet; a live test is open in DMD-2246. |
 | `create_merge_request` and `resolve_config_conflict` plain writes; only merge `destructiveHint` | `resolve_merge_request_conflict` and `update_merge_request` are `destructiveHint=True`; create stays non-destructive | `add_merge_request_tools` comment: repo convention, replacing or deleting existing content is destructive. |

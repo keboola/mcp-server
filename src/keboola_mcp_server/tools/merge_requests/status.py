@@ -208,7 +208,10 @@ def build_next_step(
     project_url: str | None = None,
 ) -> str:
     """
-    The 15-row decision table (RFC "next_step — the deterministic guide"); the first matching row wins.
+    The decision table (RFC "next_step — the deterministic guide"), rows 0-15 plus 10a and 12a; the first matching
+    row wins. Rows 10a (`review_not_requested`) and 12a (`merge_in_progress`) read blockers that only the backend
+    serializes; they are never derived locally. A blocker that can be acted on now (conflicts, approvals, a review
+    to request) wins over waiting for another merge, and waiting wins over the "Ready" rows 13/14.
 
     Handoff rows (1, 5, 13) are written for Kai, where a chat is pinned to one branch and kbc-ui blocks the chat
     in a branch whose merge request is `in_review` / `approved`: from a production session they say "do it from
@@ -290,7 +293,26 @@ def build_next_step(
         if session.can_write:  # 9
             return 'Approve it (approve_merge_request) or request changes (request_merge_request_changes).'
         return "Waiting for a reviewer's approval."  # 10
-    if last_refusal == 'not_ready':  # 11
+    if 'review_not_requested' in merge_blockers:  # 10a: the project requires approvals and none was requested
+        rejected = ''
+        if derived_state == 'rejected':
+            reason = f' ({rejection_reason})' if rejection_reason else ''
+            rejected = f'Changes were requested{reason}; address them on the branch first. '
+        lead = f'{rejected}This project requires approvals before a merge and no review has been requested yet'
+        can_request = session.can_write and 'request_review' in allowed_actions
+        if can_request and session.on_mr_branch:
+            return f'{lead}; request a review (request_merge_request_review).'
+        if can_request and session.on_production:
+            return f'{lead}; request a review from here with request_merge_request_review({mr_arg}).'
+        if can_request:  # from another development branch: hand off
+            return (
+                f'{lead}; request one from a chat on {branch}{link} or from a production chat with '
+                f'request_merge_request_review({mr_arg}). Tell the user, including the link.'
+            )
+        return f'{lead}; ask the author or a project admin to request a review.'
+    # A not_ready refusal while another merge request is being merged is that merge, not missing approvals:
+    # row 12a says to wait instead of requesting a review (which would make the branch read-only in kbc-ui).
+    if last_refusal == 'not_ready' and 'merge_in_progress' not in merge_blockers:  # 11
         backend = f' Backend: {refusal_message}' if refusal_message else ''
         if state == 'development':
             return (
@@ -304,6 +326,21 @@ def build_next_step(
     if derived_state == 'rejected':  # 12
         reason = f' ({rejection_reason})' if rejection_reason else ''
         return f'Changes were requested{reason}; address them on the branch, then merge again.'
+    if 'merge_in_progress' in merge_blockers:  # 12a: another merge request of the project is being merged
+        lead = 'Another merge request of this project is being merged'
+        if not (session.can_write and 'merge' in allowed_actions):
+            return f'{lead}; this one can be merged after it finishes.'
+        if session.on_mr_branch:
+            return (
+                f'{lead}; wait until it finishes, then merge this one again with merge_merge_request.'
+                f'{ui_read_only_note()}'
+            )
+        if session.on_production:
+            return f'{lead}; wait until it finishes, then merge this one from here with merge_merge_request({mr_arg}).'
+        return (
+            f'{lead}; once it finishes, merge this one from a chat on {branch}{link} or from a production chat with '
+            f'merge_merge_request({mr_arg}). Tell the user, including the link.'
+        )
     if 'merge' in allowed_actions:
         if session.on_mr_branch:
             if session.can_write:  # 14
