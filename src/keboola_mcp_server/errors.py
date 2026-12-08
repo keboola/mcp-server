@@ -28,7 +28,7 @@ from keboola_mcp_server.clients.encryption import REDACTED_SECRET_VALUE
 from keboola_mcp_server.clients.storage import StorageEventType
 from keboola_mcp_server.config import deployed_sa_token_path
 from keboola_mcp_server.mcp import CONVERSATION_ID, AggregateError, ServerState, get_http_request_or_none
-from keboola_mcp_server.redaction import ExceptionText, contains_secret, exception_text
+from keboola_mcp_server.redaction import ExceptionText, arguments_carry_secret, exception_text
 
 LOG = logging.getLogger(__name__)
 F = TypeVar('F', bound=Callable[..., Any])
@@ -113,7 +113,7 @@ class SanitizedLoggingMiddleware(LoggingMiddleware):
         log_text = getattr(error, 'log_text', None)
         if log_text is None:
             arguments = getattr(context.message, 'arguments', None)
-            shown = exception_text(error, contains_secret(arguments or {}))
+            shown = exception_text(error, arguments_carry_secret(arguments or {}))
             log_text = shown.text if shown.omitted else None
         if log_text is not None:
             message['error'] = log_text
@@ -145,7 +145,7 @@ def _bound_arguments(func: Callable, args: tuple, kwargs: dict) -> dict[str, Any
 def _carries_secret(tool_arguments: Mapping[str, Any]) -> bool:
     """True if the call carries a secret, or if that cannot be told."""
     try:
-        return contains_secret(
+        return arguments_carry_secret(
             {name: _JsonWrapper(data=value).model_dump(mode='json')['data'] for name, value in tool_arguments.items()}
         )
     except Exception:
@@ -174,7 +174,7 @@ def sanitized_failure(
     exception: BaseException, arguments: Mapping[str, Any] | None
 ) -> tuple[str, tuple[type, BaseException, Any]]:
     """The text and `exc_info` of a failed tool call that are fit for logs outside of `tool_errors`."""
-    carries_secret = contains_secret(arguments or {})
+    carries_secret = arguments_carry_secret(dict(arguments or {}))
     return exception_text(exception, carries_secret).text, _sanitized_exc_info(exception, carries_secret)
 
 

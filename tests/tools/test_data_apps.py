@@ -1,5 +1,7 @@
 import asyncio
 import copy
+import json
+import logging
 import re
 import sys
 from types import ModuleType
@@ -9,6 +11,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
 
 from keboola_mcp_server.clients.base import NEVER_SENT_ERRORS, JsonDict
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID, KeboolaClient
@@ -60,6 +63,7 @@ from keboola_mcp_server.tools.data_apps import (
     get_data_apps,
     modify_streamlit_data_app,
 )
+from tests.conftest import CANARY, formatted_logs
 
 
 @pytest.fixture
@@ -4206,7 +4210,6 @@ async def test_get_data_apps_detail_includes_last_run_failure(mocker, mcp_contex
 
 # ===== Tests for get_data_app_preview_link =====
 
-import logging  # noqa: E402
 
 from pydantic import ValidationError  # noqa: E402
 
@@ -5598,7 +5601,7 @@ async def test_change_data_app_git_repository_reports_nothing_changed_on_204(
 async def test_change_data_app_git_repository_rejects_bad_arguments_before_any_call(
     git_change_setup, mcp_context_client: Context, kwargs: dict, error_match: str
 ) -> None:
-    with pytest.raises(ValueError, match=error_match) as excinfo:
+    with pytest.raises((ValueError, ToolError), match=error_match) as excinfo:
         await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs)
 
     assert 'pw-secret' not in str(excinfo.value)
@@ -5833,3 +5836,70 @@ async def test_change_data_app_git_repository_passes_other_api_errors_through(
         await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed')
 
     assert excinfo.value is error
+
+
+@pytest.mark.parametrize(
+    'secret_arguments',
+    [
+        pytest.param(
+            {'repository': 'https://gitlab.com/a/b', 'auth_type': 'password', 'username': 'bot', 'password': CANARY},
+            id='password',
+        ),
+        pytest.param(
+            {
+                'repository': 'git@github.com:a/b.git',
+                'auth_type': 'ssh_key',
+                'ssh_key': f'-----BEGIN OPENSSH PRIVATE KEY-----\n{CANARY}\n-----END OPENSSH PRIVATE KEY-----',
+            },
+            id='ssh_key',
+        ),
+    ],
+)
+@pytest.mark.parametrize('fails', [False, True], ids=['success', 'failure'])
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_keeps_the_secret_out_of_events_and_logs(
+    git_change_setup, mcp_context_client: Context, caplog, secret_arguments: dict, fails: bool
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    caplog.set_level(logging.DEBUG)
+    if fails:
+        git_change_setup.change_app_git_repository.side_effect = RuntimeError(f'upstream echoed {CANARY}')
+    else:
+        git_change_setup.change_app_git_repository.return_value = None
+
+    call = change_data_app_git_repository(
+        ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='external', **secret_arguments
+    )
+    if fails:
+        with pytest.raises(Exception) as excinfo:
+            await call
+        assert excinfo.value.__cause__ is not None
+    else:
+        await call
+
+    event = keboola_client.storage_client.trigger_event.await_args.kwargs
+    assert event['event_type'] == ('error' if fails else 'success')
+    assert CANARY not in event['message']
+    assert CANARY not in json.dumps(event['params'])
+    assert CANARY not in formatted_logs(caplog)
+
+
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_without_a_secret_reports_its_arguments(
+    git_change_setup, mcp_context_client: Context
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    git_change_setup.change_app_git_repository.return_value = None
+
+    await change_data_app_git_repository(
+        ctx=mcp_context_client,
+        configuration_id='cfg-pyjs-1',
+        target='external',
+        repository='https://github.com/acme/app',
+        auth_type='organization',
+    )
+
+    event = keboola_client.storage_client.trigger_event.await_args.kwargs
+    values = {argument['key']: argument['value'] for argument in event['params']['tool']['arguments']}
+    assert values['repository'] == '"https://github.com/acme/app"'
+    assert values['password'] == 'null'

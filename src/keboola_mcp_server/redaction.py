@@ -1,8 +1,8 @@
 """
 Keeps secrets out of tool-call telemetry by failing closed.
 
-A tool call that carries any secret (a '#' key, an update of a secret path, or text showing a secret key)
-is reported without its argument values and without its failure text, instead of trying to mask the values
+A tool call that carries any secret (a '#' key, an update of a secret path, text showing a secret key, or
+a tool argument listed in `_SECRET_ARGUMENTS`) is reported without its argument values and without its failure text, instead of trying to mask the values
 and to find them again wherever they are echoed. The detection is deliberately conservative: a false
 positive only costs some telemetry detail.
 """
@@ -19,6 +19,9 @@ MAX_EXAMINED_LEN = 1_000_000
 _MAX_DECODED_LEN = 10_000
 _MAX_DECODE_DEPTH = 3
 
+# Tool arguments whose value is a secret although nothing in it shows that. A new tool argument that takes a
+# plain secret must be listed here, or it reaches Storage events and logs in clear.
+_SECRET_ARGUMENTS = frozenset({'password', 'ssh_key'})
 # Keys of path-based update operations (e.g. `update_config`'s `parameter_updates`) that carry the value
 # written to the `path`.
 _PATH_UPDATE_VALUE_KEYS = frozenset({'value', 'search_for', 'replace_with'})
@@ -88,6 +91,13 @@ def contains_secret(value: Any) -> bool:
         return _contains_secret(value, 0)
     except RecursionError:
         return True
+
+
+def arguments_carry_secret(arguments: dict[str, Any]) -> bool:
+    """True if the arguments of a tool call carry a secret, or if that cannot be told. Never raises."""
+    if any(arguments.get(name) is not None for name in _SECRET_ARGUMENTS):
+        return True
+    return contains_secret(arguments)
 
 
 def exception_text(exception: BaseException, call_carries_secret: bool) -> ExceptionText:

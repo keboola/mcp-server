@@ -20,6 +20,7 @@ from keboola_mcp_server.scope import SCOPE_KEY, SessionScope
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.tools.constants import BOOTSTRAP_TOOLS, MERGE_REQUEST_SESSION_BOUND_TOOLS
 from keboola_mcp_server.workspace import WorkspaceManager
+from tests.conftest import CANARY, formatted_logs
 
 
 def _tool(name: str, read_only: bool = False, tags: set[str] | None = None) -> MagicMock:
@@ -1052,3 +1053,17 @@ class TestClientForProject:
         )
 
         assert client.legacy_storage_token == 'kbc_at_abc'
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'shown'),
+    [
+        pytest.param({'password': CANARY}, False, id='password'),
+        pytest.param({'ssh_key': CANARY}, False, id='ssh_key'),
+        pytest.param({'password': None, 'ssh_key': None}, True, id='unset'),
+    ],
+)
+def test_failed_project_log_hides_a_plain_named_secret(caplog, arguments: dict, shown: bool) -> None:
+    MultiProjectMiddleware._log_failed_project(1, RuntimeError(f'upstream echoed {CANARY}'), arguments)
+
+    assert (CANARY in formatted_logs(caplog)) is shown
