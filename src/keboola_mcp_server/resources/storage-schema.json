@@ -605,6 +605,71 @@
                     "type": "string",
                     "enum": ["copy", "direct-grant"],
                     "description": "How data is unloaded to Storage. 'copy' (default) copies workspace tables into Storage after the job. 'direct-grant' grants the workspace SELECT/INSERT/UPDATE/DELETE/TRUNCATE privileges directly on the destination Storage table (used by data apps with Storage Access enabled). With 'direct-grant', the 'source' field is not required."
+                  },
+                  "time_partitioning": {
+                    "type": "object",
+                    "description": "BigQuery only. Time partitioning of the destination table. Applied only when output mapping creates the table; an existing table keeps its layout. Cannot be combined with 'range_partitioning'.",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "enum": ["HOUR", "DAY", "MONTH", "YEAR"],
+                        "description": "Partition granularity. HOUR is not available for a DATE column."
+                      },
+                      "field": {
+                        "type": "string",
+                        "description": "Partitioning column of type DATE, DATETIME or TIMESTAMP. Omit to partition by ingestion time."
+                      },
+                      "expiration_ms": {
+                        "type": ["string", "integer"],
+                        "description": "Time in milliseconds for which BigQuery keeps a partition"
+                      }
+                    },
+                    "required": ["type"]
+                  },
+                  "range_partitioning": {
+                    "type": "object",
+                    "description": "BigQuery only. Integer range partitioning of the destination table. Applied only when output mapping creates the table; an existing table keeps its layout. Cannot be combined with 'time_partitioning'.",
+                    "properties": {
+                      "field": {
+                        "type": "string",
+                        "description": "Partitioning column of type INT64"
+                      },
+                      "range": {
+                        "type": "object",
+                        "properties": {
+                          "start": {
+                            "type": ["string", "integer"],
+                            "description": "Start of the range (inclusive)"
+                          },
+                          "end": {
+                            "type": ["string", "integer"],
+                            "description": "End of the range (exclusive)"
+                          },
+                          "interval": {
+                            "type": ["string", "integer"],
+                            "description": "Width of each partition"
+                          }
+                        },
+                        "required": ["start", "end", "interval"]
+                      }
+                    },
+                    "required": ["field", "range"]
+                  },
+                  "clustering": {
+                    "type": "object",
+                    "description": "BigQuery only. Clustering of the destination table. Applied only when output mapping creates the table; an existing table keeps its layout.",
+                    "properties": {
+                      "fields": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Clustering columns in clustering order"
+                      }
+                    },
+                    "required": ["fields"]
                   }
                 },
                 "required": ["destination"],
