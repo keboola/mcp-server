@@ -42,6 +42,8 @@ def test_load_schema(schema_name, expected_keywords):
         ('tests/resources/storage/storage_valid_5.json'),
         # 6. Output tables with the BigQuery layout: time partitioning with clustering, and integer range partitioning
         ('tests/resources/storage/storage_valid_6.json'),
+        # 7. Output table with a lower-case time_partitioning type and a null expiration_ms, as output mapping accepts
+        ('tests/resources/storage/storage_valid_7.json'),
     ],
 )
 def test_validate_storage_valid(valid_storage_path: str):
@@ -80,6 +82,16 @@ def test_validate_storage_valid(valid_storage_path: str):
         ('tests/resources/storage/storage_invalid_9.json'),
         # 10. An output table sets both time_partitioning and range_partitioning
         ('tests/resources/storage/storage_invalid_10.json'),
+        # 11. The range_partitioning of an output table misses the required field
+        ('tests/resources/storage/storage_invalid_11.json'),
+        # 12. The range_partitioning of an output table misses the required range
+        ('tests/resources/storage/storage_invalid_12.json'),
+        # 13. The range of a range_partitioning misses the required interval
+        ('tests/resources/storage/storage_invalid_13.json'),
+        # 14. The time_partitioning type is not HOUR, DAY, MONTH or YEAR
+        ('tests/resources/storage/storage_invalid_14.json'),
+        # 15. The clustering of an output table has no fields
+        ('tests/resources/storage/storage_invalid_15.json'),
     ],
 )
 def test_validate_storage_invalid(invalid_storage_path: str):

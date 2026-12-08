@@ -1607,7 +1607,8 @@ IMPORTANT CONSIDERATIONS:
 - BIGQUERY PARTITIONING AND CLUSTERING: an output table accepts `time_partitioning`, `range_partitioning` and
   `clustering` (see Example 5). PARTITION BY / CLUSTER BY in the SQL only shape the workspace table; the Storage
   table gets its layout from these keys. They apply when output mapping creates the table, so set them before
-  the first run; an existing table keeps its layout.
+  the first run; an existing table keeps its layout and its partitioning cannot be changed in place.
+- To change the clustering of an existing BigQuery table use `update_table_clustering`.
 
 WORKFLOW:
 1. Call get_configs to retrieve current transformation structure and identify block_id/code_id values
@@ -1696,11 +1697,20 @@ Example 4 - Update storage mappings:
     }
   )
 
-Example 5 - Partition and cluster a BigQuery output table:
+Example 5 - Partition and cluster a BigQuery output table (storage is a COMPLETE REPLACEMENT: keep every
+existing input and output mapping unchanged and only add the layout keys to the output table):
   update_sql_transformation(
     configuration_id="12345",
     change_description="Partitioned the output by day and clustered it by deal",
     storage={
+      "input": {
+        "tables": [
+          {
+            "source": "in.c-main.orders",
+            "destination": "orders"
+          }
+        ]
+      },
       "output": {
         "tables": [
           {
