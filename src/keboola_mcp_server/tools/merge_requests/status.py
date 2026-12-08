@@ -310,7 +310,9 @@ def build_next_step(
                 f'request_merge_request_review({mr_arg}). Tell the user, including the link.'
             )
         return f'{lead}; ask the author or a project admin to request a review.'
-    if last_refusal == 'not_ready':  # 11
+    # A not_ready refusal while another merge request is being merged is that merge, not missing approvals:
+    # row 12a says to wait instead of requesting a review (which would make the branch read-only in kbc-ui).
+    if last_refusal == 'not_ready' and 'merge_in_progress' not in merge_blockers:  # 11
         backend = f' Backend: {refusal_message}' if refusal_message else ''
         if state == 'development':
             return (

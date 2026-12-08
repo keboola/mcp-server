@@ -462,6 +462,12 @@ def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: s
             id='precedence_conflicts_before_approvals',
         ),
         pytest.param(
+            {'merge_blockers': ['merge_in_progress'], 'last_refusal': 'not_ready', 'refusal_message': 'Locked.'},
+            'Another merge request of this project is being merged; wait until it finishes',
+            'a not_ready refusal of a development merge request during another merge is that merge, not approvals',
+            id='precedence_merge_in_progress_before_not_ready_refusal',
+        ),
+        pytest.param(
             {'merge_blockers': ['review_not_requested', 'merge_in_progress']},
             'request a review',
             'a review the caller can request now wins over waiting for another merge',
