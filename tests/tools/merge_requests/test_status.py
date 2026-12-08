@@ -587,7 +587,7 @@ def test_build_status_mergeable_fail_closed(
 
 
 @pytest.mark.parametrize(
-    ('mr', 'session', 'expected_blockers', 'expected_next_step', 'forbidden'),
+    ('mr', 'session', 'expected_blockers', 'expected_next_step'),
     [
         pytest.param(
             _mr(
@@ -601,7 +601,6 @@ def test_build_status_mergeable_fail_closed(
             ['review_not_requested'],
             'This project requires approvals before a merge and no review has been requested yet; request a review '
             '(request_merge_request_review).',
-            'read-only',
             id='development_in_a_project_that_requires_approvals',
         ),
         pytest.param(
@@ -615,8 +614,10 @@ def test_build_status_mergeable_fail_closed(
             ON_BRANCH_WRITER,
             ['merge_in_progress'],
             'Another merge request of this project is being merged; wait until it finishes, then merge this one '
-            'again with merge_merge_request.',
-            'Ready',
+            'again with merge_merge_request. Note: the merge request is approved, which makes this branch read-only '
+            'in the Keboola UI; if Kai becomes unavailable on it, continue from a production chat with '
+            'merge_request_id=1 (get_merge_request_conflicts, resolve_merge_request_conflict, merge_merge_request '
+            'work there).',
             id='approved_while_another_merge_request_is_merged',
         ),
     ],
@@ -626,15 +627,13 @@ def test_build_status_server_only_blockers(
     session: SessionContext,
     expected_blockers: list[str],
     expected_next_step: str,
-    forbidden: str,
 ) -> None:
     """Server-shaped payloads (DMD-1988 T4): blockers the local fallback never derives drive mergeable and next_step."""
     status = build_status(mr, conflicts=[], admin_id=10, session=session, branch_from_name='reporting')
 
     assert status.merge_blockers == expected_blockers
     assert status.mergeable is False
-    assert status.next_step.startswith(expected_next_step)
-    assert forbidden not in status.next_step
+    assert status.next_step == expected_next_step
 
 
 @pytest.mark.parametrize('last_refusal', ['conflicts', 'not_ready'])
