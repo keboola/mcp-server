@@ -283,7 +283,11 @@ def _search_tables() -> list[dict[str, Any]]:
 def searchable_project(mocker: MockerFixture, mcp_context_client: Context) -> KeboolaClient:
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
     keboola_client.branch_id = None
-    keboola_client.storage_client.is_enabled = mocker.AsyncMock(return_value=True)  # the global search is on
+    # An empty global search: a textual search that is not governed falls back to the enumeration, as on an index
+    # that has not caught up yet.
+    keboola_client.storage_client.global_search = mocker.AsyncMock(
+        return_value=GlobalSearchResponse.model_validate({'all': 0, 'items': [], 'byType': {}, 'byProject': {}})
+    )
     keboola_client.storage_client.bucket_list = mocker.AsyncMock(
         return_value=[{'id': 'in.c-foo', 'name': 'foo', 'created': '2024-01-01T00:00:00Z'}]
     )
@@ -488,7 +492,6 @@ async def test_search_looks_up_the_governed_state_only_when_a_table_can_be_in_th
     search_type: str,
     tables_possible: bool,
 ) -> None:
-    searchable_project.storage_client.is_enabled = mocker.AsyncMock(return_value=False)
     manager = _workspace_manager(mcp_context_client)
     # a workspace that cannot be resolved fails a search that reads tables, and must not fail any other search
     manager.is_governed.side_effect = RlsScopeUnavailableError()
@@ -507,7 +510,9 @@ async def test_search_looks_up_the_governed_state_only_when_a_table_can_be_in_th
             await call
         manager.is_governed.assert_awaited_once()
     else:
+        warning = mocker.spy(search_module.LOG, 'warning')
         assert isinstance(await call, SearchOutput)
+        assert not [c for c in warning.call_args_list if 'Global search failed' in str(c)], 'no error is swallowed'
         manager.is_governed.assert_not_awaited()
         manager.get_rls_scope.assert_not_awaited()
 
