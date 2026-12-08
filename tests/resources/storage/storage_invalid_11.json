@@ -1,0 +1,19 @@
+{
+  "storage": {
+    "output": {
+      "tables": [
+        {
+          "source": "sales_daily",
+          "destination": "out.c-sales.sales_daily",
+          "range_partitioning": {
+            "range": {
+              "start": 0,
+              "end": 100,
+              "interval": 10
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -682,7 +682,13 @@ async def update_sql_transformation(
                 '- Must conform to transformation storage schema (input/output tables)\n'
                 '- Replaces ALL existing storage config - include all mappings you want to keep\n'
                 '- Use get_configs first to see current storage configuration\n'
-                '- Leave unfilled to preserve existing storage configuration'
+                '- Leave unfilled to preserve existing storage configuration\n'
+                '\n'
+                'BigQuery partitioning and clustering:\n'
+                '- The Storage table gets its layout from the output mapping, not from PARTITION BY / CLUSTER BY in the SQL\n'
+                '- An output table accepts "time_partitioning": {"type": "DAY", "field": "<date column>"} or '
+                '"range_partitioning", and "clustering": {"fields": ["<column>"]} (1 to 4 columns)\n'
+                '- Set them before the first run: they apply only when output mapping creates the table'
             )
         ),
     ] = None,
@@ -811,7 +817,10 @@ async def update_sql_transformation(
     - BIGQUERY PARTITIONING AND CLUSTERING: an output table accepts `time_partitioning`, `range_partitioning` and
       `clustering` (see Example 5). PARTITION BY / CLUSTER BY in the SQL only shape the workspace table; the Storage
       table gets its layout from these keys. They apply when output mapping creates the table, so set them before
-      the first run; an existing table keeps its layout.
+      the first run; an existing table keeps its layout and its partitioning cannot be changed in place.
+    <!-- directory:omit -->
+    - To change the clustering of an existing BigQuery table use `update_table_clustering`.
+    <!-- /directory:omit -->
 
     WORKFLOW:
     1. Call get_configs to retrieve current transformation structure and identify block_id/code_id values
@@ -900,11 +909,20 @@ async def update_sql_transformation(
         }
       )
 
-    Example 5 - Partition and cluster a BigQuery output table:
+    Example 5 - Partition and cluster a BigQuery output table (storage is a COMPLETE REPLACEMENT: keep every
+    existing input and output mapping unchanged and only add the layout keys to the output table):
       update_sql_transformation(
         configuration_id="12345",
         change_description="Partitioned the output by day and clustered it by deal",
         storage={
+          "input": {
+            "tables": [
+              {
+                "source": "in.c-main.orders",
+                "destination": "orders"
+              }
+            ]
+          },
           "output": {
             "tables": [
               {

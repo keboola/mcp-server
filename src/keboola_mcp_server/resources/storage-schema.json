@@ -612,16 +612,16 @@
                     "properties": {
                       "type": {
                         "type": "string",
-                        "enum": ["HOUR", "DAY", "MONTH", "YEAR"],
-                        "description": "Partition granularity. HOUR is not available for a DATE column."
+                        "pattern": "^([Hh][Oo][Uu][Rr]|[Dd][Aa][Yy]|[Mm][Oo][Nn][Tt][Hh]|[Yy][Ee][Aa][Rr])$",
+                        "description": "Partition granularity: HOUR, DAY, MONTH or YEAR (case-insensitive). HOUR is not available for a DATE column."
                       },
                       "field": {
                         "type": "string",
                         "description": "Partitioning column of type DATE, DATETIME or TIMESTAMP. Omit to partition by ingestion time."
                       },
                       "expiration_ms": {
-                        "type": ["string", "integer"],
-                        "description": "Time in milliseconds for which BigQuery keeps a partition"
+                        "type": ["string", "integer", "null"],
+                        "description": "Time in milliseconds for which BigQuery keeps a partition. Null or absent keeps all partitions."
                       }
                     },
                     "required": ["type"]
