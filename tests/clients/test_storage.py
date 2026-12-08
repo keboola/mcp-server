@@ -174,6 +174,26 @@ class TestSearchEndpoints:
         params = raw_client.get.call_args.kwargs['params']
         assert params == {'query': 'foo', 'projectIds[]': ['4214'], 'limit': 10, 'offset': 5, **expected_branch_params}
 
+    @pytest.mark.parametrize(
+        ('regex', 'expected_mode'), [(True, {'mode': 'regex'}), (False, {})], ids=['regex', 'standard']
+    )
+    @pytest.mark.asyncio
+    async def test_global_search_regex_mode(
+        self, raw_client: RawKeboolaClient, regex: bool, expected_mode: dict[str, Any]
+    ) -> None:
+        async def get_side_effect(endpoint: str, params: dict[str, Any] | None = None, **kwargs: Any) -> JsonDict:
+            if endpoint == 'tokens/verify':
+                return {'owner': {'id': 4214}}
+            return {'all': 0, 'items': [], 'byType': {}, 'byProject': {}}
+
+        raw_client.get.side_effect = get_side_effect
+        client = AsyncStorageClient(raw_client=raw_client, branch_id=None)
+
+        await client.global_search('.*report.*', branch_scope='all', regex=regex)
+
+        params = raw_client.get.call_args.kwargs['params']
+        assert params == {'query': '.*report.*', 'projectIds[]': ['4214'], 'limit': 100, **expected_mode}
+
 
 class TestConfigurationFolder:
     @pytest.mark.parametrize('folder', ['Marketing', ''], ids=['set', 'clear'])

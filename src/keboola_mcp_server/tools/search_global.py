@@ -101,9 +101,11 @@ async def _global_textual_search(
     spec: SearchSpec,
     limit: int,
     offset: int,
+    regex: bool = False,
 ) -> SearchOutput:
     """
     Searches item names server-side via the SAPI global-search endpoint, scoped to the current project.
+    With `regex`, each pattern is sent in the endpoint's regex mode (whole id or whole name).
 
     Runs one request per pattern (patterns are OR-ed, mirroring the legacy behavior) against the current
     branch context first; when nothing is found, widens the search to the whole project (all branches).
@@ -126,7 +128,13 @@ async def _global_textual_search(
             await asyncio.gather(
                 *(
                     client.storage_client.global_search(
-                        query=pattern, types=api_types, limit=fetch_limit, offset=offset, branch_scope=branch_scope
+                        query=pattern,
+                        types=api_types,
+                        limit=fetch_limit,
+                        offset=offset,
+                        branch_scope=branch_scope,
+                        # Forwarded only when set, so a standard search calls the client exactly as before.
+                        **({'regex': True} if regex else {}),
                     )
                     for pattern in spec.patterns
                 )

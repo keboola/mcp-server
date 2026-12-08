@@ -521,18 +521,25 @@ async def test_search_looks_up_the_governed_state_only_when_a_table_can_be_in_th
 
 
 @pytest.mark.asyncio
-async def test_textual_regex_is_rejected_before_the_governed_state_is_looked_up(
+async def test_a_textual_regex_in_a_governed_project_stays_on_the_enumeration(
     mcp_context_client: Context, searchable_project: KeboolaClient
 ) -> None:
-    """A project with row-level security is searched by the enumeration, which must not run a textual regex either."""
+    """The global search would return tables the reader may not read, so a governed project never sends it a regex."""
     manager = _workspace_manager(mcp_context_client)
     manager.is_governed.return_value = True
+    manager.get_rls_scope.return_value = RlsScope(readable={'in.c-foo.users': ['user_id']})
 
-    with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
-        await search(mcp_context_client, patterns=['us.*'], mode='regex', limit=20, offset=0)
+    result = await search(
+        mcp_context_client,
+        patterns=['users$'],
+        item_types=(cast(SearchItemType, 'table'),),
+        mode='regex',
+        limit=20,
+        offset=0,
+    )
 
-    manager.is_governed.assert_not_awaited()
-    searchable_project.storage_client.table_list.assert_not_called()
+    searchable_project.storage_client.global_search.assert_not_awaited()
+    assert [h.table_id for h in result.hits] == ['in.c-foo.users'], 'hidden_users matches too but stays hidden'
 
 
 @pytest.mark.asyncio

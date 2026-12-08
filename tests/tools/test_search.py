@@ -1,6 +1,7 @@
 from typing import Any, cast
 from unittest.mock import call
 
+import httpx
 import pytest
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
@@ -1319,17 +1320,67 @@ class TestGlobalTextualSearch:
         )
 
     @pytest.mark.asyncio
-    async def test_search_regex_mode_rejected(self, mocker: MockerFixture, mcp_context_client: Context):
-        """Regex patterns are not supported by the server-side textual search."""
+    async def test_search_regex_goes_to_the_global_search_regex_mode(
+        self, mocker: MockerFixture, mcp_context_client: Context
+    ):
+        """A textual regex is sent in the global search's regex mode; no match is a valid answer, not a fallback."""
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        keboola_client.storage_client.global_search = mocker.AsyncMock(return_value=_global_search_response())
+        enum_mock = mocker.patch('keboola_mcp_server.tools.search._enumeration_search', new=mocker.AsyncMock())
+
+        result = await search(ctx=mcp_context_client, patterns=['.*report.*'], mode='regex')
+
+        assert result.hits == [] and result.total == 0
+        assert all(c.kwargs.get('regex') is True for c in keboola_client.storage_client.global_search.await_args_list)
+        assert keboola_client.storage_client.global_search.await_args_list[0].kwargs['query'] == '.*report.*'
+        enum_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('status', 'body', 'expected'),
+        [
+            pytest.param(
+                400,
+                {'error': 'Invalid regex pattern.', 'code': 'storage.globalSearch.invalidQuery'},
+                ToolError,
+                id='invalid_pattern_is_a_tool_error',
+            ),
+            pytest.param(
+                500, {'error': 'Internal Server Error occurred.'}, httpx.HTTPStatusError, id='other_errors_raise'
+            ),
+        ],
+    )
+    async def test_search_regex_errors_are_not_hidden_by_a_fallback(
+        self, mocker: MockerFixture, mcp_context_client: Context, status: int, body: JsonDict, expected: type
+    ):
+        """Connection's 400 for an invalid pattern reaches the caller as a ToolError; nothing falls back."""
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        request = httpx.Request('GET', 'https://connection.test.keboola.com/v2/storage/global-search')
+        response = httpx.Response(status, json=body, request=request)
+        keboola_client.storage_client.global_search = mocker.AsyncMock(
+            side_effect=httpx.HTTPStatusError('error', request=request, response=response)
+        )
+        enum_mock = mocker.patch('keboola_mcp_server.tools.search._enumeration_search', new=mocker.AsyncMock())
+
+        with pytest.raises(expected) as raised:
+            await search(ctx=mcp_context_client, patterns=['.*report.*'], mode='regex')
+
+        if expected is ToolError:
+            assert 'rejected the regex pattern: Invalid regex pattern.' in str(raised.value)
+        enum_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_search_regex_that_python_cannot_compile_is_a_tool_error(
+        self, mocker: MockerFixture, mcp_context_client: Context
+    ):
+        """The pattern is compiled locally too (the enumeration path), so a broken one fails before any request."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         keboola_client.storage_client.global_search = mocker.AsyncMock()
-        keboola_client.storage_client.bucket_list = mocker.AsyncMock(return_value=[])
 
-        with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
-            await search(ctx=mcp_context_client, patterns=['customer.*'], mode='regex')
+        with pytest.raises(ToolError, match='Invalid regex pattern'):
+            await search(ctx=mcp_context_client, patterns=['(unclosed'], mode='regex')
 
-        keboola_client.storage_client.global_search.assert_not_called()
-        keboola_client.storage_client.bucket_list.assert_not_called()
+        keboola_client.storage_client.global_search.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

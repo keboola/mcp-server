@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import re
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Sequence
 from typing import Annotated, Any, cast
 
+import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -379,9 +381,10 @@ async def search(
     mode: Annotated[
         SearchPatternMode,
         Field(
-            description='How to interpret patterns. Applies to config-based search only: "regex" for regular '
-            'expressions or "literal" for exact text (default: "literal"). Ignored by textual search, which is '
-            'always a tokenized full-text name query (not typo-corrected) and rejects "regex".'
+            description='How to interpret patterns: "literal" (default) or "regex". Config-based search: a regular '
+            'expression matched anywhere in the configuration text. Textual search: a Lucene regular expression '
+            'matched against the WHOLE id or the WHOLE name, case-insensitively — "report" does not match '
+            '"monthly_report", use ".*report.*".'
         ),
     ] = 'literal',
     limit: Annotated[
@@ -401,8 +404,11 @@ async def search(
 
     1) textual
     - Searches items by name, server-side (fast, independent of project size).
-    - Tokenized full-text name matching, case- and diacritics-insensitive. Pass the plain name; do NOT build
-      regex (rejected). It is NOT typo-corrected — misspellings may not match.
+    - Tokenized full-text name matching, case- and diacritics-insensitive. Pass the plain name. It is NOT
+      typo-corrected — misspellings may not match.
+    - With mode="regex", each pattern is a Lucene regular expression matched against the whole id or the whole name
+      (case-insensitive): "report" does not match "monthly_report", use ".*report.*". An invalid pattern is reported
+      as an error.
     - Prefers the current branch context; when nothing is found there, automatically widens the search to all
       branches of the project — such hits carry `branch_id`/`branch_name` so you can tell where they live.
 
@@ -431,13 +437,14 @@ async def search(
 
     HOW IT WORKS:
     - Supports two types:
-      - search_type="textual": tokenized full-text name search, server-side. Names only — descriptions, column
-        names, IDs and configuration contents are NOT searched (use config-based search for configuration contents,
-        or get_tables for columns). Matching is case- and diacritics-insensitive but NOT typo-corrected.
+      - search_type="textual": tokenized full-text name search, server-side. Descriptions and configuration
+        contents are NOT searched (use config-based search for configuration contents). A whole id matches; a part of
+        an id only with mode="regex" (e.g. ".*ex-db.*"). Matching is case- and diacritics-insensitive but NOT
+        typo-corrected.
       - search_type="config-based": matches inside configuration JSON objects, optionally narrowed by JSON path `scopes`
     - case-insensitive search
-    - mode for pattern search: applies to config-based only — `literal` (default) or `regex`. Textual search ignores
-      `mode` (always full-text) and rejects `regex`.
+    - mode for pattern search: `literal` (default) or `regex`. Config-based regex matches anywhere in the
+      configuration text; textual regex matches the whole id or the whole name (use `.*part.*` for a part).
     - Multiple patterns work as OR condition - matches items containing ANY of the patterns
     - Each result includes the item's ID, name, creation date, and relevant metadata; the response also carries
       `total` and `by_type` counts and the `branch_scope` the hits come from
@@ -456,7 +463,8 @@ async def search(
     - Results are ordered by the `updated` field, most recent first. `updated` is the item's last update time
       when available, or its creation time otherwise (textual/global-search hits expose only the creation time).
     - Textual search matches names only, with tokenized full-text matching (case/diacritics-insensitive; not
-      typo-corrected; no regex). It may not return every item the legacy enumeration did. To find items by
+      typo-corrected), or the whole id or name with mode="regex". It may not return every item the legacy
+      enumeration did. To find items by
       description or by table column, use get_tables; to find items by configuration content, use config-based search.
     - For exact ID lookups, use specific tools like get_tables, get_configs, get_flows instead
     - Use specific `scopes` only when you know the config structure (schema or real example); otherwise run config-based
@@ -527,23 +535,17 @@ async def search(
         -> Returns data apps where script/config sections contain the keyword and includes `match_scopes`
     """
 
-    # Rejected up front, in every project: textual search is a tokenized full-text name search, also where a project
-    # with row-level security is searched by the enumeration.
-    if search_type == 'textual' and mode == 'regex':
-        raise ToolError(
-            'Regex patterns are not supported for textual search — it is a tokenized full-text name search. '
-            'Pass the plain name as the pattern, or use search_type="config-based" for regex matching inside '
-            'configurations.'
+    try:
+        spec = SearchSpec(
+            patterns=patterns,
+            item_types=item_types,
+            pattern_mode=mode,
+            search_type=search_type,
+            search_scopes=scopes,
+            return_all_matched_patterns=(search_type == 'config-based'),
         )
-
-    spec = SearchSpec(
-        patterns=patterns,
-        item_types=item_types,
-        pattern_mode=mode,
-        search_type=search_type,
-        search_scopes=scopes,
-        return_all_matched_patterns=(search_type == 'config-based'),
-    )
+    except re.error as e:
+        raise ToolError(f'Invalid regex pattern: {e}. Fix the pattern, or search without mode="regex".') from e
 
     offset = max(0, offset)
     if not 0 < limit <= MAX_GLOBAL_SEARCH_LIMIT:
@@ -564,7 +566,21 @@ async def search(
     tables_in_result = not spec.item_types or 'table' in spec.item_types
     governed = tables_in_result and await workspace_manager.is_governed()
 
-    if not governed and search_type == 'textual':
+    if not governed and search_type == 'textual' and mode == 'regex':
+        # The global search's own regex mode (whole id or whole name), as in kbagent. No fallback: the enumeration
+        # matches a regex anywhere in a text (`report` finds `monthly_report`, the global search does not), so its
+        # answer would be a different one, and an empty result is a valid answer to a whole-term pattern.
+        try:
+            output = await _global_textual_search(client, spec, limit=limit, offset=offset, regex=True)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code != 400:
+                raise
+            raise ToolError(
+                f'The global search rejected the regex pattern: {_api_error_text(e)}. Textual regex is a Lucene '
+                'regular expression matched against the whole id or the whole name, case-insensitively; use '
+                '`.*report.*` to match a part of a name. Fix the pattern, or search without mode="regex".'
+            ) from e
+    elif not governed and search_type == 'textual':
         # No project feature gates the endpoint (Connection removed `global-search`, DMD-1728). The index can lag
         # behind recent changes and the endpoint can fail transiently, so global search is a fast path with a
         # safety net: fall back to client-side enumeration on any error, or when it matches nothing. A query that
@@ -581,7 +597,8 @@ async def search(
                 output = await _enumeration_search(client, spec, limit=limit, offset=offset)
     else:
         # Config-based search has no server-side equivalent, and a project that enforces row-level security is
-        # searched by the enumeration so that hidden tables stay hidden.
+        # searched by the enumeration so that hidden tables stay hidden (a textual regex there is a Python regex
+        # matched anywhere in the id, name or description, not the global search's whole-term match).
         output = await _enumeration_search(
             client, spec, limit=limit, offset=offset, workspace_manager=workspace_manager if governed else None
         )
@@ -600,6 +617,17 @@ async def search(
         )
 
     return output
+
+
+def _api_error_text(error: httpx.HTTPStatusError) -> str:
+    """The error text of a Storage API response, or the HTTP status when the body carries none."""
+    try:
+        body = error.response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and isinstance(text := body.get('error') or body.get('message'), str) and text:
+        return text
+    return f'HTTP {error.response.status_code}'
 
 
 async def _enumeration_search(

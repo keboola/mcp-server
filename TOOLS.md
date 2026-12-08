@@ -5114,8 +5114,11 @@ This tool supports two complementary search types:
 
 1) textual
 - Searches items by name, server-side (fast, independent of project size).
-- Tokenized full-text name matching, case- and diacritics-insensitive. Pass the plain name; do NOT build
-  regex (rejected). It is NOT typo-corrected — misspellings may not match.
+- Tokenized full-text name matching, case- and diacritics-insensitive. Pass the plain name. It is NOT
+  typo-corrected — misspellings may not match.
+- With mode="regex", each pattern is a Lucene regular expression matched against the whole id or the whole name
+  (case-insensitive): "report" does not match "monthly_report", use ".*report.*". An invalid pattern is reported
+  as an error.
 - Prefers the current branch context; when nothing is found there, automatically widens the search to all
   branches of the project — such hits carry `branch_id`/`branch_name` so you can tell where they live.
 
@@ -5144,13 +5147,14 @@ data-apps, flows, or transformations
 
 HOW IT WORKS:
 - Supports two types:
-  - search_type="textual": tokenized full-text name search, server-side. Names only — descriptions, column
-    names, IDs and configuration contents are NOT searched (use config-based search for configuration contents,
-    or get_tables for columns). Matching is case- and diacritics-insensitive but NOT typo-corrected.
+  - search_type="textual": tokenized full-text name search, server-side. Descriptions and configuration
+    contents are NOT searched (use config-based search for configuration contents). A whole id matches; a part of
+    an id only with mode="regex" (e.g. ".*ex-db.*"). Matching is case- and diacritics-insensitive but NOT
+    typo-corrected.
   - search_type="config-based": matches inside configuration JSON objects, optionally narrowed by JSON path `scopes`
 - case-insensitive search
-- mode for pattern search: applies to config-based only — `literal` (default) or `regex`. Textual search ignores
-  `mode` (always full-text) and rejects `regex`.
+- mode for pattern search: `literal` (default) or `regex`. Config-based regex matches anywhere in the
+  configuration text; textual regex matches the whole id or the whole name (use `.*part.*` for a part).
 - Multiple patterns work as OR condition - matches items containing ANY of the patterns
 - Each result includes the item's ID, name, creation date, and relevant metadata; the response also carries
   `total` and `by_type` counts and the `branch_scope` the hits come from
@@ -5169,7 +5173,8 @@ IMPORTANT:
 - Results are ordered by the `updated` field, most recent first. `updated` is the item's last update time
   when available, or its creation time otherwise (textual/global-search hits expose only the creation time).
 - Textual search matches names only, with tokenized full-text matching (case/diacritics-insensitive; not
-  typo-corrected; no regex). It may not return every item the legacy enumeration did. To find items by
+  typo-corrected), or the whole id or name with mode="regex". It may not return every item the legacy
+  enumeration did. To find items by
   description or by table column, use get_tables; to find items by configuration content, use config-based search.
 - For exact ID lookups, use specific tools like get_tables, get_configs, get_flows instead
 - Use specific `scopes` only when you know the config structure (schema or real example); otherwise run config-based
@@ -5288,7 +5293,7 @@ scopes=["storage"]
     },
     "mode": {
       "default": "literal",
-      "description": "How to interpret patterns. Applies to config-based search only: \"regex\" for regular expressions or \"literal\" for exact text (default: \"literal\"). Ignored by textual search, which is always a tokenized full-text name query (not typo-corrected) and rejects \"regex\".",
+      "description": "How to interpret patterns: \"literal\" (default) or \"regex\". Config-based search: a regular expression matched anywhere in the configuration text. Textual search: a Lucene regular expression matched against the WHOLE id or the WHOLE name, case-insensitively \u2014 \"report\" does not match \"monthly_report\", use \".*report.*\".",
       "enum": [
         "regex",
         "literal"

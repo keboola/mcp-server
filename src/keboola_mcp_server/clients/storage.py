@@ -995,6 +995,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         offset: int = 0,
         types: Sequence[ItemType] = (),
         branch_scope: Literal['current', 'all'] = 'current',
+        regex: bool = False,
     ) -> GlobalSearchResponse:
         """
         Searches for items in the storage by name. The search is conducted only through entity names to ensure
@@ -1007,6 +1008,9 @@ class AsyncStorageClient(KeboolaServiceClient):
         :param branch_scope: 'current' restricts the search to the branch this client operates on
             (production branches on the default branch, the specific dev branch otherwise);
             'all' searches the whole project across all branches.
+        :param regex: Sends `mode=regex`: the query is a Lucene regular expression matched case-insensitively against
+            the whole id or the whole name (`.*report.*` to match a part of it). Connection answers an invalid or too
+            long pattern with HTTP 400.
         """
         params: dict[str, Any] = {
             'query': query,
@@ -1015,6 +1019,8 @@ class AsyncStorageClient(KeboolaServiceClient):
             'limit': limit,
             'offset': offset,
         }
+        if regex:
+            params['mode'] = 'regex'
         if branch_scope == 'current':
             if self._branch_id == 'default':
                 params['branchTypes[]'] = 'production'
