@@ -33,8 +33,9 @@ New tool `change_data_app_git_repository`, data-apps tag, main branch only.
 - `RawKeboolaClient.post` repeats a POST answered with `409` `appBusy` up to three times (1 s, 2 s, 4 s), then
   raises. Calls with `retry=False` (drafts) are never repeated. Any other `409` is final.
 - `modify_python_js_data_app` on an existing app no longer writes the Git section of the configuration: `branch`
-  and `git_repository` + `git_auth='organization'` call the same endpoint (so a managed app can be rebound too).
-  Create paths are unchanged.
+  and `git_repository` + `git_auth='organization'` call the same endpoint. `git_repository` is refused for an app on
+  a Keboola-managed repository (or when that cannot be told): leaving it deletes the repository, so only the new tool
+  does it. Create paths are unchanged.
 
 ## Resolution Strategy
 

@@ -2757,10 +2757,11 @@ Creates or updates a python-js data app.
   longer created.
 - **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
   the platform's git-repo change, never an edit of the config's Git section: here with `branch`, or
-  `git_repository` + `git_auth='organization'`; `change_data_app_git_repository` also takes the other auth
-  types, the managed target and the Streamlit entrypoint. It does not copy code and does not deploy.
+  `git_repository` + `git_auth='organization'` for an app already on an external repository. Everything
+  else, including leaving a Keboola-managed repository, is `change_data_app_git_repository`. Neither tool
+  copies code or deploys.
 - **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
-  app from the customer's repo (on update: rebind an existing app). Code goes there through the user's own GitHub access; such an app has no
+  app from the customer's repo (on update: rebind an app already on an external repository). Code goes there through the user's own GitHub access; such an app has no
   managed repo, no git credential, no drafts and deploys in production mode only.
 - **OIDC** (update of a prod app only): first register the `oidc_callback_url` (returned on create) at the
   identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
@@ -2874,7 +2875,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds the app through the platform's git-repo change (the target is checked); for any other auth use `change_data_app_git_repository`."
+      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it only rebinds an app already on an external repository; for a Keboola-managed repo, or any other auth, use `change_data_app_git_repository`."
     },
     "git_auth": {
       "anyOf": [

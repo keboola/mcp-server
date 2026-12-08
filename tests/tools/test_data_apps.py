@@ -4742,14 +4742,13 @@ async def test_modify_python_js_data_app_create_rejects_invalid_git_repository_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('is_managed', [False, True], ids=['from_external', 'from_managed'])
 @pytest.mark.parametrize('branch', [None, 'release'])
 async def test_modify_python_js_data_app_update_rebinds_to_organization_repo(
-    mocker, mcp_context_client: Context, workspace_manager, branch: str | None, is_managed: bool
+    mocker, mcp_context_client: Context, workspace_manager, branch: str | None
 ) -> None:
-    """The rebind goes through git-repo/change with organization auth, for an app on an external or a managed
-    repository; nothing is encrypted and the change summary points at the repo and the deploy."""
-    existing = _make_external_git_data_app(is_managed_git_repo=is_managed)
+    """The rebind of an app on an external repository goes through git-repo/change with organization auth;
+    nothing is encrypted and the change summary points at the repo and the deploy."""
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
     keboola_client = _git_update_setup(
         mocker, mcp_context_client, workspace_manager, existing, [existing, existing, existing]
     )
@@ -4790,6 +4789,12 @@ async def test_modify_python_js_data_app_update_rebinds_to_organization_repo(
     ('data_app', 'error_match'),
     [
         pytest.param(
+            _make_external_git_data_app(is_managed_git_repo=True),
+            r'change_data_app_git_repository\(target="external"',
+            id='managed_repo',
+        ),
+        pytest.param(_make_external_git_data_app(is_managed_git_repo=None), 'could not determine', id='unknown'),
+        pytest.param(
             _make_python_js_draft_data_app(
                 configuration_id='cfg-1', data_app_id='app-1', parent_configuration_id='cfg-prod-1'
             ),
@@ -4803,6 +4808,7 @@ async def test_modify_python_js_data_app_update_rebind_rejected(
 ) -> None:
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
     workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='branch-1')
+    keboola_client.data_science_client = mocker.AsyncMock()
     mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=data_app))
     keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
 
@@ -4816,6 +4822,7 @@ async def test_modify_python_js_data_app_update_rebind_rejected(
             git_auth='organization',
         )
 
+    keboola_client.data_science_client.change_app_git_repository.assert_not_called()
     keboola_client.storage_client.configuration_update.assert_not_called()
 
 
