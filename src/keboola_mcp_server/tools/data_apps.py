@@ -1995,7 +1995,7 @@ async def _change_git_repository(
     entrypoint: str | None,
     auth: dict[str, str] | None,
 ) -> GitRepositoryChangeResponse | None:
-    """Call git-repo/change; a 409 becomes a ValueError that says what to do, any other error passes through."""
+    """Call git-repo/change; a 400, 403 or 409 says what to do, any other error passes through."""
     try:
         return await client.data_science_client.change_app_git_repository(
             data_app.data_app_id,
@@ -2007,11 +2007,17 @@ async def _change_git_repository(
         )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == HTTPStatus.CONFLICT:
-            raise ValueError(await _git_change_conflict_message(client, data_app, e.response)) from e
+            raise InvalidArgumentError(await _git_change_conflict_message(client, data_app, e.response)) from e
         if e.response.status_code == HTTPStatus.BAD_REQUEST:
-            raise ValueError(
+            raise InvalidArgumentError(
                 f'Could not change the repository of data app "{data_app.configuration_id}": '
                 f'{_api_error_text(e.response)}'
+            ) from e
+        if e.response.status_code == HTTPStatus.FORBIDDEN:
+            raise InvalidArgumentError(
+                f'Could not change the repository of data app "{data_app.configuration_id}": it needs the admin '
+                "token of a project member whose role is not read-only, or Storage refused the write to this "
+                f"configuration's branch. API message: {_api_error_text(e.response)}"
             ) from e
         raise
 

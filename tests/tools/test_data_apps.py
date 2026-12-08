@@ -5793,6 +5793,7 @@ async def test_change_data_app_git_repository_shows_the_api_message_of_a_400(
         )
 
     assert 'Client error' not in str(excinfo.value)
+    assert is_caller_error(excinfo.value)
 
 
 @pytest.mark.asyncio
@@ -5914,16 +5915,43 @@ async def test_change_data_app_git_repository_explains_each_conflict(
     with pytest.raises(ValueError, match=message_part) as excinfo:
         await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed')
 
+    assert is_caller_error(excinfo.value)
     if body.get('context', {}).get('reason') == 'openDrafts':
         assert 'd-1' in str(excinfo.value)
         assert 'feat' in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    'api_error',
+    [
+        'Git repository introspection requires a master token of a project member whose role is not read-only.',
+        'You do not have access to the app configuration',
+    ],
+    ids=['token', 'storage_refusal'],
+)
+@pytest.mark.asyncio
+async def test_change_data_app_git_repository_explains_a_403(
+    git_change_setup, mcp_context_client: Context, api_error: str
+) -> None:
+    error = _git_change_error(403, {'error': api_error})
+    git_change_setup.change_app_git_repository.side_effect = error
+
+    with pytest.raises(ValueError) as excinfo:
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed')
+
+    message = str(excinfo.value)
+    assert 'project member whose role is not read-only' in message
+    assert "Storage refused the write to this configuration's branch" in message
+    assert api_error in message
+    assert excinfo.value.__cause__ is error
+    assert is_caller_error(excinfo.value)
 
 
 @pytest.mark.asyncio
 async def test_change_data_app_git_repository_passes_other_api_errors_through(
     git_change_setup, mcp_context_client: Context
 ) -> None:
-    error = _git_change_error(403, {'error': 'Admin token required'})
+    error = _git_change_error(502, {'error': 'bad gateway'})
     git_change_setup.change_app_git_repository.side_effect = error
 
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
