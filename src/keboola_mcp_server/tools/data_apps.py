@@ -1459,56 +1459,71 @@ async def modify_python_js_data_app(
         if _is_draft_config(data_app.configuration):
             _reject_no_auth_on_draft(authentication_type)
             _reject_oidc_on_draft(authentication_type)
-        git_change: GitRepositoryChangeResponse | None = None
-        git_change_requested = bool(git_repository or branch)
+        git_call: dict[str, Any] | None = None
         if git_repository:
             _validate_git_rebind(data_app, configuration_id)
-            git_change = await _change_git_repository(
-                client,
-                data_app,
-                target='external',
-                repository=git_repository,
-                branch=_normalize_branch_name(branch) if branch is not None else None,
-                entrypoint=None,
-                auth={'type': ORGANIZATION_GIT_AUTH},
-            )
+            git_call = {
+                'target': 'external',
+                'repository': git_repository,
+                'branch': _normalize_branch_name(branch) if branch is not None else None,
+                'auth': {'type': ORGANIZATION_GIT_AUTH},
+            }
         elif branch:
             normalized_branch = _validate_branch_update(branch, data_app, configuration_id)
-            git_change = await _change_git_repository(
-                client,
-                data_app,
-                target='managed' if data_app.is_managed_git_repo else 'external',
-                repository=None if data_app.is_managed_git_repo else _stored_git_repository(data_app, configuration_id),
-                branch=normalized_branch,
-                entrypoint=None,
-                auth=None,
+            git_call = {
+                'target': 'managed' if data_app.is_managed_git_repo else 'external',
+                'repository': (
+                    None if data_app.is_managed_git_repo else _stored_git_repository(data_app, configuration_id)
+                ),
+                'branch': normalized_branch,
+                'auth': None,
+            }
+
+        def build_update(app: DataApp) -> tuple[bool, str | None, dict[str, Any]]:
+            oidc_app = authentication_type == 'oidc' or (
+                authentication_type == 'default'
+                and _oidc_provider(app.configuration.get('authorization') or {}) is not None
             )
-        if git_change_requested:
-            # git-repo/change wrote a new configuration version: build the rest of the update on top of it.
-            data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
-        oidc_app = authentication_type == 'oidc' or (
-            authentication_type == 'default'
-            and _oidc_provider(data_app.configuration.get('authorization') or {}) is not None
-        )
-        new_slug = _resolve_slug_update(data_app, name=name, explicit_slug=slug, oidc_app=oidc_app)
-        updated_config = _update_existing_code_data_app_config(
-            existing_config=data_app.configuration,
-            auto_suspend_after_seconds=auto_suspend_after_seconds,
-            authentication_type=authentication_type,
-            oidc=oidc,
-            storage_access=storage_access,
-            storage=validated_storage,
-            slug=new_slug,
-            image_version=image_version,
-        )
-        update_resp = await client.storage_client.configuration_update(
-            component_id=DATA_APP_COMPONENT_ID,
-            configuration_id=configuration_id,
-            configuration=updated_config,
-            change_description=change_description or 'Update python-js data app',
-            updated_name=name or data_app.name,
-            updated_description=description or data_app.description,
-        )
+            new_slug = _resolve_slug_update(app, name=name, explicit_slug=slug, oidc_app=oidc_app)
+            config = _update_existing_code_data_app_config(
+                existing_config=app.configuration,
+                auto_suspend_after_seconds=auto_suspend_after_seconds,
+                authentication_type=authentication_type,
+                oidc=oidc,
+                storage_access=storage_access,
+                storage=validated_storage,
+                slug=new_slug,
+                image_version=image_version,
+            )
+            return oidc_app, new_slug, config
+
+        # Built before the Git change as well, so input that cannot be saved fails with nothing changed.
+        oidc_app, new_slug, updated_config = build_update(data_app)
+        git_change: GitRepositoryChangeResponse | None = None
+        if git_call is not None:
+            git_change = await _change_git_repository(client, data_app, entrypoint=None, **git_call)
+        try:
+            if git_change is not None:
+                # git-repo/change wrote a new configuration version: the update is built on top of it.
+                data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
+                oidc_app, new_slug, updated_config = build_update(data_app)
+            update_resp = await client.storage_client.configuration_update(
+                component_id=DATA_APP_COMPONENT_ID,
+                configuration_id=configuration_id,
+                configuration=updated_config,
+                change_description=change_description or 'Update python-js data app',
+                updated_name=name or data_app.name,
+                updated_description=description or data_app.description,
+            )
+        except Exception as e:
+            if git_change is None:
+                raise
+            error_type = InvalidArgumentError if is_caller_error(e) else RuntimeError
+            raise error_type(
+                f'The Git change of data app "{configuration_id}" is done, but the other fields were not saved. '
+                'Call this tool again without branch, git_repository and git_auth to save them, and redeploy to '
+                f'serve the Git change. Cause: {e}'
+            ) from e
         # --- write committed past this point: nothing below may turn it into an error ---
         new_version = str(update_resp.get('version') or '') if isinstance(update_resp, dict) else ''
         # Without `folder`, an update keeps the folder: the hint lists every data app, so only a create gives it.
@@ -1574,7 +1589,7 @@ async def modify_python_js_data_app(
                 f"The URL slug followed the new name to '{new_slug}': the app has never been deployed, so its "
                 'URL still tracks its name. Nothing to do or undo.'
             )
-        branch_hint = _git_update_hint(git_change) if git_change_requested else None
+        branch_hint = _git_update_hint(git_change) if git_call is not None else None
         storage_access_hint = (
             f'Storage access {"enabled" if storage_access else "disabled"}. Redeploy the app '
             '(deploy_data_app) to apply it to the running app.'

@@ -2376,7 +2376,9 @@ async def test_modify_python_js_data_app_update_branch_goes_through_git_repo_cha
     mocker, mcp_context_client: Context, workspace_manager, is_managed: bool, expected_call: dict
 ) -> None:
     existing = _make_external_git_data_app(is_managed_git_repo=is_managed)
-    refreshed = existing.model_copy(update={'config_version': '2'})
+    changed_configuration = copy.deepcopy(existing.configuration)
+    changed_configuration['parameters']['dataApp']['git']['branch'] = 'feature-x'
+    refreshed = existing.model_copy(update={'config_version': '2', 'configuration': changed_configuration})
     keboola_client = _git_update_setup(
         mocker, mcp_context_client, workspace_manager, existing, [existing, refreshed, refreshed]
     )
@@ -2390,7 +2392,7 @@ async def test_modify_python_js_data_app_update_branch_goes_through_git_repo_cha
 
     keboola_client.data_science_client.change_app_git_repository.assert_awaited_once_with('app-1', **expected_call)
     written = keboola_client.storage_client.configuration_update.await_args.kwargs['configuration']
-    assert written['parameters']['dataApp']['git'] == existing.configuration['parameters']['dataApp']['git']
+    assert written['parameters']['dataApp']['git'] == changed_configuration['parameters']['dataApp']['git']
     keboola_client.encryption_client.encrypt.assert_not_called()
     assert result.response == 'updated'
     assert result.change_summary is not None
@@ -2431,6 +2433,91 @@ async def test_modify_python_js_data_app_update_git_conflict_stops_before_any_co
         )
 
     keboola_client.storage_client.configuration_update.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing', ['oidc', 'slug'])
+async def test_modify_python_js_data_app_update_local_checks_run_before_the_git_change(
+    mocker, mcp_context_client: Context, workspace_manager, failing: str
+) -> None:
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
+    keboola_client = _git_update_setup(mocker, mcp_context_client, workspace_manager, existing, [existing] * 3)
+    kwargs: dict = {}
+    if failing == 'oidc':
+        kwargs = {
+            'authentication_type': 'oidc',
+            'oidc': OidcAuthConfig(client_id='c', issuer_url='https://accounts.google.com', allowed_roles=['admins']),
+        }
+        match = 'allowed_roles'
+    else:
+        mocker.patch('keboola_mcp_server.tools.data_apps._resolve_slug_update', side_effect=ValueError('bad slug'))
+        match = 'bad slug'
+
+    with pytest.raises(ValueError, match=match):
+        await modify_python_js_data_app(
+            ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='feature-x', **kwargs
+        )
+
+    keboola_client.data_science_client.change_app_git_repository.assert_not_called()
+    keboola_client.storage_client.configuration_update.assert_not_called()
+
+
+def _storage_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request('PUT', 'https://connection.keboola.com/v2/storage/x')
+    return httpx.HTTPStatusError(f'{status} refused', request=request, response=httpx.Response(status, request=request))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('failing_step', 'error', 'caller_fault'),
+    [
+        pytest.param('reread', RuntimeError('read failed'), False, id='reread'),
+        pytest.param('write', _storage_error(403), True, id='write_refused'),
+        pytest.param('write', _storage_error(500), False, id='write_broken'),
+    ],
+)
+async def test_modify_python_js_data_app_update_says_the_git_change_is_done_when_the_rest_fails(
+    mocker, mcp_context_client: Context, workspace_manager, failing_step: str, error: Exception, caller_fault: bool
+) -> None:
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
+    results = [existing, error] if failing_step == 'reread' else [existing, existing]
+    keboola_client = _git_update_setup(mocker, mcp_context_client, workspace_manager, existing, results)
+    if failing_step == 'write':
+        keboola_client.storage_client.configuration_update.side_effect = error
+    keboola_client.data_science_client.change_app_git_repository.return_value = GitRepositoryChangeResponse(
+        branch='feature-x', config_version='2'
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        await modify_python_js_data_app(
+            ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='feature-x'
+        )
+
+    message = str(excinfo.value)
+    assert 'The Git change of data app "cfg-1" is done' in message
+    assert 'other fields were not saved' in message
+    assert 'without branch, git_repository and git_auth' in message
+    assert str(error) in message
+    assert excinfo.value.__cause__ is error
+    assert is_caller_error(excinfo.value) is caller_fault
+
+
+@pytest.mark.asyncio
+async def test_modify_python_js_data_app_update_keeps_the_write_error_when_git_changed_nothing(
+    mocker, mcp_context_client: Context, workspace_manager
+) -> None:
+    existing = _make_external_git_data_app(is_managed_git_repo=False)
+    keboola_client = _git_update_setup(mocker, mcp_context_client, workspace_manager, existing, [existing] * 3)
+    error = _storage_error(500)
+    keboola_client.storage_client.configuration_update.side_effect = error
+    keboola_client.data_science_client.change_app_git_repository.return_value = None
+
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await modify_python_js_data_app(
+            ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', branch='main'
+        )
+
+    assert excinfo.value is error
 
 
 @pytest.mark.asyncio
