@@ -181,23 +181,6 @@ class TestSearch:
         assert result.by_type == {'configuration-row': 1}
 
     @pytest.mark.asyncio
-    async def test_search_with_regex_pattern(self, mocker: MockerFixture, mcp_context_client: Context):
-        """A regex pattern in textual search is refused as documented; nothing is searched or enumerated."""
-        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-        keboola_client.storage_client.bucket_list = mocker.AsyncMock(return_value=[])
-
-        with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
-            await search(
-                ctx=mcp_context_client,
-                patterns=['customer.*'],
-                item_types=(cast(SearchItemType, 'bucket'),),
-                mode='regex',
-            )
-
-        keboola_client.storage_client.global_search.assert_not_called()
-        keboola_client.storage_client.bucket_list.assert_not_called()
-
-    @pytest.mark.asyncio
     async def test_search_default_parameters(self, mocker: MockerFixture, mcp_context_client: Context):
         """Test search with default parameters (limit=50, offset=0, all item types)."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
@@ -1316,11 +1299,13 @@ class TestGlobalTextualSearch:
         """Regex patterns are not supported by the server-side textual search."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         keboola_client.storage_client.global_search = mocker.AsyncMock()
+        keboola_client.storage_client.bucket_list = mocker.AsyncMock(return_value=[])
 
         with pytest.raises(ToolError, match='Regex patterns are not supported for textual search'):
             await search(ctx=mcp_context_client, patterns=['customer.*'], mode='regex')
 
         keboola_client.storage_client.global_search.assert_not_called()
+        keboola_client.storage_client.bucket_list.assert_not_called()
 
 
 @pytest.mark.parametrize(
