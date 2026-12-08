@@ -165,7 +165,11 @@ _DATA_APP_RESOURCES = resources.files('keboola_mcp_server.resources.data_app')
 _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('qsapi_query_data_code.py').read_text(
     encoding='utf-8'
 )
-_STORAGE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('sapi_query_data_code.py').read_text(encoding='utf-8')
+# The snippet that called the deprecated Storage API workspace query endpoint. It is never injected anymore; it is kept
+# only to recognize and remove it from data apps generated before the move to the Query Service.
+_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('sapi_query_data_code.py').read_text(
+    encoding='utf-8'
+)
 
 _DEFAULT_STREAMLIT_THEME = (
     '[theme]\nfont = "sans serif"\ntextColor = "#222529"\nbackgroundColor = "#FFFFFF"\nsecondaryBackgroundColor = '
@@ -4408,15 +4412,12 @@ def _uses_basic_authentication(authorization: dict[str, Any]) -> bool:
 
 def _get_query_function_code(sql_dialect: str) -> str:
     """
-    Selects the appropriate query function code for the given SQL dialect.
-    - Snowflake: uses Query Service API
-    - BigQuery: uses Storage API (Query Service API is not supported for BigQuery yet)
+    Selects the query function code for the given SQL dialect. The Query Service is backend-agnostic, so Snowflake
+    and BigQuery use the same snippet.
     """
     sql_dialect = sql_dialect.lower()
-    if sql_dialect == 'snowflake':
+    if sql_dialect in ('snowflake', 'bigquery'):
         return _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
-    elif sql_dialect == 'bigquery':
-        return _STORAGE_QUERY_DATA_FUNCTION_CODE
     else:
         raise ValueError(f'Unsupported SQL dialect: {sql_dialect}')
 
@@ -4428,7 +4429,7 @@ def _strip_injected_query_code(source_code: str) -> str:
     :param source_code: The source code of the data app
     :return: The source code with the injected query_data function code removed
     """
-    for snippet in (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, _STORAGE_QUERY_DATA_FUNCTION_CODE):
+    for snippet in (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE):
         source_code = source_code.replace(snippet, '')
     return source_code
 
