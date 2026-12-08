@@ -156,17 +156,18 @@ so if Kai becomes unavailable there, continue from production with `merge_reques
 configuration, concurrently. `conflicts.py` classifies each diff per JSON-pointer path:
 
 - `changes`: each changed path with `changed_by` = `ours` (branch) | `theirs` (production) | `both`,
-  `agreed` on `both` rows, and the `base` / `ours` / `theirs` values. Lists of objects with unique `id`s are
-  aligned by id, other lists by index.
+  `agreed` on `both` rows, and the `base` / `ours` / `theirs` values. A list is aligned by id when base,
+  ours and theirs all hold objects with unique `id`s there, otherwise by index on both pairs. The choice is
+  made once per list path from every side that holds a list. Unlike the kbagent CLI, which reports a changed
+  list as one whole-path change, lists are walked item by item.
 - `conflicting_paths`: `both` rows that are not agreed, plus ancestor/descendant collisions between a
   one-sided `ours` path and a one-sided `theirs` path.
 - `suggested_take`: `ours` or `theirs` when only that side changed anything, otherwise `None`.
 - An absent, deleted or key-incomplete side produces no rows (`changes=[]`) and a warning.
 
-Known limitation: id-vs-index keying is decided per pair (base→ours, base→theirs). When one side breaks
-the id rule (an item without an id, a duplicate id), a real clash can come back with
-`conflicting_paths=[]`. The configuration is still in the live conflict list and still blocks the merge.
-The cases are pinned in `test_conflicts.py::test_list_keying_across_sides`.
+When one side breaks the id rule (an item without an id, a duplicate id), the list is aligned by index, so
+an insertion can shift rows and report extra conflicts. That direction is safe: a real clash is never
+hidden. The cases are pinned in `test_conflicts.py::test_list_keying_across_sides`.
 
 `resolve_merge_request_conflict` resolves **one** configuration. Exactly one of `take` or `resolved` is
 required:
