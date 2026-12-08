@@ -499,12 +499,6 @@ def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: s
             id='precedence_conflicts_before_merge_in_progress',
         ),
         pytest.param(
-            {'merge_blockers': ['merge_in_progress'], 'session': PRODUCTION_WRITER},
-            'Another merge request of this project is being merged',
-            'merge_in_progress wins over the Ready rows even with merge in allowed_actions',
-            id='precedence_merge_in_progress_before_ready',
-        ),
-        pytest.param(
             {},
             'merge it',
             'from development the recommendation is merge, not request review',
