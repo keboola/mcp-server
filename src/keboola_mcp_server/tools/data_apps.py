@@ -2052,9 +2052,7 @@ def _git_change_next_steps(result: GitRepositoryChangeResponse, *, left_managed:
             'create_python_js_data_app_git_credential; the first push creates the branch).'
         )
     else:
-        where = (
-            f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}')."
-        )
+        where = f"The app now uses {result.https_url or result.ssh_url} (branch '{result.branch}')."
         if left_managed and not result.is_managed_git_repo:
             where += (
                 ' The Keboola-managed repository the app left will be deleted, with its credentials: tell the user '

@@ -33,10 +33,10 @@ from keboola_mcp_server.tools.data_apps import (
     _STORAGE_QUERY_DATA_FUNCTION_CODE,
     MAX_DNS_LABEL_LENGTH,
     AppRunInfo,
+    ChangedGitRepositoryOutput,
     DataApp,
     DataAppSlugTooLongError,
     DataAppSummary,
-    ChangedGitRepositoryOutput,
     ModifiedDataAppOutput,
     OidcAuthConfig,
     RuntimeImage,
@@ -5522,9 +5522,7 @@ async def test_change_data_app_git_repository_sends_the_change_and_never_echoes_
         config_version='5',
     )
 
-    result = await change_data_app_git_repository(
-        ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs
-    )
+    result = await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs)
 
     git_change_setup.change_app_git_repository.assert_awaited_once_with('app-pyjs-1', entrypoint=None, **expected_call)
     assert isinstance(result, ChangedGitRepositoryOutput)
@@ -5601,9 +5599,7 @@ async def test_change_data_app_git_repository_rejects_bad_arguments_before_any_c
     git_change_setup, mcp_context_client: Context, kwargs: dict, error_match: str
 ) -> None:
     with pytest.raises(ValueError, match=error_match) as excinfo:
-        await change_data_app_git_repository(
-            ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs
-        )
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', **kwargs)
 
     assert 'pw-secret' not in str(excinfo.value)
     assert 'tok' not in str(excinfo.value)
@@ -5635,9 +5631,7 @@ async def test_change_data_app_git_repository_external_app_keeps_the_stored_repo
     )
     git_change_setup.change_app_git_repository.return_value = None
 
-    await change_data_app_git_repository(
-        ctx=mcp_context_client, configuration_id='cfg-1', target='external', **kwargs
-    )
+    await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-1', target='external', **kwargs)
 
     git_change_setup.change_app_git_repository.assert_awaited_once_with(
         'app-1', target='external', entrypoint=None, **expected_call
@@ -5663,9 +5657,7 @@ async def test_change_data_app_git_repository_external_needs_a_repository_unless
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('is_managed', 'warns'), [(True, True), (False, False)], ids=['left_managed', 'was_external']
-)
+@pytest.mark.parametrize(('is_managed', 'warns'), [(True, True), (False, False)], ids=['left_managed', 'was_external'])
 async def test_change_data_app_git_repository_warns_that_a_left_managed_repository_is_deleted(
     mocker, git_change_setup, mcp_context_client: Context, is_managed: bool, warns: bool
 ) -> None:
@@ -5716,9 +5708,7 @@ async def test_change_data_app_git_repository_rejects_a_draft(
     mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=draft))
 
     with pytest.raises(ValueError, match='is a draft.*cfg-prod-1'):
-        await change_data_app_git_repository(
-            ctx=mcp_context_client, configuration_id='cfg-draft-1', target='managed'
-        )
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-draft-1', target='managed')
 
     git_change_setup.change_app_git_repository.assert_not_called()
 
@@ -5825,9 +5815,7 @@ async def test_change_data_app_git_repository_explains_each_conflict(
     ]
 
     with pytest.raises(ValueError, match=message_part) as excinfo:
-        await change_data_app_git_repository(
-            ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed'
-        )
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed')
 
     if body.get('context', {}).get('reason') == 'openDrafts':
         assert 'd-1' in str(excinfo.value)
@@ -5842,8 +5830,6 @@ async def test_change_data_app_git_repository_passes_other_api_errors_through(
     git_change_setup.change_app_git_repository.side_effect = error
 
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
-        await change_data_app_git_repository(
-            ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed'
-        )
+        await change_data_app_git_repository(ctx=mcp_context_client, configuration_id='cfg-pyjs-1', target='managed')
 
     assert excinfo.value is error
