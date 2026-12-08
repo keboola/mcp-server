@@ -675,6 +675,11 @@
                 "required": ["destination"],
                 "allOf": [
                   {
+                    "not": {
+                      "required": ["time_partitioning", "range_partitioning"]
+                    }
+                  },
+                  {
                     "if": {
                       "not": {
                         "properties": {

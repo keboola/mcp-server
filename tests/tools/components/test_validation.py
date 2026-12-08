@@ -78,6 +78,8 @@ def test_validate_storage_valid(valid_storage_path: str):
         ('tests/resources/storage/storage_invalid_8.json'),
         # 9. The clustering of an output table has more than 4 fields
         ('tests/resources/storage/storage_invalid_9.json'),
+        # 10. An output table sets both time_partitioning and range_partitioning
+        ('tests/resources/storage/storage_invalid_10.json'),
     ],
 )
 def test_validate_storage_invalid(invalid_storage_path: str):
