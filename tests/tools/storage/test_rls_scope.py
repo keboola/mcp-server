@@ -513,6 +513,9 @@ async def test_search_looks_up_the_governed_state_only_when_a_table_can_be_in_th
         warning = mocker.spy(search_module.LOG, 'warning')
         assert isinstance(await call, SearchOutput)
         assert not [c for c in warning.call_args_list if 'Global search failed' in str(c)], 'no error is swallowed'
+        if search_type == 'config-based':
+            # matches inside configurations: name hits from the global search would be a different answer
+            searchable_project.storage_client.global_search.assert_not_awaited()
         manager.is_governed.assert_not_awaited()
         manager.get_rls_scope.assert_not_awaited()
 
