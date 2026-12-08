@@ -59,6 +59,7 @@ from keboola_mcp_server.tools.data_apps import (
     _resolve_app_image,
     _update_existing_data_app_config,
     _uses_basic_authentication,
+    _uses_deprecated_query_endpoint,
     change_data_app_git_repository,
     check_data_app_git_repository,
     create_python_js_data_app_draft,
@@ -811,6 +812,57 @@ def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
     assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
     assert _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE not in result
     assert result.endswith('df = query_data("SELECT 1")\n')
+
+
+@pytest.mark.parametrize(
+    ('configuration', 'expected'),
+    [
+        ({'parameters': {'script': [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE, 'import streamlit']}}, True),
+        (
+            # the customer added retries and changed the URL building, the marker block and the path remain
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            'def query_data(q):\n'
+                            '    for _ in range(5):\n'
+                            "        url = f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+                            '# ### END_OF_INJECTED_CODE ####\n'
+                        )
+                    ]
+                }
+            },
+            True,
+        ),
+        ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, False),
+        # the path outside of the marker block is the app's own code
+        (
+            {
+                'parameters': {
+                    'script': [
+                        f'{_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE}\nrequests.post(f"{{u}}/workspaces/{{w}}/query")'
+                    ]
+                }
+            },
+            False,
+        ),
+        ({'parameters': {'script': []}}, False),
+        ({'parameters': {}}, False),
+        ({}, False),
+    ],
+    ids=[
+        'legacy',
+        'legacy-edited',
+        'query-service',
+        'path-outside-block',
+        'empty-script',
+        'no-script',
+        'no-parameters',
+    ],
+)
+def test_uses_deprecated_query_endpoint(configuration: dict, expected: bool):
+    assert _uses_deprecated_query_endpoint(configuration) is expected
 
 
 def test_get_query_function_code_selects_snippets():

@@ -195,6 +195,22 @@ INJECTED_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 
+# The injected block of an app generated before the Query Service snippet: it posts to the Storage API workspace
+# `.../workspaces/<id>/query` endpoint (the Query Service one ends with `/queries`). Matching the marker block and the
+# path, not the exact text, keeps it detected after the customer edited the function body.
+_LEGACY_INJECTED_QUERY_RE = re.compile(
+    r'#\s###\sINJECTED_CODE\s####(?:(?!#\s###\sEND_OF_INJECTED_CODE\s####).)*?'
+    r'/workspaces/[^\s\'"]*/query(?!\w)',
+    re.DOTALL,
+)
+
+DEPRECATED_QUERY_ENDPOINT_NOTICE = (
+    'This data app still uses the deprecated Storage API workspace query endpoint '
+    '(`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) in its injected `query_data` function. '
+    'Call `modify_streamlit_data_app` with the app source code (without changing it) to replace that function '
+    'with the Query Service version.'
+)
+
 # Type of the authentication used in the data app
 AuthenticationType = Literal['no-auth', 'basic-auth', 'oidc', 'default']
 
@@ -708,6 +724,13 @@ class DataApp(BaseModel):
         ),
     )
     links: list[Link] = Field(description='Navigation links for the web interface.', default_factory=list)
+    deprecation_notice: str | None = Field(
+        default=None,
+        description=(
+            'Set when the app source still has the injected `query_data` function that calls the deprecated '
+            'Storage API workspace query endpoint. Tell the user and offer to migrate the app.'
+        ),
+    )
 
     # Whether the Storage API returned the configuration `folder` field (False on stacks without folder support).
     _has_folder_field: bool = PrivateAttr(default=False)
@@ -743,6 +766,11 @@ class DataApp(BaseModel):
             git_auth_type=_config_git_auth_type(api_configuration.configuration),
             deployment_info=None,
             links=[],
+            deprecation_notice=(
+                DEPRECATED_QUERY_ENDPOINT_NOTICE
+                if _uses_deprecated_query_endpoint(api_configuration.configuration)
+                else None
+            ),
         )
         data_app._has_folder_field = 'folder' in api_configuration.model_fields_set
         return data_app
@@ -1117,6 +1145,9 @@ async def modify_streamlit_data_app(
     - Write SQL queries so they are compatible with the current workspace backend, you can ensure this by using the
     `query_data` tool to inspect the data in the workspace before using it in the data app.
     - To update an app, pass `configuration_id` and `change_description`.
+    - An update replaces the injected `query_data` function with the current Query Service version, so it also
+    migrates an app whose function still calls the deprecated Storage API endpoint (see `deprecation_notice` of
+    `get_data_apps`).
     - After a create or update, ALWAYS call `deploy_data_app(action="deploy", configuration_id=...)`: without it a
     new app does not start and a running app keeps the previous code.
     - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).
@@ -1219,11 +1250,18 @@ async def modify_streamlit_data_app(
             written_authorization = updated_config.get('authorization') or {}
             config_link = links_manager.get_data_app_config_link(configuration_id, name, False).url
             oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
+            # The script was rewritten only when `source_code` was given; otherwise the stored one is unchanged.
+            deprecation_hint = (
+                DEPRECATED_QUERY_ENDPOINT_NOTICE if _uses_deprecated_query_endpoint(updated_config) else None
+            )
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
                 response=response,
-                change_summary='\n'.join(note for note in (folder_hint, oidc_hint, secrets_hint) if note) or None,
+                change_summary='\n'.join(
+                    note for note in (folder_hint, oidc_hint, secrets_hint, deprecation_hint) if note
+                )
+                or None,
                 data_app=DataAppSummary.model_validate(data_app.model_dump()),
                 links=links,
                 oidc_callback_url=_oidc_callback_url(client, data_app_pre.data_app_id, updated_config),
@@ -2937,6 +2975,8 @@ async def get_data_apps(
       that fails to start, check its `failure_reason`/`failure_message` FIRST — they cover setup-phase
       failures (e.g. invalid secrets, git clone errors, failing setup scripts) that happen before the
       container starts and therefore never appear in the regular logs.
+    - `deprecation_notice` (detail path) is set when the app still calls the deprecated Storage API workspace query
+      endpoint; relay it to the user.
     - `repo_url` is set only on the detail path (`configuration_ids`), never in the inventory list.
     - For a python-js **prod** app the detail also lists its `drafts` (with `draft_id`, `git_branch`, `url`,
       `run_state`) and its `legacy_drafts` (separate draft configurations).
@@ -4420,6 +4460,15 @@ def _get_query_function_code(sql_dialect: str) -> str:
         return _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
     else:
         raise ValueError(f'Unsupported SQL dialect: {sql_dialect}')
+
+
+def _uses_deprecated_query_endpoint(configuration: Mapping[str, Any]) -> bool:
+    """Whether the data app script still has the injected `query_data` calling the deprecated Storage endpoint."""
+    parameters = configuration.get('parameters')
+    script = parameters.get('script') if isinstance(parameters, Mapping) else None
+    if not isinstance(script, list):
+        return False
+    return _LEGACY_INJECTED_QUERY_RE.search('\n'.join(line for line in script if isinstance(line, str))) is not None
 
 
 def _strip_injected_query_code(source_code: str) -> str:
