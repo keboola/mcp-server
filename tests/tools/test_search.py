@@ -301,9 +301,6 @@ class TestSearch:
         keboola_client.storage_client.workspace_list = mocker.AsyncMock(return_value=[])
 
         # Test pagination
-        # An empty global search falls back to the enumeration only on the first page, so this enumeration paging
-        # test drives the fallback through a failing global search, which falls back on every page.
-        keboola_client.storage_client.global_search = mocker.AsyncMock(side_effect=RuntimeError('index unavailable'))
         result = await search(ctx=mcp_context_client, patterns=['test'], limit=2, offset=0)
         assert result.hits == [
             SearchHit(
@@ -1149,17 +1146,37 @@ class TestGlobalTextualSearch:
         assert result.branch_scope == 'current-branch'
 
     @pytest.mark.asyncio
-    async def test_search_falls_back_to_enumeration_on_zero_hits(
-        self, mocker: MockerFixture, mcp_context_client: Context
+    @pytest.mark.parametrize(
+        ('offset', 'global_total', 'expects_enumeration'),
+        [
+            pytest.param(0, 0, True, id='first_page_with_no_global_match'),
+            pytest.param(20, 0, True, id='later_page_with_no_global_match'),
+            pytest.param(20, 30, False, id='later_page_past_the_global_hits_stays_global'),
+        ],
+    )
+    async def test_search_falls_back_to_enumeration_when_global_search_matches_nothing(
+        self,
+        mocker: MockerFixture,
+        mcp_context_client: Context,
+        offset: int,
+        global_total: int,
+        expects_enumeration: bool,
     ):
-        """Zero hits (even after the all-branches retry) means the index may not be back-filled —
-        fall back to client-side enumeration so we never silently return nothing."""
+        """
+        A global search that matches nothing (`total == 0`, e.g. an index that has not caught up) falls back to the
+        client-side enumeration on every page, so one query pages on one backend. A page past the global hits of a
+        query that matched does not switch backends.
+        """
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-        keboola_client.storage_client.global_search = mocker.AsyncMock(return_value=_global_search_response())
+        keboola_client.storage_client.global_search = mocker.AsyncMock(
+            return_value=GlobalSearchResponse.model_validate(
+                {'all': global_total, 'items': [], 'byType': {}, 'byProject': {}}
+            )
+        )
         fallback = SearchOutput(
             hits=[SearchHit(table_id='in.c-main.users', item_type='table', updated='', name='users')],
-            total=1,
-            by_type={'table': 1},
+            total=21,
+            by_type={'table': 21},
             branch_scope='current-branch',
         )
         enum_mock = mocker.patch(
@@ -1167,10 +1184,17 @@ class TestGlobalTextualSearch:
             new=mocker.AsyncMock(return_value=fallback),
         )
 
-        result = await search(ctx=mcp_context_client, patterns=['users'], item_types=('table',))
+        result = await search(
+            ctx=mcp_context_client, patterns=['users'], item_types=('table',), limit=20, offset=offset
+        )
 
-        enum_mock.assert_awaited_once()
-        assert [h.table_id for h in result.hits] == ['in.c-main.users']
+        if expects_enumeration:
+            enum_mock.assert_awaited_once()
+            assert enum_mock.await_args.kwargs['offset'] == offset
+            assert [h.table_id for h in result.hits] == ['in.c-main.users']
+        else:
+            enum_mock.assert_not_awaited()
+            assert result.hits == []
 
     @pytest.mark.asyncio
     async def test_search_falls_back_to_enumeration_on_error(self, mocker: MockerFixture, mcp_context_client: Context):

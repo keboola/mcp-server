@@ -567,15 +567,17 @@ async def search(
     if not governed and search_type == 'textual':
         # No project feature gates the endpoint (Connection removed `global-search`, DMD-1728). The index can lag
         # behind recent changes and the endpoint can fail transiently, so global search is a fast path with a
-        # safety net: fall back to client-side enumeration on any error, or when it finds nothing.
+        # safety net: fall back to client-side enumeration on any error, or when it matches nothing. A query that
+        # matches nothing (`total == 0`) falls back on every page, so it pages on one backend; a page past the hits
+        # of a query that did match stays on the global search.
         try:
             output = await _global_textual_search(client, spec, limit=limit, offset=offset)
         except Exception:
             LOG.warning('Global search failed; falling back to client-side enumeration.', exc_info=True)
             output = await _enumeration_search(client, spec, limit=limit, offset=offset)
         else:
-            if not output.hits and offset == 0:
-                LOG.info('Global search returned no hits; falling back to client-side enumeration.')
+            if output.total == 0:
+                LOG.info('Global search matched nothing; falling back to client-side enumeration.')
                 output = await _enumeration_search(client, spec, limit=limit, offset=offset)
     else:
         # Config-based search has no server-side equivalent, and a project that enforces row-level security is
