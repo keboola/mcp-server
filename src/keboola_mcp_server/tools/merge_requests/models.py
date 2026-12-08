@@ -30,7 +30,9 @@ MergeRequestStateFilter = Literal[
 # Raw API vocabularies are typed `str` on purpose: an unknown value from the backend must never fail a whole
 # list response (see status.py, which tolerates unknown states the same way). The known values are documented.
 MergeRequestState = str  # 'development' | 'in_review' | 'approved' | 'in_merge' | 'published' | 'canceled'
-MergeBlocker = str  # 'conflicts' | 'approvals' | 'state' (+ whatever the backend serializes, DMD-1988)
+# Backend order: 'state', 'review_not_requested', 'approvals', 'merge_in_progress', 'conflicts' (DMD-1988); the local
+# fallback derives only 'conflicts', 'approvals' and 'state'.
+MergeBlocker = str
 AllowedAction = Literal['request_review', 'approve', 'request_changes', 'merge', 'update', 'resolve_conflicts']
 AutoMergeStrategy = Literal['none', 'immediately', 'scheduled']  # input vocabulary (create / update)
 ReviewerStatus = str  # 'approved' | 'rejected' | 'pending'

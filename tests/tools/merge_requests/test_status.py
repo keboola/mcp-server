@@ -150,7 +150,7 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
 
 
 @pytest.mark.parametrize(
-    ('row', 'kwargs', 'expected_fragment'),
+    ('row', 'kwargs', 'expected_fragment'),  # row 10.1 = 10a, 12.1 = 12a
     [
         pytest.param(
             0,
@@ -279,6 +279,56 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
             id='10_reader_waits',
         ),
         pytest.param(
+            10.1,
+            {'merge_blockers': ['review_not_requested'], 'allowed_actions': ['request_review', 'update']},
+            'This project requires approvals before a merge and no review has been requested yet; request a review (request_merge_request_review).',
+            id='10a_review_not_requested_on_branch',
+        ),
+        pytest.param(
+            10.1,
+            {
+                'merge_blockers': ['review_not_requested'],
+                'allowed_actions': ['request_review', 'update'],
+                'session': PRODUCTION_WRITER,
+            },
+            'This project requires approvals before a merge and no review has been requested yet; request a review from here with request_merge_request_review(merge_request_id=42).',
+            id='10a_review_not_requested_from_production',
+        ),
+        pytest.param(
+            10.1,
+            {
+                'merge_blockers': ['review_not_requested'],
+                'allowed_actions': ['request_review', 'update'],
+                'session': OTHER_BRANCH_WRITER,
+            },
+            f"This project requires approvals before a merge and no review has been requested yet; request one from a chat on branch 'reporting' ({BRANCH_URL}) or from a production chat with "
+            'request_merge_request_review(merge_request_id=42). Tell the user, including the link.',
+            id='10a_review_not_requested_from_another_branch',
+        ),
+        pytest.param(
+            10.1,
+            {'merge_blockers': ['review_not_requested'], 'allowed_actions': ['update'], 'session': ON_BRANCH_WRITER},
+            'This project requires approvals before a merge and no review has been requested yet; ask the author or a project admin to request a review.',
+            id='10a_review_not_requested_without_the_action',
+        ),
+        pytest.param(
+            10.1,
+            {'merge_blockers': ['review_not_requested'], 'session': ON_BRANCH_READER},
+            'This project requires approvals before a merge and no review has been requested yet; ask the author or a project admin to request a review.',
+            id='10a_review_not_requested_reader',
+        ),
+        pytest.param(
+            10.1,
+            {
+                'derived_state': 'rejected',
+                'rejection_reason': 'typo in query',
+                'merge_blockers': ['review_not_requested'],
+            },
+            'Changes were requested (typo in query); address them on the branch first. This project requires approvals before a merge and no review has been requested yet; request a review '
+            '(request_merge_request_review).',
+            id='10a_rejected_in_a_project_that_requires_approvals',
+        ),
+        pytest.param(
             11,
             {'last_refusal': 'not_ready', 'refusal_message': 'Cannot merge, branch is in "development" state.'},
             'request a review (request_merge_request_review). Backend: Cannot merge',
@@ -314,6 +364,32 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
             id='12_rejected_before_merge',
         ),
         pytest.param(
+            12.1,
+            {'state': 'approved', 'derived_state': 'approved', 'merge_blockers': ['merge_in_progress']},
+            'Another merge request of this project is being merged; wait until it finishes, then merge this one again with merge_merge_request.',
+            id='12a_merge_in_progress_on_branch',
+        ),
+        pytest.param(
+            12.1,
+            {'merge_blockers': ['merge_in_progress'], 'session': PRODUCTION_WRITER},
+            'Another merge request of this project is being merged; wait until it finishes, then merge this one from here with '
+            'merge_merge_request(merge_request_id=42).',
+            id='12a_merge_in_progress_from_production',
+        ),
+        pytest.param(
+            12.1,
+            {'merge_blockers': ['merge_in_progress'], 'session': OTHER_BRANCH_WRITER},
+            f"Another merge request of this project is being merged; once it finishes, merge this one from a chat on branch 'reporting' ({BRANCH_URL}) or from a "
+            'production chat with merge_merge_request(merge_request_id=42). Tell the user, including the link.',
+            id='12a_merge_in_progress_from_another_branch',
+        ),
+        pytest.param(
+            12.1,
+            {'merge_blockers': ['merge_in_progress'], 'session': PRODUCTION_READER},
+            'Another merge request of this project is being merged; this one can be merged after it finishes.',
+            id='12a_merge_in_progress_reader',
+        ),
+        pytest.param(
             13,
             {'session': PRODUCTION_WRITER},
             'Ready to merge; merge it from here with merge_merge_request(merge_request_id=42) (irreversible; branch '
@@ -344,7 +420,7 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
         pytest.param(15, {'session': ON_BRANCH_READER}, 'read-only', id='15_reader_fallback'),
     ],
 )
-def test_next_step_rows(row: int, kwargs: dict[str, Any], expected_fragment: str) -> None:
+def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: str) -> None:
     defaults: dict[str, Any] = {
         'state': 'development',
         'derived_state': 'in_development',
@@ -384,6 +460,34 @@ def test_next_step_rows(row: int, kwargs: dict[str, Any], expected_fragment: str
             'block the merge',
             'conflicts beat approvals',
             id='precedence_conflicts_before_approvals',
+        ),
+        pytest.param(
+            {'merge_blockers': ['review_not_requested', 'merge_in_progress']},
+            'request a review',
+            'a review the caller can request now wins over waiting for another merge',
+            id='precedence_review_not_requested_before_merge_in_progress',
+        ),
+        pytest.param(
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals', 'merge_in_progress'],
+            },
+            'Approve it',
+            'approvals win over waiting for another merge',
+            id='precedence_approvals_before_merge_in_progress',
+        ),
+        pytest.param(
+            {'merge_blockers': ['merge_in_progress', 'conflicts'], 'conflicts': [_conflict()]},
+            'block the merge',
+            'conflicts win over waiting for another merge',
+            id='precedence_conflicts_before_merge_in_progress',
+        ),
+        pytest.param(
+            {'merge_blockers': ['merge_in_progress'], 'session': PRODUCTION_WRITER},
+            'Another merge request of this project is being merged',
+            'merge_in_progress wins over the Ready rows even with merge in allowed_actions',
+            id='precedence_merge_in_progress_before_ready',
         ),
         pytest.param(
             {},
@@ -471,6 +575,57 @@ def test_build_status_mergeable_fail_closed(
     assert status.merge_blockers == expected_blockers
     assert status.conflicts == conflicts
     assert status.state == mr['state']
+
+
+@pytest.mark.parametrize(
+    ('mr', 'session', 'expected_blockers', 'expected_next_step', 'forbidden'),
+    [
+        pytest.param(
+            _mr(
+                'development',
+                derivedState='in_development',
+                mergeBlockers=['review_not_requested'],
+                allowedActions=['request_review', 'update', 'resolve_conflicts'],
+                viewer={'isCreator': True, 'hasApproved': False},
+            ),
+            ON_BRANCH_WRITER,
+            ['review_not_requested'],
+            'This project requires approvals before a merge and no review has been requested yet; request a review '
+            '(request_merge_request_review).',
+            'read-only',
+            id='development_in_a_project_that_requires_approvals',
+        ),
+        pytest.param(
+            _mr(
+                'approved',
+                derivedState='approved',
+                mergeBlockers=['merge_in_progress'],
+                allowedActions=['request_changes', 'merge', 'update', 'resolve_conflicts'],
+                viewer={'isCreator': True, 'hasApproved': False},
+            ),
+            ON_BRANCH_WRITER,
+            ['merge_in_progress'],
+            'Another merge request of this project is being merged; wait until it finishes, then merge this one '
+            'again with merge_merge_request.',
+            'Ready',
+            id='approved_while_another_merge_request_is_merged',
+        ),
+    ],
+)
+def test_build_status_server_only_blockers(
+    mr: dict[str, Any],
+    session: SessionContext,
+    expected_blockers: list[str],
+    expected_next_step: str,
+    forbidden: str,
+) -> None:
+    """Server-shaped payloads (DMD-1988 T4): blockers the local fallback never derives drive mergeable and next_step."""
+    status = build_status(mr, conflicts=[], admin_id=10, session=session, branch_from_name='reporting')
+
+    assert status.merge_blockers == expected_blockers
+    assert status.mergeable is False
+    assert status.next_step.startswith(expected_next_step)
+    assert forbidden not in status.next_step
 
 
 @pytest.mark.parametrize('last_refusal', ['conflicts', 'not_ready'])
