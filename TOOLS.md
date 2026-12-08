@@ -448,6 +448,8 @@ CONSIDERATIONS:
 - When creating a new table within the SQL query (e.g. CREATE TABLE ...): use only the table name with
   delimited identifiers, without the fully qualified path; add the plain table name without delimiters
   to the `created_table_names` list.
+- BigQuery partitioning and clustering of an output table are not set here: after creating the transformation,
+  set them in its output mapping with `update_sql_transformation` before the first run.
 - Unless otherwise specified by user, transformation name and description are generated based on the SQL query
   and user intent.
 - If there are 20 or more SQL transformations in the project, consider organizing them with a folder: existing
@@ -1602,6 +1604,10 @@ IMPORTANT CONSIDERATIONS:
 - SCHEMA CHANGES: Destructive schema changes (removing columns, changing types, renaming columns) require
   manually deleting the output table before running the updated transformation to avoid schema mismatch errors.
   Non-destructive changes (adding columns) typically do not require table deletion.
+- BIGQUERY PARTITIONING AND CLUSTERING: an output table accepts `time_partitioning`, `range_partitioning` and
+  `clustering` (see Example 5). PARTITION BY / CLUSTER BY in the SQL only shape the workspace table; the Storage
+  table gets its layout from these keys. They apply when output mapping creates the table, so set them before
+  the first run; an existing table keeps its layout.
 
 WORKFLOW:
 1. Call get_configs to retrieve current transformation structure and identify block_id/code_id values
@@ -1684,6 +1690,24 @@ Example 4 - Update storage mappings:
           {
             "source": "result",
             "destination": "out.c-main.customer_summary"
+          }
+        ]
+      }
+    }
+  )
+
+Example 5 - Partition and cluster a BigQuery output table:
+  update_sql_transformation(
+    configuration_id="12345",
+    change_description="Partitioned the output by day and clustered it by deal",
+    storage={
+      "output": {
+        "tables": [
+          {
+            "source": "sales_daily",
+            "destination": "out.c-main.sales_daily",
+            "time_partitioning": {"type": "DAY", "field": "report_date"},
+            "clustering": {"fields": ["deal_id"]}
           }
         ]
       }

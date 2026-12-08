@@ -40,6 +40,8 @@ def test_load_schema(schema_name, expected_keywords):
         ('tests/resources/storage/storage_valid_4.json'),
         # 5. Output table with unload_strategy='direct-grant' and no 'source' (data apps with Storage Access)
         ('tests/resources/storage/storage_valid_5.json'),
+        # 6. Output tables with the BigQuery layout: time partitioning with clustering, and integer range partitioning
+        ('tests/resources/storage/storage_valid_6.json'),
     ],
 )
 def test_validate_storage_valid(valid_storage_path: str):
@@ -72,6 +74,12 @@ def test_validate_storage_valid(valid_storage_path: str):
         # 7. The files item missing required source (output files)
         # Each item in files must have a source property
         ('tests/resources/storage/storage_invalid_7.json'),
+        # 8. The time_partitioning of an output table misses the required type
+        ('tests/resources/storage/storage_invalid_8.json'),
+        # 9. The clustering of an output table has more than 4 fields
+        ('tests/resources/storage/storage_invalid_9.json'),
+        # 10. An output table sets both time_partitioning and range_partitioning
+        ('tests/resources/storage/storage_invalid_10.json'),
     ],
 )
 def test_validate_storage_invalid(invalid_storage_path: str):
