@@ -477,6 +477,13 @@ def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: s
             id='precedence_merge_in_progress_before_not_ready_refusal',
         ),
         pytest.param(
+            {'merge_blockers': ['review_not_requested'], 'last_refusal': 'not_ready', 'session': PRODUCTION_WRITER},
+            'This project requires approvals before a merge and no review has been requested yet; request a review '
+            'from here with request_merge_request_review(merge_request_id=42).',
+            'a not_ready refusal with review_not_requested gets row 10a with its session variants, not row 11',
+            id='precedence_review_not_requested_before_not_ready_refusal',
+        ),
+        pytest.param(
             {'merge_blockers': ['review_not_requested', 'merge_in_progress']},
             'request a review',
             'a review the caller can request now wins over waiting for another merge',
