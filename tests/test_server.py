@@ -73,6 +73,7 @@ class TestServer:
             'add_config_row',
             'approve_merge_request',
             'change_data_app_git_repository',
+            'check_data_app_git_repository',
             'create_conditional_flow',
             'create_config',
             'create_flow',
@@ -578,6 +579,7 @@ TOOL_ANNOTATIONS = [
     ('modify_streamlit_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG, CONFIG_DIFF_PREVIEW_TAG}),
     ('modify_python_js_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG}),
     ('change_data_app_git_repository', False, True, True, True, {DATA_APP_TOOLS_TAG}),
+    ('check_data_app_git_repository', True, False, True, True, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_draft', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_git_credential', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('delete_python_js_data_app_draft', False, True, False, False, {DATA_APP_TOOLS_TAG}),
@@ -588,6 +590,7 @@ TOOL_ANNOTATIONS = [
 
 # The tools a `readonly` token role sees (filtered by readOnlyHint); changing this set changes that role's access.
 READ_ONLY_TOOLS = {
+    'check_data_app_git_repository',
     'docs_query',
     'find_component_id',
     'get_accessible_projects',
