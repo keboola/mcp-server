@@ -593,8 +593,10 @@ async def search(
             LOG.warning('Global search failed; falling back to client-side enumeration.', exc_info=True)
             output = await _enumeration_search(client, spec, limit=limit, offset=offset)
         else:
-            if output.total == 0:
-                LOG.info('Global search matched nothing; falling back to client-side enumeration.')
+            # `total` is the server's un-narrowed count: a type narrowed client-side (data-app, flow, workspace,
+            # configuration) can leave a first page with no hits although `total > 0`, so page 1 also falls back then.
+            if output.total == 0 or (not output.hits and offset == 0):
+                LOG.info('Global search found nothing to return; falling back to client-side enumeration.')
                 output = await _enumeration_search(client, spec, limit=limit, offset=offset)
     else:
         # Config-based search has no server-side equivalent, and a project that enforces row-level security is

@@ -1239,6 +1239,40 @@ class TestGlobalTextualSearch:
             assert result.hits == []
 
     @pytest.mark.asyncio
+    async def test_search_falls_back_when_narrowing_drops_every_hit_of_the_first_page(
+        self, mocker: MockerFixture, mcp_context_client: Context
+    ):
+        """
+        `total` counts the server's un-narrowed items: regular configurations match a data-app search, narrowing drops
+        them all, and page 1 falls back to the enumeration instead of returning nothing.
+        """
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        regular = _global_search_item('cfg-1', 'Sales Config', 'configuration', component_id='keboola.ex-db-mysql')
+        keboola_client.storage_client.global_search = mocker.AsyncMock(return_value=_global_search_response(regular))
+        found = SearchOutput(
+            hits=[
+                SearchHit(
+                    component_id=DATA_APP_COMPONENT_ID,
+                    configuration_id='app-1',
+                    item_type='data-app',
+                    updated='',
+                    name='Sales App',
+                )
+            ],
+            total=1,
+            by_type={'data-app': 1},
+            branch_scope='current-branch',
+        )
+        enum_mock = mocker.patch(
+            'keboola_mcp_server.tools.search._enumeration_search', new=mocker.AsyncMock(return_value=found)
+        )
+
+        result = await search(ctx=mcp_context_client, patterns=['sales'], item_types=('data-app',))
+
+        enum_mock.assert_awaited_once()
+        assert [h.configuration_id for h in result.hits] == ['app-1']
+
+    @pytest.mark.asyncio
     async def test_search_falls_back_to_enumeration_on_error(self, mocker: MockerFixture, mcp_context_client: Context):
         """A failing global-search request (e.g. a transient 5xx) falls back to enumeration."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
