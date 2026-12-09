@@ -8,7 +8,7 @@ from fastmcp import Client, FastMCP
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from mcp import types as mt
 
-from integtests.conftest import ConfigDef
+from integtests.conftest import ConfigDef, purge_configuration
 from keboola_mcp_server.clients.client import (
     CONDITIONAL_FLOW_COMPONENT_ID,
     KeboolaClient,
@@ -82,10 +82,10 @@ async def initial_cf2(
         yield FlowToolOutput.model_validate(tool_result.structured_content)
     finally:
         # Clean up: Delete the configuration
-        await keboola_client.storage_client.configuration_delete(
-            component_id=CONDITIONAL_FLOW_COMPONENT_ID,
-            configuration_id=tool_result.structured_content['configuration_id'],
-            skip_trash=True,
+        await purge_configuration(
+            keboola_client.storage_client,
+            CONDITIONAL_FLOW_COMPONENT_ID,
+            tool_result.structured_content['configuration_id'],
         )
 
 
@@ -126,8 +126,8 @@ async def initial_cf(
         yield FlowToolOutput.model_validate(tool_result.structured_content)
     finally:
         # Clean up: Delete the configuration
-        await keboola_client.storage_client.configuration_delete(
-            component_id=CONDITIONAL_FLOW_COMPONENT_ID,
-            configuration_id=tool_result.structured_content['configuration_id'],
-            skip_trash=True,
+        await purge_configuration(
+            keboola_client.storage_client,
+            CONDITIONAL_FLOW_COMPONENT_ID,
+            tool_result.structured_content['configuration_id'],
         )
