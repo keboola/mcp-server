@@ -318,6 +318,12 @@ class CreateConfigurationAPIResponse(BaseModel):
     )
 
 
+_MR_TRANSITION_UNKNOWN_ADVICE = (
+    "the change may or may not have been applied. Read the merge request's current state with get_merge_requests "
+    'before repeating it.'
+)
+
+
 @asynccontextmanager
 async def _unknown_outcome(action: str, advice: str) -> AsyncIterator[None]:
     """Turns an unclear answer to a sent write into an UnknownOutcomeError that tells the agent what to do next."""
@@ -981,7 +987,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         # transition would be reported as refused.
         async with _unknown_outcome(
             f'requesting a review of merge request {merge_request_id}',
-            'the change may or may not have been applied. Read the merge request\'s current state with get_merge_requests before repeating it.',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
         ):
             return cast(
                 JsonDict,
@@ -992,7 +998,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         """Adds the caller's approval (valid only in `in_review`)."""
         async with _unknown_outcome(
             f'approving merge request {merge_request_id}',
-            'the change may or may not have been applied. Read the merge request\'s current state with get_merge_requests before repeating it.',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
         ):
             return cast(
                 JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/approve', retry=RETRY_UNPROCESSED)
@@ -1003,7 +1009,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         payload: JsonDict | None = {'reason': reason} if reason is not None else None
         async with _unknown_outcome(
             f'requesting changes on merge request {merge_request_id}',
-            'the change may or may not have been applied. Read the merge request\'s current state with get_merge_requests before repeating it.',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
         ):
             return cast(
                 JsonDict,
