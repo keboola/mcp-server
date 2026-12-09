@@ -316,6 +316,12 @@ async def test_happy_path_create_then_merge(
 
         # 0 required approvals: request-review lands straight in `approved` and the changeLog gets populated
         reviewed = await request_merge_request_review(branch_context)
+        if reviewed.state == 'in_review':
+            _, project_label = _has_merge_requests(mr_project.storage_api_url, mr_project.storage_api_token)
+            pytest.fail(
+                f'project {project_label} requires approvals: request-review left merge request {created.id} in '
+                '`in_review`; these tests need 0 required approvals (set it in the project settings).'
+            )
         assert reviewed.state == 'approved'
         assert {c.configuration_id for c in reviewed.changed_configurations} == {config_id}
 
