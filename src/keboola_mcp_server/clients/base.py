@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Mapping
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Union, cast
@@ -68,6 +69,17 @@ NEVER_SENT_ERRORS: tuple[type[httpx.TransportError], ...] = (
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
 )
+
+
+def api_error_text(response: httpx.Response) -> str:
+    """The `error` field of a Keboola API error body, or the raw body text when it is not that JSON shape."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text
+    if isinstance(body, Mapping) and isinstance(body.get('error'), str):
+        return body['error']
+    return response.text
 
 
 class InvalidArgumentError(ValueError):

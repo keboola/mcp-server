@@ -15,7 +15,7 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, PrivateAttr
 
-from keboola_mcp_server.clients.base import NEVER_SENT_ERRORS, InvalidArgumentError, JsonDict
+from keboola_mcp_server.clients.base import NEVER_SENT_ERRORS, InvalidArgumentError, JsonDict, api_error_text
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID, KeboolaClient
 from keboola_mcp_server.clients.data_science import (
     ORGANIZATION_GIT_AUTH,
@@ -2011,13 +2011,13 @@ async def _change_git_repository(
         if e.response.status_code == HTTPStatus.BAD_REQUEST:
             raise InvalidArgumentError(
                 f'Could not change the repository of data app "{data_app.configuration_id}": '
-                f'{_api_error_text(e.response)}'
+                f'{api_error_text(e.response)}'
             ) from e
         if e.response.status_code == HTTPStatus.FORBIDDEN:
             raise InvalidArgumentError(
                 f'Could not change the repository of data app "{data_app.configuration_id}": it needs the admin '
                 "token of a project member whose role is not read-only, or Storage refused the write to this "
-                f"configuration's branch. API message: {_api_error_text(e.response)}"
+                f"configuration's branch. API message: {api_error_text(e.response)}"
             ) from e
         raise
 
@@ -2094,7 +2094,7 @@ async def _git_change_conflict_message(client: KeboolaClient, data_app: DataApp,
     context = body.get('context') if isinstance(body, Mapping) else None
     reason = context.get('reason') if isinstance(context, Mapping) else None
     cfg = data_app.configuration_id
-    api_error = _api_error_text(response)
+    api_error = api_error_text(response)
     if reason == 'openDrafts':
         drafts = await _list_drafts_or_none(client, data_app.data_app_id)
         listed = (
@@ -2147,7 +2147,7 @@ async def _create_access_token(client: KeboolaClient, data_app: DataApp) -> AppG
     try:
         return await client.data_science_client.create_app_git_access_token(data_app.data_app_id)
     except httpx.HTTPStatusError as e:
-        api_error = _api_error_text(e.response)
+        api_error = api_error_text(e.response)
         status = e.response.status_code
         cfg = data_app.configuration_id
         if status == HTTPStatus.BAD_REQUEST:
@@ -2513,7 +2513,7 @@ async def deploy_data_app(
                 if e.response.status_code == HTTPStatus.CONFLICT:
                     raise ValueError(
                         f'Data app "{data_app.configuration_id}" has no running deployment to stop '
-                        f'(state "{data_app.state}"). API error: {_api_error_text(e.response)}'
+                        f'(state "{data_app.state}"). API error: {api_error_text(e.response)}'
                     ) from e
                 raise
         data_app = await _fetch_data_app(client, configuration_id=configuration_id)
@@ -2542,7 +2542,7 @@ async def _trigger_deploy(
         deployment = await client.data_science_client.deploy_data_app(data_app.data_app_id, config_version)
         return deployment.id
     except httpx.HTTPStatusError as e:
-        api_error = _api_error_text(e.response)
+        api_error = api_error_text(e.response)
         if mode is None and e.response.status_code == HTTPStatus.CONFLICT and _LEGACY_WORKLOAD in api_error:
             raise ValueError(_legacy_workload_message(data_app)) from e
         hint = _organization_git_error_hint(api_error) if _uses_organization_git_auth(data_app.configuration) else None
@@ -2740,7 +2740,7 @@ async def create_python_js_data_app_draft(
     except NEVER_SENT_ERRORS:
         raise  # never sent: no draft exists
     except httpx.HTTPStatusError as e:
-        api_error = _api_error_text(e.response)
+        api_error = api_error_text(e.response)
         if e.response.status_code == HTTPStatus.BAD_REQUEST and _DRAFT_BRANCH_MISSING in api_error:
             raise ValueError(f'{api_error} Push the branch first, then call this tool again.') from e
         if e.response.status_code == HTTPStatus.NOT_FOUND and _PREVIEW_LINK_NO_ROUTE in api_error:
@@ -2915,7 +2915,7 @@ async def get_data_app_preview_link(
     try:
         data_app = await _fetch_data_app(client, configuration_id=configuration_id)
     except httpx.HTTPStatusError as e:
-        api_error = _api_error_text(e.response)
+        api_error = api_error_text(e.response)
         if e.response.status_code in (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN) and (
             _PREVIEW_LINK_NOT_AUTHORIZED in api_error
         ):
@@ -2948,21 +2948,10 @@ _PREVIEW_LINK_NOT_CONFIGURED = 'not configured'
 _PREVIEW_LINK_NO_ROUTE = 'No route found'
 
 
-def _api_error_text(response: httpx.Response) -> str:
-    """The `error` field of a Keboola API error body, or the raw body text when it is not that JSON shape."""
-    try:
-        body = response.json()
-    except ValueError:
-        return response.text
-    if isinstance(body, Mapping) and isinstance(body.get('error'), str):
-        return body['error']
-    return response.text
-
-
 def _preview_link_error(exc: httpx.HTTPStatusError, data_app: DataApp) -> ValueError | None:
     """An agent-actionable error for a known preview-link refusal, or None to re-raise `exc` unchanged."""
     status = exc.response.status_code
-    api_error = _api_error_text(exc.response)
+    api_error = api_error_text(exc.response)
     cfg = data_app.configuration_id
     if status == HTTPStatus.BAD_REQUEST and _PREVIEW_LINK_NOT_DEV in api_error:
         return ValueError(_not_in_dev_mode_message(data_app))
@@ -3017,7 +3006,7 @@ _DRAFTS_NOT_AVAILABLE_MESSAGE = (
 def _draft_preview_link_error(exc: httpx.HTTPStatusError, configuration_id: str, draft_id: str) -> ValueError | None:
     """An agent-actionable error for a known draft preview-link refusal, or None to re-raise `exc` unchanged."""
     status = exc.response.status_code
-    api_error = _api_error_text(exc.response)
+    api_error = api_error_text(exc.response)
     if status == HTTPStatus.BAD_REQUEST and _PREVIEW_LINK_NO_URL in api_error:
         return ValueError(
             f'Draft "{draft_id}" has no URL yet: it is still starting. Call this tool again in a few seconds.'

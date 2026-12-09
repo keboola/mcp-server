@@ -10,7 +10,7 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
+from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict, api_error_text
 from keboola_mcp_server.clients.client import (
     CONDITIONAL_FLOW_COMPONENT_ID,
     DATA_APP_COMPONENT_ID,
@@ -576,8 +576,9 @@ async def search(
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 400:
                 raise
+            reason = (api_error_text(e.response) or f'HTTP {e.response.status_code}').rstrip('.')
             raise InvalidArgumentError(
-                f'The global search rejected the regex pattern: {_api_error_text(e).rstrip(".")}. Textual regex is a Lucene '
+                f'The global search rejected the regex pattern: {reason}. Textual regex is a Lucene '
                 'regular expression matched against the whole id or the whole name, case-insensitively; use '
                 '`.*report.*` to match a part of a name. Fix the pattern, or search without mode="regex".'
             ) from e
@@ -620,17 +621,6 @@ async def search(
         )
 
     return output
-
-
-def _api_error_text(error: httpx.HTTPStatusError) -> str:
-    """The error text of a Storage API response, or the HTTP status when the body carries none."""
-    try:
-        body = error.response.json()
-    except ValueError:
-        body = None
-    if isinstance(body, dict) and isinstance(text := body.get('error') or body.get('message'), str) and text:
-        return text
-    return f'HTTP {error.response.status_code}'
 
 
 async def _enumeration_search(
