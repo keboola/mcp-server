@@ -1468,26 +1468,54 @@ class TestGlobalTextualSearch:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('status', 'body', 'expected'),
+        ('status', 'content', 'expected', 'expected_reason'),
         [
             pytest.param(
                 400,
-                {'error': 'Invalid regex pattern.', 'code': 'storage.globalSearch.invalidQuery'},
+                b'{"error": "Invalid regex pattern.", "code": "storage.globalSearch.invalidQuery"}',
                 InvalidArgumentError,
-                id='invalid_pattern_is_a_caller_error',
+                'rejected the regex pattern: Invalid regex pattern. Textual regex',
+                id='keboola_error_body',
             ),
             pytest.param(
-                500, {'error': 'Internal Server Error occurred.'}, httpx.HTTPStatusError, id='other_errors_raise'
+                400,
+                b'<html><body>400 Bad Request</body></html>',
+                InvalidArgumentError,
+                'rejected the regex pattern: <html><body>400 Bad Request</body></html>. Textual regex',
+                id='non_json_body_from_a_proxy',
+            ),
+            pytest.param(
+                400,
+                b'{"message": "Pattern too long"}',
+                InvalidArgumentError,
+                'rejected the regex pattern: {"message": "Pattern too long"}. Textual regex',
+                id='json_body_without_an_error_field',
+            ),
+            pytest.param(
+                400, b'', InvalidArgumentError, 'rejected the regex pattern: HTTP 400. Textual regex', id='empty_body'
+            ),
+            pytest.param(
+                500,
+                b'{"error": "Internal Server Error occurred."}',
+                httpx.HTTPStatusError,
+                None,
+                id='other_errors_raise',
             ),
         ],
     )
     async def test_search_regex_errors_are_not_hidden_by_a_fallback(
-        self, mocker: MockerFixture, mcp_context_client: Context, status: int, body: JsonDict, expected: type
+        self,
+        mocker: MockerFixture,
+        mcp_context_client: Context,
+        status: int,
+        content: bytes,
+        expected: type,
+        expected_reason: str | None,
     ):
-        """Connection's 400 for an invalid pattern reaches the caller as a ToolError; nothing falls back."""
+        """Connection's 400 for an invalid pattern, in any body shape, is a caller error; nothing falls back."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         request = httpx.Request('GET', 'https://connection.test.keboola.com/v2/storage/global-search')
-        response = httpx.Response(status, json=body, request=request)
+        response = httpx.Response(status, content=content, request=request)
         keboola_client.storage_client.global_search = mocker.AsyncMock(
             side_effect=httpx.HTTPStatusError('error', request=request, response=response)
         )
@@ -1496,8 +1524,8 @@ class TestGlobalTextualSearch:
         with pytest.raises(expected) as raised:
             await search(ctx=mcp_context_client, patterns=['.*report.*'], mode='regex')
 
-        if expected is InvalidArgumentError:
-            assert 'rejected the regex pattern: Invalid regex pattern. Textual regex' in str(raised.value)
+        if expected_reason is not None:
+            assert expected_reason in str(raised.value)
             assert is_caller_error(raised.value), 'a bad pattern is the caller\'s fault, not an internal one'
         enum_mock.assert_not_awaited()
 
