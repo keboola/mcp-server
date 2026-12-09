@@ -4,7 +4,7 @@ import logging
 import re
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Union, cast
+from typing import Any, Final, Literal, Union, cast
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -70,6 +70,16 @@ NEVER_SENT_ERRORS: tuple[type[httpx.TransportError], ...] = (
 )
 
 
+# The retry policy of a call:
+# - True: the default policy (timeouts, 409, 429 and 5xx, for idempotent methods).
+# - False: never repeated (only connection establishment is retried by httpcore).
+# - RETRY_UNPROCESSED: repeated only when the outcome proves Connection did not process the request: a 429, or a
+#   transport error raised before the request was sent. Never after a read timeout or a 409/5xx, which can follow a
+#   processed request (a proxy 502/503 "reset before headers" included).
+RETRY_UNPROCESSED: Final = 'unprocessed'
+RetryPolicy = bool | Literal['unprocessed']
+
+
 class InvalidArgumentError(ValueError):
     """An argument was rejected locally, before any request was made."""
 
@@ -108,19 +118,32 @@ class RawKeboolaClient:
             max_backoff_wait=10,
             status_forcelist=frozenset(Retry.RETRYABLE_STATUS_CODES | {HTTPStatus.CONFLICT}),
         )
+        # RETRY_UNPROCESSED: at most 3 attempts; waits up to 2 s, then up to 4 s (full jitter), or the 429's
+        # Retry-After, capped at 10 s.
+        self._unprocessed_retry = Retry(
+            total=2,
+            backoff_factor=1.0,
+            max_backoff_wait=10,
+            allowed_methods=frozenset({'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'}),
+            status_forcelist=frozenset({HTTPStatus.TOO_MANY_REQUESTS}),
+            retry_on_exceptions=NEVER_SENT_ERRORS,
+        )
         if headers:
             self.headers.update(headers)
         self.readonly = readonly
 
-    def _create_transport(self, *, retry: bool = True) -> httpx.AsyncBaseTransport:
+    def _create_transport(self, *, retry: RetryPolicy = True) -> httpx.AsyncBaseTransport:
         """
         Creates a new transport instance. Each AsyncClient instance needs its own transport.
         The transports cannot be shared among the AsyncClient instances.
 
         :param retry: When False, a plain transport without the retry policy is returned. Use it for a call that
             starts a non-idempotent server-side operation (e.g. a merge job): repeating it after a timeout could
-            turn a started operation into a misleading "already running" error.
+            turn a started operation into a misleading "already running" error. RETRY_UNPROCESSED repeats only a 429
+            and a request that was never sent; see `RETRY_UNPROCESSED`.
         """
+        if retry == RETRY_UNPROCESSED:
+            return RetryTransport(retry=self._unprocessed_retry)
         if not retry:
             # httpcore retries only connection establishment, never a sent request: safe for a non-idempotent PUT.
             return httpx.AsyncHTTPTransport(retries=2)
@@ -302,7 +325,7 @@ class RawKeboolaClient:
         data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         headers: dict[str, Any] | None = None,
-        retry: bool = True,
+        retry: RetryPolicy = True,
     ) -> JsonStruct:
         """
         Makes a PUT request to the service API.
@@ -311,7 +334,7 @@ class RawKeboolaClient:
         :param data: Request payload
         :param params: Query parameters for the request
         :param headers: Additional headers for the request
-        :param retry: Whether to apply the retry policy (timeouts, 429/5xx, 409); see `_create_transport`
+        :param retry: The retry policy: True, False or RETRY_UNPROCESSED; see `_create_transport`
         :return: API response as dictionary
         """
         if self.readonly:
@@ -332,14 +355,14 @@ class RawKeboolaClient:
         self,
         endpoint: str,
         headers: dict[str, Any] | None = None,
-        retry: bool = True,
+        retry: RetryPolicy = True,
     ) -> JsonStruct | None:
         """
         Makes a DELETE request to the service API.
 
         :param endpoint: API endpoint to call
         :param headers: Additional headers for the request
-        :param retry: Whether to apply the retry policy (timeouts, 429/5xx, 409); see `_create_transport`
+        :param retry: The retry policy: True, False or RETRY_UNPROCESSED; see `_create_transport`
         :return: API response as dictionary
         """
         if self.readonly:
@@ -463,7 +486,7 @@ class KeboolaServiceClient:
         endpoint: str,
         data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
-        retry: bool = True,
+        retry: RetryPolicy = True,
     ) -> JsonStruct:
         """
         Makes a PUT request to the service API.
@@ -475,13 +498,13 @@ class KeboolaServiceClient:
         :return: API response as dictionary
         """
         # Forwarded only when opting out, so the default call to the raw client stays the plain one.
-        extra: dict[str, Any] = {} if retry else {'retry': False}
+        extra: dict[str, Any] = {} if retry is True else {'retry': retry}
         return await self.raw_client.put(endpoint=endpoint, data=data, params=params, **extra)
 
     async def delete(
         self,
         endpoint: str,
-        retry: bool = True,
+        retry: RetryPolicy = True,
     ) -> JsonStruct | None:
         """
         Makes a DELETE request to the service API.
@@ -491,7 +514,7 @@ class KeboolaServiceClient:
         :return: API response as dictionary
         """
         # Forwarded only when opting out, so the default call to the raw client stays the plain one.
-        extra: dict[str, Any] = {} if retry else {'retry': False}
+        extra: dict[str, Any] = {} if retry is True else {'retry': retry}
         return await self.raw_client.delete(endpoint=endpoint, **extra)
 
     async def patch(

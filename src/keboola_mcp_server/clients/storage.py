@@ -11,7 +11,13 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict, KeboolaServiceClient, RawKeboolaClient
+from keboola_mcp_server.clients.base import (
+    RETRY_UNPROCESSED,
+    InvalidArgumentError,
+    JsonDict,
+    KeboolaServiceClient,
+    RawKeboolaClient,
+)
 from keboola_mcp_server.clients.encryption import (
     REDACTED_SECRET_VALUE,
     EncryptionClient,
@@ -631,11 +637,12 @@ class AsyncStorageClient(KeboolaServiceClient):
         :raises httpx.HTTPStatusError: If the (component_id, configuration_id) is not found.
         """
         endpoint = f'branch/{self._branch_id}/components/{component_id}/configs/{configuration_id}'
-        # No retry: deleting a configuration that is already in the trash purges it, so repeating a delete whose
-        # response was lost would turn "move to the trash" into a permanent deletion.
-        await self.delete(endpoint=endpoint, retry=False)
+        # Repeated only when Connection provably did not process it (429, never sent): deleting a configuration that is
+        # already in the trash purges it, so repeating a delete whose response was lost would turn "move to the trash"
+        # into a permanent deletion.
+        await self.delete(endpoint=endpoint, retry=RETRY_UNPROCESSED)
         if skip_trash:
-            await self.delete(endpoint=endpoint, retry=False)
+            await self.delete(endpoint=endpoint, retry=RETRY_UNPROCESSED)
 
     async def configuration_detail(self, component_id: str, configuration_id: str) -> JsonDict:
         """
@@ -942,20 +949,28 @@ class AsyncStorageClient(KeboolaServiceClient):
 
     async def merge_request_request_review(self, merge_request_id: int | str) -> JsonDict:
         """Sends the merge request for review (`development` -> `in_review`, or `approved` when 0 approvals are required)."""
-        # No retry (here and in the two transitions below): when the first attempt succeeds but its response is lost,
-        # a repeat is refused from the new state and the successful transition would be reported as refused.
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/request-review', retry=False))
+        # Repeated only when Connection provably did not process it (here and in the two transitions below): when the
+        # first attempt succeeds but its response is lost, a repeat is refused from the new state and the successful
+        # transition would be reported as refused.
+        return cast(
+            JsonDict,
+            await self.put(endpoint=f'merge-request/{merge_request_id}/request-review', retry=RETRY_UNPROCESSED),
+        )
 
     async def merge_request_approve(self, merge_request_id: int | str) -> JsonDict:
         """Adds the caller's approval (valid only in `in_review`)."""
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/approve', retry=False))
+        return cast(
+            JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/approve', retry=RETRY_UNPROCESSED)
+        )
 
     async def merge_request_request_changes(self, merge_request_id: int | str, reason: str | None = None) -> JsonDict:
         """Sends the merge request back to `development`; the optional reason lands in the activity log."""
         payload: JsonDict | None = {'reason': reason} if reason is not None else None
         return cast(
             JsonDict,
-            await self.put(endpoint=f'merge-request/{merge_request_id}/request-changes', data=payload, retry=False),
+            await self.put(
+                endpoint=f'merge-request/{merge_request_id}/request-changes', data=payload, retry=RETRY_UNPROCESSED
+            ),
         )
 
     async def merge_request_merge(self, merge_request_id: int | str) -> JsonDict:
@@ -963,9 +978,12 @@ class AsyncStorageClient(KeboolaServiceClient):
         Starts the merge; returns the Storage job (`{id, ...}`) to await. On a 409 the raised
         `httpx.HTTPStatusError` carries the body with `code`, `error` and (for conflicts) `params.errors`.
         """
-        # No retry: the first attempt may start the (irreversible) merge job and then time out; a repeat would get a
-        # 409 "not ready" and the started merge would be misreported as refused.
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/merge', retry=False))
+        # Repeated only when Connection provably did not process it: the first attempt may start the (irreversible)
+        # merge job and then time out; a repeat would get a 409 "not ready" and the started merge would be misreported
+        # as refused.
+        return cast(
+            JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/merge', retry=RETRY_UNPROCESSED)
+        )
 
     # Branch-scoped endpoints of the conflict-resolution flow (the current session branch).
 
