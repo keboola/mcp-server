@@ -175,6 +175,8 @@ async def _global_textual_search(
     by_type: dict[str, int] = defaultdict(int)
     for response in responses:
         for type_name, count in response.by_type.items():
+            if type_name == 'total':
+                continue  # the endpoint's own grand total, not an item type
             by_type[type_name] += count
 
     return SearchOutput(

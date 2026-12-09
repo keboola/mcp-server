@@ -1276,6 +1276,21 @@ class TestGlobalTextualSearch:
         assert [h.configuration_id for h in result.hits] == ['app-1']
 
     @pytest.mark.asyncio
+    async def test_by_type_carries_item_types_only(self, mocker: MockerFixture, mcp_context_client: Context):
+        """The endpoint's byType has a grand `total` key; it is not an item type and is not reported as one."""
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        table = _global_search_item('in.c-test-bucket.users', 'users', 'table', full_path={'bucket': {'id': 'in.c-x'}})
+        keboola_client.storage_client.global_search = mocker.AsyncMock(
+            return_value=GlobalSearchResponse.model_validate(
+                {'all': 1, 'items': [table], 'byType': {'total': 1, 'table': 1}, 'byProject': {}}
+            )
+        )
+
+        result = await search(ctx=mcp_context_client, patterns=['users'])
+
+        assert result.by_type == {'table': 1}
+
+    @pytest.mark.asyncio
     async def test_search_falls_back_to_enumeration_on_error(self, mocker: MockerFixture, mcp_context_client: Context):
         """A failing global-search request (e.g. a transient 5xx) falls back to enumeration."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
