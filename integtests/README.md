@@ -51,7 +51,8 @@ INTEGTEST_STORAGE_TOKENS=<token-project-A> <token-project-B>
 # Required — branch storage tests (dedicated project, not in pool)
 INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES=<token-for-project-WITH-storage-branches>
 
-# Optional — merge-request tests (dedicated project WITH branches-merge-requests, not in pool; skipped when unset)
+# Optional — merge-request tests: overrides the locked pool project with a project of your own
+# (it must have branches-merge-requests; it is not locked, so do not share it between parallel runs)
 INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS=<token-for-project-WITH-branches-merge-requests>
 
 # Optional — second project for multi-client tests
@@ -314,7 +315,10 @@ repository's GitHub Secrets/Variables:
 | `INTEGTEST_STORAGE_TOKENS` | Secret | Space-separated master tokens for all four pool projects |
 | `INTEGTEST_POOL_STORAGE_API_URL` | Variable | `https://connection.europe-west3.gcp.keboola.com` |
 | `INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES` | Secret | Master token for a project **with** the `storage-branches` feature (used by `test_storage_branches.py`) |
-| `INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS` | Secret | Master token for a project **with** the `branches-merge-requests` feature (used by `test_merge_requests.py`; the tests are skipped when unset) |
+
+`test_merge_requests.py` needs no secret of its own: it runs on the pool project the run holds under the project
+lock, so every pool project must have the `branches-merge-requests` feature with 0 required approvals (the module
+fails when one does not). `INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS` is only a local override and is not set in CI.
 
 ### Concurrency
 
