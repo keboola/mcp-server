@@ -122,10 +122,10 @@ another development branch, and whether the caller can write). A blocker that ca
 | 6 | Conflicts block, caller on the MR's branch | Call `get_merge_request_conflicts`, resolve one by one. |
 | 7 | Approvals block, caller already approved | Wait for the other reviewers. |
 | 8 | Approvals block, caller is the creator | Waiting for approval; you cannot approve your own MR. |
-| 9 | Approvals block, caller can write | Approve or request changes. |
-| 10 | Approvals block, caller cannot write | Waiting for a reviewer's approval. |
+| 9 | Approvals block, caller can write and `allowed_actions` has `approve` and/or `request_changes` | Names only the allowed ones: approve or request changes, approve only, or (with `request_changes` only) wait for a reviewer's approval but request changes if needed. |
+| 10 | Approvals block, caller cannot write or has neither review action | Waiting for a reviewer's approval. |
 | 10a | `review_not_requested` | The project requires approvals and no review has been requested yet: request a review (`request_merge_request_review`; by id from production, hand-off from another branch). Without write access or without `request_review` in `allowed_actions`: ask the author or a project admin to request one. A rejected MR first gets "Changes were requested (reason); address them on the branch first." |
-| 11 | The backend just refused with `not_ready`, and `merge_in_progress` is not among the blockers | In `development`: the project requires approvals, request a review. Otherwise a merge lock or another MR in progress: wait, then merge again. |
+| 11 | The backend just refused with `not_ready`, and `merge_in_progress` is not among the blockers | In `development`: the project requires approvals; request a review when the caller can write and `allowed_actions` has `request_review`, otherwise ask the author or a project admin to request one. Otherwise a merge lock or another MR in progress: wait, then merge again. |
 | 12 | `rejected` | Changes were requested (with the reason from the activity log); fix the branch, then merge again. |
 | 12a | `merge_in_progress` | Another MR of the project is being merged: wait until it finishes, then merge this one again (`merge_merge_request`; by id from production, hand-off from another branch). Without write access or without `merge` in `allowed_actions`: this one can be merged after it finishes. |
 | 13 | `merge` allowed, caller not on the MR's branch | From production and the caller can write: merge here with `merge_request_id` (irreversible); without write access it falls through to row 15. From another branch: hand off. |
