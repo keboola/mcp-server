@@ -198,15 +198,16 @@ class TestRawKeboolaClient:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('method', 'kwargs'), _UNPROCESSED_ONLY_CALLS)
-    @pytest.mark.parametrize('first', ['read_timeout', 409, 500, 502, 503, 504])
+    @pytest.mark.parametrize('first', ['read_timeout', 'read_error', 409, 500, 502, 503, 504])
     async def test_unclear_outcome_is_not_repeated(
         self, raw_client: RawKeboolaClient, mocker: MockerFixture, first: str | int, method: str, kwargs: dict[str, Any]
     ) -> None:
         """
-        Through the real transport: after a read timeout or a 409/5xx the request may have been processed (a proxy
-        502/503 "reset before headers" included), so it is sent once and the failure is reported.
+        Through the real transport: after a read timeout, a lost response or a 409/5xx the request may have been
+        processed (a proxy 502/503 "reset before headers" included), so it is sent once and the failure is reported.
         """
-        failure = httpx.ReadTimeout('lost response') if first == 'read_timeout' else httpx.Response(first, json={})
+        transport_failures = {'read_timeout': httpx.ReadTimeout('slow'), 'read_error': httpx.ReadError('reset')}
+        failure = transport_failures.get(first) or httpx.Response(first, json={})
         send = mocker.patch.object(
             httpx.AsyncHTTPTransport, 'handle_async_request', side_effect=[failure, httpx.Response(200, json={'id': 1})]
         )
@@ -214,13 +215,14 @@ class TestRawKeboolaClient:
 
         unknown = method != 'merge_request_merge' and first != 409 and first != 500
         # merge keeps its own handling of a lost response (it re-reads the merge request), so it gets the raw error
-        raw_error = httpx.ReadTimeout if first == 'read_timeout' else httpx.HTTPStatusError
+        raw_error = type(transport_failures[first]) if first in transport_failures else httpx.HTTPStatusError
         with pytest.raises(UnknownOutcomeError if unknown else raw_error) as raised:
             await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
 
         assert send.await_count == 1
         if unknown:
-            reason = 'a timeout' if first == 'read_timeout' else f'HTTP {first}'
+            reasons = {'read_timeout': 'a timeout', 'read_error': 'the response was lost'}
+            reason = reasons.get(first, f'HTTP {first}')
             assert f'is unknown ({reason}):' in str(raised.value)
             assert not is_caller_error(raised.value)
 
