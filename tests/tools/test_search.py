@@ -1237,6 +1237,9 @@ class TestGlobalTextualSearch:
         else:
             enum_mock.assert_not_awaited()
             assert result.hits == []
+            # The query matched, so its later page stays on the current branch: no all-branches retry.
+            keboola_client.storage_client.global_search.assert_awaited_once()
+            assert result.branch_scope == 'current-branch'
 
     @pytest.mark.asyncio
     async def test_search_falls_back_when_narrowing_drops_every_hit_of_the_first_page(
