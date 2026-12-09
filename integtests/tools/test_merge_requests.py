@@ -1,11 +1,16 @@
 """Integration tests for the merge-request tools (Branches 2.0, non-SOX flow).
 
-They need a dedicated project WITH the `branches-merge-requests` feature, addressed by the
-`INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS` token (outside the pool). The whole module is skipped when the
-variable is not set, so the suite stays green until such a project exists.
+Project: by default they run on the pool project this run already holds under the project lock (see
+`integtests/project_lock.py`), so two CI runs never share a project; only one merge request of a project can be
+merging at a time. Every pool project must have the `branches-merge-requests` feature with 0 required approvals;
+the module fails (it does not skip) when one lacks the feature. For a local run against a project of your own, set
+`INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS`; that project is not locked, so do not share it between parallel runs.
 
-A merge deletes the source branch, so every test creates its own branch; production configurations
-created for the conflict scenario are deleted afterwards.
+A merge deletes the source branch, so every test creates its own branch (named `integtest-mr-*`). Production
+configurations of the conflict scenario are purged from the trash too, a module guard fails the run when a dev
+branch, configuration (also in the trash) or workspace is left behind, and each test checks that the run's own
+lock entry in default-branch metadata is unchanged. Connection cannot delete a merge request, so the published
+merge requests stay in the project's history.
 """
 
 import json
@@ -24,6 +29,7 @@ from fastmcp import Context
 from mcp.server.session import ServerSession
 from mcp.types import ClientCapabilities, InitializeRequestParams
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import STORAGE_API_TOKENS_ENV_VAR
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config
@@ -45,6 +51,7 @@ LOG = logging.getLogger(__name__)
 MERGE_REQUESTS_TOKEN_ENV_VAR = 'INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS'
 COMPONENT_ID = 'keboola.python-transformation-v2'
 BRANCH_GONE_TIMEOUT_SEC = 120
+BRANCH_PREFIX = 'integtest-mr-'
 
 
 def _api_request(method: str, url: str, token: str, **kwargs: Any) -> Any:
@@ -121,11 +128,36 @@ def _update_config(
     )
 
 
-def _delete_config(base_url: str, token: str, config_id: str) -> None:
+async def _purge_config(project: 'MergeRequestProject', config_id: str) -> None:
+    """Deletes a production configuration from production and from the trash."""
+    client = KeboolaClient(storage_api_url=project.storage_api_url, legacy_storage_token=project.storage_api_token)
     try:
-        _api_request('DELETE', _config_path(base_url, None, config_id), token)
+        await purge_configuration(client.storage_client, COMPONENT_ID, config_id)
     except Exception:
-        LOG.exception(f'Failed to delete production config {config_id}')
+        LOG.exception(f'Failed to purge production config {config_id}')
+
+
+def _snapshot(project: 'MergeRequestProject') -> dict[str, set[str]]:
+    """What a run of this module must leave exactly as it found it."""
+    url, token = project.storage_api_url, project.storage_api_token
+    configs = _api_request('GET', _config_path(url, None), token)
+    trashed = _api_request('GET', _config_path(url, None), token, params={'isDeleted': 'true'})
+    assert all(c.get('isDeleted') for c in trashed), 'the trash listing returned configurations that are not deleted'
+    return {
+        'dev branches': {str(b['id']) for b in _api_request('GET', f'{url}/v2/storage/dev-branches', token)},
+        'production configurations': {str(c['id']) for c in configs},
+        'configurations in the trash': {str(c['id']) for c in trashed},
+        'workspaces': {str(w['id']) for w in _api_request('GET', f'{url}/v2/storage/workspaces', token)},
+    }
+
+
+def _lock_value(project: 'MergeRequestProject') -> str | None:
+    """The value of this run's own lock entry in default-branch metadata."""
+    url, token = project.storage_api_url, project.storage_api_token
+    for entry in _api_request('GET', f'{url}/v2/storage/branch/default/metadata', token):
+        if entry.get('key') == project.lock_metadata_key:
+            return str(entry.get('value'))
+    return None
 
 
 @dataclass
@@ -165,18 +197,45 @@ def mr_project(request: pytest.FixtureRequest, storage_api_url: str, env_file_lo
     if missing:
         pytest.fail(f'pool projects without the branches-merge-requests feature: {", ".join(missing)}')
     project_lock = request.getfixturevalue('project_lock')
-    return MergeRequestProject(
+    project = MergeRequestProject(
         storage_api_url,
         project_lock.endpoint.storage_api_token,
         lock_metadata_key=project_lock.lock_info.metadata_key,
     )
+    # A cancelled run leaves its branch (and the open merge request on it) behind; the lock makes them ours to remove.
+    for branch in _api_request('GET', f'{storage_api_url}/v2/storage/dev-branches', project.storage_api_token):
+        if str(branch.get('name', '')).startswith(BRANCH_PREFIX):
+            _delete_branch(storage_api_url, project.storage_api_token, str(branch['id']))
+    return project
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _leaves_no_orphans(mr_project: MergeRequestProject) -> Generator[None, Any, None]:
+    """Asserts that the module leaves no dev branch, configuration (also in the trash) or workspace behind."""
+    before = _snapshot(mr_project)
+    yield
+    after = _snapshot(mr_project)
+    leftovers = {kind: sorted(after[kind] - before[kind]) for kind in after if after[kind] - before[kind]}
+    assert not leftovers, f'merge-request integration tests left objects behind: {leftovers}'
+
+
+@pytest.fixture
+def keeps_the_lock(mr_project: MergeRequestProject) -> Generator[None, Any, None]:
+    """A merge must not touch this run's own project-lock entry in default-branch metadata."""
+    if mr_project.lock_metadata_key is None:
+        yield
+        return
+    before = _lock_value(mr_project)
+    assert before is not None, "the run's lock entry is missing before the test"
+    yield
+    assert _lock_value(mr_project) == before, 'a merge changed the project lock entry'
 
 
 @pytest.fixture
 def dev_branch(mr_project: MergeRequestProject) -> Generator[str, Any, None]:
     """A fresh development branch per test (a merge deletes it)."""
     branch_id = _create_branch(
-        mr_project.storage_api_url, mr_project.storage_api_token, f'integtest-mr-{uuid.uuid4().hex[:8]}'
+        mr_project.storage_api_url, mr_project.storage_api_token, f'{BRANCH_PREFIX}{uuid.uuid4().hex[:8]}'
     )
     try:
         yield branch_id
@@ -230,7 +289,11 @@ def _wait_until_branch_gone(project: MergeRequestProject, branch_id: str) -> Non
 
 @pytest.mark.asyncio
 async def test_happy_path_create_then_merge(
-    branch_context: Context, production_context: Context, mr_project: MergeRequestProject, dev_branch: str
+    branch_context: Context,
+    production_context: Context,
+    mr_project: MergeRequestProject,
+    dev_branch: str,
+    keeps_the_lock: None,
 ) -> None:
     """Non-SOX default (0 approvals): create → merge, no review step; the MR is published and the branch is deleted."""
     config_id = _create_config(
@@ -270,12 +333,14 @@ async def test_happy_path_create_then_merge(
 
         _wait_until_branch_gone(mr_project, dev_branch)
     finally:
-        _delete_config(mr_project.storage_api_url, mr_project.storage_api_token, config_id)
+        await _purge_config(mr_project, config_id)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('resolve_from', ['branch', 'production'])
-async def test_conflict_is_reported_and_resolved(mocker, mr_project: MergeRequestProject, resolve_from: str) -> None:
+async def test_conflict_is_reported_and_resolved(
+    mocker, mr_project: MergeRequestProject, resolve_from: str, keeps_the_lock: None
+) -> None:
     """
     Change the same configuration on the branch and in production → conflict → take ours → merge succeeds.
 
@@ -289,7 +354,7 @@ async def test_conflict_is_reported_and_resolved(mocker, mr_project: MergeReques
     config_id = _create_config(url, token, None, f'integtest-conflict-{uuid.uuid4().hex[:6]}', {'query': 'SELECT 1'})
     branch_id: str | None = None
     try:
-        branch_id = _create_branch(url, token, f'integtest-mr-conflict-{uuid.uuid4().hex[:8]}')
+        branch_id = _create_branch(url, token, f'{BRANCH_PREFIX}conflict-{uuid.uuid4().hex[:8]}')
         ctx = await _build_context(mocker, mr_project, branch_id=branch_id)
         _update_config(url, token, branch_id, config_id, {'query': 'SELECT 2'}, 'branch change')
         _update_config(url, token, None, config_id, {'query': 'SELECT 3'}, 'production change')
@@ -334,4 +399,4 @@ async def test_conflict_is_reported_and_resolved(mocker, mr_project: MergeReques
     finally:
         if branch_id is not None:
             _delete_branch(url, token, branch_id)
-        _delete_config(url, token, config_id)
+        await _purge_config(mr_project, config_id)
