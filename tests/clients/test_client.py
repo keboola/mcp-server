@@ -16,10 +16,17 @@ from keboola_mcp_server.clients.auth_bridge import (
     StorageTokenExchangeError,
     StorageTokenResolver,
 )
-from keboola_mcp_server.clients.base import RETRY_UNPROCESSED, KeboolaServiceClient, RawKeboolaClient, RetryPolicy
+from keboola_mcp_server.clients.base import (
+    RETRY_UNPROCESSED,
+    KeboolaServiceClient,
+    RawKeboolaClient,
+    RetryPolicy,
+    UnknownOutcomeError,
+)
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient, get_metadata_property
 from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.config import ServerRuntimeInfo
+from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.mcp import build_tracing_headers
 
 # The calls that repeat only a provably unprocessed request (RETRY_UNPROCESSED).
@@ -205,10 +212,17 @@ class TestRawKeboolaClient:
         )
         mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
 
-        with pytest.raises(httpx.ReadTimeout if first == 'read_timeout' else httpx.HTTPStatusError):
+        unknown = method != 'merge_request_merge' and first != 409 and first != 500
+        # merge keeps its own handling of a lost response (it re-reads the merge request), so it gets the raw error
+        raw_error = httpx.ReadTimeout if first == 'read_timeout' else httpx.HTTPStatusError
+        with pytest.raises(UnknownOutcomeError if unknown else raw_error) as raised:
             await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
 
         assert send.await_count == 1
+        if unknown:
+            reason = 'a timeout' if first == 'read_timeout' else f'HTTP {first}'
+            assert f'is unknown ({reason}):' in str(raised.value)
+            assert not is_caller_error(raised.value)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('method', 'kwargs'), _UNPROCESSED_ONLY_CALLS)
@@ -308,11 +322,61 @@ class TestRawKeboolaClient:
 
         if second == 429:
             await call
+        elif second == 409:
+            with pytest.raises(httpx.HTTPStatusError):
+                await call
         else:
-            with pytest.raises(httpx.ReadTimeout if second == 'read_timeout' else httpx.HTTPStatusError):
+            with pytest.raises(UnknownOutcomeError, match='The outcome of removing configuration c/1 from the trash'):
                 await call
 
         assert send.await_count == request_count
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('method', 'kwargs', 'expected'),
+        [
+            pytest.param(
+                'configuration_delete',
+                {'component_id': 'keboola.ex-db', 'configuration_id': '42'},
+                'The outcome of deleting configuration keboola.ex-db/42 is unknown (HTTP 503): the delete may or may '
+                "not have been applied. Read the configuration's current state with get_configs before repeating it: "
+                'repeating a delete that already went through removes the configuration permanently instead of moving '
+                'it to the trash.',
+                id='delete',
+            ),
+            pytest.param(
+                'merge_request_approve',
+                {'merge_request_id': 7},
+                'The outcome of approving merge request 7 is unknown (HTTP 503): the change may or may not have been '
+                "applied. Read the merge request's current state with get_merge_requests before repeating it.",
+                id='approve',
+            ),
+        ],
+    )
+    async def test_unknown_outcome_message(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, method: str, kwargs: dict[str, Any], expected: str
+    ) -> None:
+        mocker.patch.object(httpx.AsyncHTTPTransport, 'handle_async_request', return_value=httpx.Response(503))
+
+        with pytest.raises(UnknownOutcomeError) as raised:
+            await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
+
+        assert str(raised.value) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', [400, 404, 422, 500])
+    async def test_clear_failure_keeps_its_error(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, status: int
+    ) -> None:
+        """A 4xx or a 500 is Connection's own answer: it is not blurred into an unknown outcome."""
+        mocker.patch.object(
+            httpx.AsyncHTTPTransport,
+            'handle_async_request',
+            return_value=httpx.Response(status, json={'error': 'Refused.', 'code': 'x'}),
+        )
+
+        with pytest.raises(httpx.HTTPStatusError, match='Refused.'):
+            await AsyncStorageClient(raw_client=raw_client, branch_id='123').configuration_delete('c', '1')
 
     def test_raise_for_status_500_with_exception_id(
         self, raw_client: RawKeboolaClient, mock_http_response_500: httpx.Response

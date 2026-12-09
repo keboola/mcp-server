@@ -80,6 +80,27 @@ RETRY_UNPROCESSED: Final = 'unprocessed'
 RetryPolicy = bool | Literal['unprocessed']
 
 
+class UnknownOutcomeError(RuntimeError):
+    """
+    A write whose outcome is unknown: the request was sent, but the answer (a 502/503/504, or a lost response) does not
+    say whether Connection applied it. Not a caller error: the caller did nothing wrong, the infrastructure did.
+    """
+
+
+def unclear_outcome(error: Exception) -> str | None:
+    """
+    Why the outcome of a sent write is unknown, or None when the answer is clear. A 502, 503 or 504 can come from a
+    proxy after the request reached Connection; a transport error after sending loses the answer. A 500 or a 4xx is
+    Connection's own answer, and a connection error raised before sending means nothing was sent.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return f'HTTP {status}' if status in (502, 503, 504) else None
+    if isinstance(error, httpx.TransportError) and not isinstance(error, NEVER_SENT_ERRORS):
+        return 'the response was lost' if not isinstance(error, httpx.TimeoutException) else 'a timeout'
+    return None
+
+
 class InvalidArgumentError(ValueError):
     """An argument was rejected locally, before any request was made."""
 
