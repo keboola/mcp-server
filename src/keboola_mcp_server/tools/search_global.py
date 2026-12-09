@@ -177,6 +177,8 @@ async def _global_textual_search(
         for type_name, count in response.by_type.items():
             if type_name == 'total':
                 continue  # the endpoint's own grand total, not an item type
+            if api_types and type_name not in api_types:
+                continue  # the endpoint counts every type; `total` and the hits cover only the requested ones
             by_type[type_name] += count
 
     return SearchOutput(

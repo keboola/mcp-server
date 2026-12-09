@@ -1291,6 +1291,44 @@ class TestGlobalTextualSearch:
         assert result.by_type == {'table': 1}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('mode', 'response', 'expected_by_type'),
+        [
+            pytest.param(
+                'regex', {'all': 0, 'items': [], 'byType': {'total': 2, 'workspace': 2}}, {}, id='regex_no_match'
+            ),
+            pytest.param(
+                'literal',
+                {'all': 1, 'items': [], 'byType': {'total': 3, 'table': 1, 'workspace': 2}},
+                {'table': 1},
+                id='other_types_counted_by_the_endpoint',
+            ),
+        ],
+    )
+    async def test_by_type_covers_only_the_requested_types(
+        self,
+        mocker: MockerFixture,
+        mcp_context_client: Context,
+        mode: str,
+        response: JsonDict,
+        expected_by_type: dict[str, int],
+    ):
+        """The endpoint counts every type in byType; like `total` and the hits, by_type covers the requested ones."""
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        items = [_global_search_item('in.c-x.t', 't', 'table', full_path={'bucket': {'id': 'in.c-x'}})] * response[
+            'all'
+        ]
+        keboola_client.storage_client.global_search = mocker.AsyncMock(
+            return_value=GlobalSearchResponse.model_validate(response | {'items': items, 'byProject': {}})
+        )
+
+        result = await search(
+            ctx=mcp_context_client, patterns=['t.*' if mode == 'regex' else 't'], item_types=('table',), mode=mode
+        )
+
+        assert result.by_type == expected_by_type
+
+    @pytest.mark.asyncio
     async def test_search_falls_back_to_enumeration_on_error(self, mocker: MockerFixture, mcp_context_client: Context):
         """A failing global-search request (e.g. a transient 5xx) falls back to enumeration."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
