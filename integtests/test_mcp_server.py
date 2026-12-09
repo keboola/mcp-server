@@ -177,6 +177,7 @@ async def _assert_basic_setup(client: Client):
     expected_tools = {
         'add_config_row',
         'change_data_app_git_repository',
+        'check_data_app_git_repository',
         'create_conditional_flow',
         'create_config',
         'create_flow',
