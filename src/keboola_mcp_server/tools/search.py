@@ -7,11 +7,10 @@ from typing import Annotated, Any, cast
 
 import httpx
 from fastmcp import Context, FastMCP
-from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from keboola_mcp_server.clients.base import JsonDict
+from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
 from keboola_mcp_server.clients.client import (
     CONDITIONAL_FLOW_COMPONENT_ID,
     DATA_APP_COMPONENT_ID,
@@ -545,7 +544,9 @@ async def search(
             return_all_matched_patterns=(search_type == 'config-based'),
         )
     except re.error as e:
-        raise ToolError(f'Invalid regex pattern: {e}. Fix the pattern, or search without mode="regex".') from e
+        raise InvalidArgumentError(
+            f'Invalid regex pattern: {e}. Fix the pattern, or search without mode="regex".'
+        ) from e
 
     offset = max(0, offset)
     if not 0 < limit <= MAX_GLOBAL_SEARCH_LIMIT:
@@ -575,8 +576,8 @@ async def search(
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 400:
                 raise
-            raise ToolError(
-                f'The global search rejected the regex pattern: {_api_error_text(e)}. Textual regex is a Lucene '
+            raise InvalidArgumentError(
+                f'The global search rejected the regex pattern: {_api_error_text(e).rstrip(".")}. Textual regex is a Lucene '
                 'regular expression matched against the whole id or the whole name, case-insensitively; use '
                 '`.*report.*` to match a part of a name. Fix the pattern, or search without mode="regex".'
             ) from e

@@ -8,10 +8,11 @@ from fastmcp.exceptions import ToolError
 from pytest_mock import MockerFixture
 
 from keboola_mcp_server.clients.ai_service import ComponentSuggestionResponse, SuggestedComponent
-from keboola_mcp_server.clients.base import JsonDict
+from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID, KeboolaClient
 from keboola_mcp_server.clients.storage import GlobalSearchResponse
 from keboola_mcp_server.config import MetadataField
+from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.links import Link
 from keboola_mcp_server.tools.search import (
     SearchHit,
@@ -1367,8 +1368,8 @@ class TestGlobalTextualSearch:
             pytest.param(
                 400,
                 {'error': 'Invalid regex pattern.', 'code': 'storage.globalSearch.invalidQuery'},
-                ToolError,
-                id='invalid_pattern_is_a_tool_error',
+                InvalidArgumentError,
+                id='invalid_pattern_is_a_caller_error',
             ),
             pytest.param(
                 500, {'error': 'Internal Server Error occurred.'}, httpx.HTTPStatusError, id='other_errors_raise'
@@ -1390,20 +1391,23 @@ class TestGlobalTextualSearch:
         with pytest.raises(expected) as raised:
             await search(ctx=mcp_context_client, patterns=['.*report.*'], mode='regex')
 
-        if expected is ToolError:
-            assert 'rejected the regex pattern: Invalid regex pattern.' in str(raised.value)
+        if expected is InvalidArgumentError:
+            assert 'rejected the regex pattern: Invalid regex pattern. Textual regex' in str(raised.value)
+            assert is_caller_error(raised.value), 'a bad pattern is the caller\'s fault, not an internal one'
         enum_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_search_regex_that_python_cannot_compile_is_a_tool_error(
+    async def test_search_regex_that_python_cannot_compile_is_a_caller_error(
         self, mocker: MockerFixture, mcp_context_client: Context
     ):
         """The pattern is compiled locally too (the enumeration path), so a broken one fails before any request."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         keboola_client.storage_client.global_search = mocker.AsyncMock()
 
-        with pytest.raises(ToolError, match='Invalid regex pattern'):
+        with pytest.raises(InvalidArgumentError, match='Invalid regex pattern') as raised:
             await search(ctx=mcp_context_client, patterns=['(unclosed'], mode='regex')
+
+        assert is_caller_error(raised.value)
 
         keboola_client.storage_client.global_search.assert_not_awaited()
 
