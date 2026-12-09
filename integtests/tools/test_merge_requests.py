@@ -24,6 +24,7 @@ from fastmcp import Context
 from mcp.server.session import ServerSession
 from mcp.types import ClientCapabilities, InitializeRequestParams
 
+from integtests.conftest import STORAGE_API_TOKENS_ENV_VAR
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config
 from keboola_mcp_server.mcp import ServerRuntimeInfo, ServerState
@@ -131,19 +132,44 @@ def _delete_config(base_url: str, token: str, config_id: str) -> None:
 class MergeRequestProject:
     storage_api_url: str
     storage_api_token: str
+    lock_metadata_key: str | None  # the run's own lock entry in default-branch metadata; None for the override
+
+
+def _has_merge_requests(storage_api_url: str, token: str) -> tuple[bool, str]:
+    owner = _api_request('GET', f'{storage_api_url}/v2/storage/tokens/verify', token).get('owner', {})
+    return 'branches-merge-requests' in owner.get('features', []), f'{owner.get("name")!r} ({owner.get("id")})'
 
 
 @pytest.fixture(scope='session')
-def mr_project(storage_api_url: str, env_file_loaded: bool) -> MergeRequestProject:
-    """A dedicated project with the `branches-merge-requests` feature; skips the module when not configured."""
-    token = os.getenv(MERGE_REQUESTS_TOKEN_ENV_VAR, '').strip()
-    if not token:
-        pytest.skip(f'{MERGE_REQUESTS_TOKEN_ENV_VAR} not set; skipping merge-request integration tests.')
-    token_info = _api_request('GET', f'{storage_api_url}/v2/storage/tokens/verify', token)
-    features = token_info.get('owner', {}).get('features', [])
-    if 'branches-merge-requests' not in features:
-        pytest.fail(f'project {token_info["owner"]["name"]!r} must have the branches-merge-requests feature enabled')
-    return MergeRequestProject(storage_api_url=storage_api_url, storage_api_token=token)
+def mr_project(request: pytest.FixtureRequest, storage_api_url: str, env_file_loaded: bool) -> MergeRequestProject:
+    """
+    The project the merge-request tests run against.
+
+    By default the pool project this run already holds under the project lock, so parallel CI runs never share a
+    project (only one merge request of a project can be merging at a time). INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS
+    overrides it for local runs against a project of your own. Every pool project must have the
+    `branches-merge-requests` feature: a project without it fails the module instead of skipping it.
+    """
+    override = os.getenv(MERGE_REQUESTS_TOKEN_ENV_VAR, '').strip()
+    if override:
+        has_feature, label = _has_merge_requests(storage_api_url, override)
+        if not has_feature:
+            pytest.fail(f'project {label} must have the branches-merge-requests feature enabled')
+        return MergeRequestProject(storage_api_url, override, lock_metadata_key=None)
+
+    missing = []
+    for token in os.getenv(STORAGE_API_TOKENS_ENV_VAR, '').split():
+        has_feature, label = _has_merge_requests(storage_api_url, token)
+        if not has_feature:
+            missing.append(label)
+    if missing:
+        pytest.fail(f'pool projects without the branches-merge-requests feature: {", ".join(missing)}')
+    project_lock = request.getfixturevalue('project_lock')
+    return MergeRequestProject(
+        storage_api_url,
+        project_lock.endpoint.storage_api_token,
+        lock_metadata_key=project_lock.lock_info.metadata_key,
+    )
 
 
 @pytest.fixture
