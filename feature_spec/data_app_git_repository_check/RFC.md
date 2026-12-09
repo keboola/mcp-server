@@ -28,6 +28,7 @@ reported at once. `fix` says who can fix it and how.
 | `reason` | Source |
 | --- | --- |
 | `openDrafts` | `GET` app drafts; the message names each draft. Not asked for `managed` when the app is already managed |
+| `draftsUnknown` | the drafts could not be read; open drafts cannot be ruled out, so `can_change` is false. Fix: retry, or look in the UI |
 | `notAdmin` | `POST /git/repository` answers 403 |
 | `noGitHubConnection` | 400, `No GitHub connection for "<owner>" in organization "<id>".` |
 | `repositoryNotCovered` | 400, `The requested repository is not covered by this GitHub installation.` or `No GitHub connection in this organization covers "<repo>".` |

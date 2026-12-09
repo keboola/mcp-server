@@ -774,6 +774,7 @@ class GitChangeBlocker(BaseModel):
 
     reason: Literal[
         'openDrafts',
+        'draftsUnknown',
         'notAdmin',
         'noGitHubConnection',
         'repositoryNotCovered',
@@ -2065,7 +2066,8 @@ async def check_data_app_git_repository(
     - **Call it before you ask the user to copy code or to confirm the deletion of a Keboola-managed repository**,
       and again after the user says a blocker is fixed. Do not ask for the copy or the confirmation while
       `can_change` is false.
-    - It reports every blocker at once, each with who can fix it and how: open drafts, a user who is not a project
+    - It reports every blocker at once, each with who can fix it and how: open drafts (or drafts that could not be
+      read), a user who is not a project
       admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
       host without a GitHub App, a repository that cannot be read, a missing branch.
     - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
@@ -2105,12 +2107,21 @@ async def check_data_app_git_repository(
             if drafts:
                 blockers.append(_open_drafts_blocker(configuration_id, drafts))
             elif drafts is None:
-                hint_parts.append('The app\'s drafts could not be read: close any open draft before the change.')
+                blockers.append(
+                    GitChangeBlocker(
+                        reason='draftsUnknown',
+                        message='The app\'s drafts could not be read, so open drafts cannot be ruled out.',
+                        fix=(
+                            'Retry the check. If it keeps failing, look at the app\'s drafts in the Keboola UI and '
+                            'delete any open one with delete_python_js_data_app_draft.'
+                        ),
+                    )
+                )
 
     branches: list[str] = []
     repository_empty: bool | None = None
     if target == 'external':
-        secrets = [value for value in (password, ssh_key) if value]
+        secrets = [form for value in (password, ssh_key) if value for form in (value, quote(value, safe=''))]
         try:
             branches = await client.data_science_client.check_git_repository(
                 cast(str, repository),

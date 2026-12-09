@@ -7,6 +7,7 @@ import sys
 from types import ModuleType
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -6174,6 +6175,21 @@ async def test_check_data_app_git_repository_reports_open_drafts_with_every_othe
     assert 'delete_python_js_data_app_draft' in drafts_blocker.fix
 
 
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_unreadable_drafts_block_the_change(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.list_drafts.side_effect = RuntimeError('drafts API down')
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
+    )
+
+    assert result.can_change is False
+    assert _reasons(result) == ['draftsUnknown']
+    assert 'retry' in result.blockers[0].fix.lower()
+
+
 @pytest.mark.parametrize(('drafts', 'can_change'), [([], True), ([_check_draft('d-1', 'feat')], False)])
 @pytest.mark.asyncio
 async def test_check_data_app_git_repository_managed_target_checks_drafts_only(
@@ -6236,6 +6252,10 @@ async def test_check_data_app_git_repository_rejects_bad_arguments(
             {'type': 'password', 'username': 'bot', 'password': 'pw-secret'},
         ),
         ({'auth_type': 'ssh_key', 'ssh_key': 'KEY-secret'}, {'type': 'sshKey', 'sshKey': 'KEY-secret'}),
+        (
+            {'auth_type': 'password', 'username': 'bot', 'password': 'p@ss/w:rd'},
+            {'type': 'password', 'username': 'bot', 'password': 'p@ss/w:rd'},
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -6244,8 +6264,9 @@ async def test_check_data_app_git_repository_never_echoes_a_secret(
 ) -> None:
     repo = 'git@github.com:acme/app.git' if 'ssh_key' in kwargs else _ORG_REPO
     sent = [kwargs[key] for key in ('password', 'ssh_key') if key in kwargs]
+    shown = [form for secret in sent for form in (secret, quote(secret, safe=''))]
     git_check_setup.check_git_repository.side_effect = _git_check_error(
-        400, f'Authentication failed with {" and ".join(sent) or "no credentials"}.'
+        400, f'Authentication failed with {" and ".join(shown) or "no credentials"}.'
     )
 
     result = await check_data_app_git_repository(
@@ -6254,7 +6275,7 @@ async def test_check_data_app_git_repository_never_echoes_a_secret(
 
     git_check_setup.check_git_repository.assert_awaited_once_with(repo, branch=None, auth=expected_auth)
     dumped = result.model_dump_json()
-    assert all(secret not in dumped for secret in sent)
+    assert all(form not in dumped for form in shown)
     assert _reasons(result) == ['targetUnreachable']
 
 

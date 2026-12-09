@@ -2375,7 +2375,8 @@ Checks, without changing anything, whether `change_data_app_git_repository` woul
 - **Call it before you ask the user to copy code or to confirm the deletion of a Keboola-managed repository**,
   and again after the user says a blocker is fixed. Do not ask for the copy or the confirmation while
   `can_change` is false.
-- It reports every blocker at once, each with who can fix it and how: open drafts, a user who is not a project
+- It reports every blocker at once, each with who can fix it and how: open drafts (or drafts that could not be
+  read), a user who is not a project
   admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
   host without a GitHub App, a repository that cannot be read, a missing branch.
 - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
