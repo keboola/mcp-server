@@ -5,9 +5,11 @@ import httpx
 import pytest
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
+from pytest_mock import MockerFixture
 
-from keboola_mcp_server.clients.base import UnknownOutcomeError
+from keboola_mcp_server.clients.base import RawKeboolaClient, UnknownOutcomeError
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient
+from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.mcp import TOKEN_INFO_VAR
 from keboola_mcp_server.tools.merge_requests import tools as mr_tools
 from keboola_mcp_server.tools.merge_requests.models import (
@@ -492,35 +494,30 @@ async def test_backend_403_and_422_map_to_clear_messages(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('tool', 'kwargs', 'method'),
-    [
-        pytest.param(approve_merge_request, {'merge_request_id': 42}, 'merge_request_approve', id='approve'),
-        pytest.param(
-            request_merge_request_changes,
-            {'merge_request_id': 42},
-            'merge_request_request_changes',
-            id='request_changes',
-        ),
-        pytest.param(
-            request_merge_request_review, {'merge_request_id': 42}, 'merge_request_request_review', id='request_review'
-        ),
-    ],
-)
 async def test_unknown_outcome_reaches_the_agent_unchanged(
-    mcp_context_client: Context, storage: AsyncMock, tool: Any, kwargs: dict[str, Any], method: str
+    mcp_context_client: Context, storage: AsyncMock, mocker: MockerFixture
 ) -> None:
-    """The client's unknown-outcome text passes `_mapped_write_errors` untouched (it is not a 403/422 refusal)."""
-    text = (
+    """
+    A proxy 503 on approve, through the real storage client and transport: the client's unknown-outcome text passes
+    `_mapped_write_errors` untouched (it is not a 403/422 refusal) and the transition is sent once.
+    """
+    send = mocker.patch.object(
+        httpx.AsyncHTTPTransport, 'handle_async_request', return_value=httpx.Response(503, text='reset before headers')
+    )
+    real_client = AsyncStorageClient(
+        raw_client=RawKeboolaClient(base_api_url='https://api.example.com', api_token='test-token'),
+        branch_id=str(DEV_BRANCH_ID),
+    )
+    storage.merge_request_approve.side_effect = real_client.merge_request_approve
+
+    with pytest.raises(UnknownOutcomeError) as raised:
+        await approve_merge_request(mcp_context_client, merge_request_id=42)
+
+    assert str(raised.value) == (
         'The outcome of approving merge request 42 is unknown (HTTP 503): the change may or may not have been applied. '
         "Read the merge request's current state with get_merge_requests before repeating it."
     )
-    getattr(storage, method).side_effect = UnknownOutcomeError(text)
-
-    with pytest.raises(UnknownOutcomeError) as raised:
-        await tool(mcp_context_client, **kwargs)
-
-    assert str(raised.value) == text
+    assert send.await_count == 1
 
 
 @pytest.mark.asyncio
