@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "keboola-mcp-server"
-version = "1.125.0"
+version = "1.125.1"
 description = "MCP server for interacting with Keboola Connection"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -152,6 +152,7 @@ pass_env = [
     "INTEGTEST_STORAGE_API_URL",
     "INTEGTEST_POOL_STORAGE_API_URL",
     "INTEGTEST_STORAGE_TOKENS",
+    "INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS",
     "INTEGTEST_WORKSPACE_SCHEMAS",
     "INTEGTEST_STORAGE_TOKEN_PRJ2",
     "INTEGTEST_WORKSPACE_SCHEMA_PRJ2",
