@@ -5119,6 +5119,9 @@ This tool supports two complementary search types:
 - With mode="regex", each pattern is a Lucene regular expression matched against the whole id or the whole name
   (case-insensitive): "report" does not match "monthly_report", use ".*report.*". An invalid pattern is reported
   as an error.
+- In a project with row-level security, a textual search that can return tables (no `item_types`, or `table`
+  among them) runs client-side instead: there a regex matches anywhere in the id, name or description
+  ("report" finds "monthly_report"). A search for other item types still uses the whole-term match above.
 - Prefers the current branch context; when nothing is found there, automatically widens the search to all
   branches of the project — such hits carry `branch_id`/`branch_name` so you can tell where they live.
 
