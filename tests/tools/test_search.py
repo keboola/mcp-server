@@ -183,6 +183,21 @@ class TestSearch:
         assert result.by_type == {'configuration-row': 1}
 
     @pytest.mark.asyncio
+    async def test_config_based_regex_runs_on_the_enumeration(self, mocker: MockerFixture, mcp_context_client: Context):
+        """A config-based regex matches inside configurations on the enumeration; it never goes to the global search."""
+        keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+        found = SearchOutput(hits=[], total=0, by_type={}, branch_scope='current-branch')
+        enum_mock = mocker.patch(
+            'keboola_mcp_server.tools.search._enumeration_search', new=mocker.AsyncMock(return_value=found)
+        )
+
+        await search(ctx=mcp_context_client, patterns=['customer.*'], search_type='config-based', mode='regex')
+
+        enum_mock.assert_awaited_once()
+        assert enum_mock.await_args.args[1].pattern_mode == 'regex'
+        keboola_client.storage_client.global_search.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_search_default_parameters(self, mocker: MockerFixture, mcp_context_client: Context):
         """Test search with default parameters (limit=50, offset=0, all item types)."""
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
