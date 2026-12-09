@@ -56,6 +56,7 @@ current production version with the chosen content.
 
 ### Other Tools
 - [change_data_app_git_repository](#change_data_app_git_repository): Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
+- [check_data_app_git_repository](#check_data_app_git_repository): Checks, without changing anything, whether `change_data_app_git_repository` would be accepted.
 - [create_python_js_data_app_draft](#create_python_js_data_app_draft): Creates a draft of a python-js data app: its own workload on its own host, serving `git_branch`.
 - [create_python_js_data_app_git_credential](#create_python_js_data_app_git_credential): Mints an HTTPS token for the git repo of a python-js **prod** data app.
 - [delete_python_js_data_app_draft](#delete_python_js_data_app_draft): Deletes a draft of a python-js data app.
@@ -2354,6 +2355,145 @@ Switches the git repository a **prod** data app (python-js or Streamlit) deploys
   },
   "required": [
     "configuration_id",
+    "target"
+  ],
+  "type": "object"
+}
+```
+
+---
+<a name="check_data_app_git_repository"></a>
+## check_data_app_git_repository
+**Annotations**: `idempotent, open-world, read-only`
+
+**Tags**: `data-apps`
+
+**Description**:
+
+Checks, without changing anything, whether `change_data_app_git_repository` would be accepted.
+
+- **Call it before you ask the user to copy code or to confirm the deletion of a Keboola-managed repository**,
+  and again after the user says a blocker is fixed. Do not ask for the copy or the confirmation while
+  `can_change` is false.
+- It reports every blocker at once, each with who can fix it and how: open drafts, a user who is not a project
+  admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
+  host without a GitHub App, a repository that cannot be read, a missing branch.
+- An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
+  checked when you call `change_data_app_git_repository`.
+- It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
+- Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
+
+
+**Input JSON Schema**:
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "target": {
+      "description": "The target you would pass to `change_data_app_git_repository`.",
+      "enum": [
+        "managed",
+        "external"
+      ],
+      "type": "string"
+    },
+    "configuration_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Storage configuration ID of the **prod** data app. Required with target \"managed\". None when the app does not exist yet (checks only the repository)."
+    },
+    "repository": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "HTTP(S) or SSH URL of the target repository, without credentials. Required for \"external\"."
+    },
+    "branch": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The branch you would deploy. Checked only when the repository already has branches."
+    },
+    "auth_type": {
+      "default": "organization",
+      "description": "How the platform would read the repository, as in `change_data_app_git_repository`: \"organization\" (the default), \"password\", \"ssh_key\" or \"none\".",
+      "enum": [
+        "organization",
+        "password",
+        "ssh_key",
+        "none"
+      ],
+      "type": "string"
+    },
+    "username": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "password": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "ssh_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"ssh_key\" only."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target Keboola project id for this write. Required when the session is scoped to 2+ projects; optional (defaults to the single scoped project) otherwise."
+    }
+  },
+  "required": [
     "target"
   ],
   "type": "object"

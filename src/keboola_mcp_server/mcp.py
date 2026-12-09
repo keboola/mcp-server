@@ -192,6 +192,7 @@ DATA_APP_BRANCH_GATED_TOOLS = {
     'modify_streamlit_data_app',
     'modify_python_js_data_app',
     'change_data_app_git_repository',
+    'check_data_app_git_repository',
     'create_python_js_data_app_git_credential',
     'get_data_apps',
     'deploy_data_app',

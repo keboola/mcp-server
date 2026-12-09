@@ -682,3 +682,31 @@ async def test_list_app_runs_filters_by_deployment() -> None:
     client.get.assert_awaited_once_with(
         endpoint='v2/apps/app-1/runs', params={'limit': 1, 'offset': 0, 'deploymentId': 'dep-2'}
     )
+
+
+@pytest.mark.parametrize(
+    ('auth', 'branch', 'expected_body'),
+    [
+        ({'type': 'organization'}, None, {'repository': 'https://github.com/acme/app', 'authType': 'organization'}),
+        (
+            {'type': 'password', 'username': 'bot', 'password': 'pw'},
+            'dev',
+            {'repository': 'https://github.com/acme/app', 'branch': 'dev', 'username': 'bot', 'password': 'pw'},
+        ),
+        ({'type': 'sshKey', 'sshKey': 'KEY'}, None, {'repository': 'https://github.com/acme/app', 'sshKey': 'KEY'}),
+        ({'type': 'none'}, None, {'repository': 'https://github.com/acme/app'}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_git_repository_posts_the_probe_and_lists_branch_names(
+    auth: dict, branch: str | None, expected_body: dict
+) -> None:
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.post = AsyncMock(  # type: ignore[assignment]
+        return_value={'repository': {'url': 'https://github.com/acme/app', 'branches': [{'branch': 'main'}]}}
+    )
+
+    result = await client.check_git_repository('https://github.com/acme/app', branch=branch, auth=auth)
+
+    assert result == ['main']
+    client.post.assert_awaited_once_with(endpoint='git/repository', data=expected_body)

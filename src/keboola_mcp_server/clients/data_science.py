@@ -837,6 +837,35 @@ class DataScienceClient(KeboolaServiceClient):
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)
         return GitRepositoryChangeResponse.model_validate(response) if response else None
 
+    async def check_git_repository(
+        self, repository: str, *, branch: str | None = None, auth: dict[str, str]
+    ) -> list[str]:
+        """
+        Read the branches of a remote repository (`POST /git/repository`). Changes nothing.
+
+        - The `auth` dict may hold a secret: never log it.
+        - A repository the platform cannot read raises a 400; a token that may not use organization
+          authentication raises a 403.
+
+        :param repository: The repository URL
+        :param branch: Only validated by the platform, it does not filter the answer
+        :param auth: `{'type': 'organization' | 'password' | 'sshKey' | 'none', ...}`
+        :return: The branch names; empty for a repository with no commits.
+        """
+        data: dict[str, Any] = {'repository': repository}
+        if branch is not None:
+            data['branch'] = branch
+        if auth['type'] == 'organization':
+            data['authType'] = 'organization'
+        elif auth['type'] == 'password':
+            data['username'] = auth['username']
+            data['password'] = auth['password']
+        elif auth['type'] == 'sshKey':
+            data['sshKey'] = auth['sshKey']
+        response = await self.post(endpoint='git/repository', data=data)
+        branches = response.get('repository', {}).get('branches', []) if isinstance(response, dict) else []
+        return [b['branch'] for b in branches if isinstance(b, dict) and isinstance(b.get('branch'), str)]
+
     async def get_app_git_repo(self, data_app_id: str) -> AppGitRepoResponse:
         """
         Get the git repo info of a python-js data app: its clone URL and how a push credential is issued.

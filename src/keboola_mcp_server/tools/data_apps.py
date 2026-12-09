@@ -85,6 +85,15 @@ def add_data_app_tools(mcp: FastMCP) -> None:
     )
     mcp.add_tool(
         FunctionTool.from_function(
+            check_data_app_git_repository,
+            tags={DATA_APP_TOOLS_TAG},
+            annotations=ToolAnnotations(
+                readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True
+            ),
+        )
+    )
+    mcp.add_tool(
+        FunctionTool.from_function(
             create_python_js_data_app_git_credential,
             tags={DATA_APP_TOOLS_TAG},
             annotations=ToolAnnotations(
@@ -758,6 +767,34 @@ class ChangedGitRepositoryOutput(BaseModel):
     config_version: str | None = Field(default=None, description='The configuration version that holds the change.')
     hint: str | None = Field(default=None, description='What to do next.')
     links: list[Link] = Field(description='Navigation links for the web interface.')
+
+
+class GitChangeBlocker(BaseModel):
+    """One reason `change_data_app_git_repository` would be refused."""
+
+    reason: Literal[
+        'openDrafts',
+        'notAdmin',
+        'noGitHubConnection',
+        'repositoryNotCovered',
+        'hostNotSupported',
+        'targetUnreachable',
+        'branchNotFound',
+    ] = Field(description='A stable code for the blocker.')
+    message: str = Field(description='What is wrong.')
+    fix: str = Field(description='Who can fix it and how.')
+
+
+class CheckedGitRepositoryOutput(BaseModel):
+    """Output for `check_data_app_git_repository`. Holds no secret."""
+
+    can_change: bool = Field(description='True when no blocker was found: the change is expected to be accepted.')
+    blockers: list[GitChangeBlocker] = Field(description='Every blocker found, not only the first.')
+    repository_empty: bool | None = Field(
+        default=None, description='True when the target repository is readable but has no branch. None when not read.'
+    )
+    branches: list[str] = Field(default_factory=list, description='The branches of the target repository.')
+    hint: str | None = Field(default=None, description='What to do next.')
 
 
 class CreatedGitCredentialOutput(BaseModel):
@@ -1982,6 +2019,218 @@ async def change_data_app_git_repository(
         config_version=result.config_version,
         hint=_git_change_next_steps(result, left_managed=data_app.is_managed_git_repo is True),
         links=links,
+    )
+
+
+@tool_errors()
+async def check_data_app_git_repository(
+    ctx: Context,
+    target: Annotated[
+        Literal['managed', 'external'],
+        Field(description='The target you would pass to `change_data_app_git_repository`.'),
+    ],
+    configuration_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                'Storage configuration ID of the **prod** data app. Required with target "managed". None when the '
+                'app does not exist yet (checks only the repository).'
+            ),
+        ),
+    ] = None,
+    repository: Annotated[
+        str | None,
+        Field(description='HTTP(S) or SSH URL of the target repository, without credentials. Required for "external".'),
+    ] = None,
+    branch: Annotated[
+        str | None,
+        Field(description='The branch you would deploy. Checked only when the repository already has branches.'),
+    ] = None,
+    auth_type: Annotated[
+        GitChangeAuthType,
+        Field(
+            description=(
+                'How the platform would read the repository, as in `change_data_app_git_repository`: "organization" '
+                '(the default), "password", "ssh_key" or "none".'
+            ),
+        ),
+    ] = 'organization',
+    username: Annotated[str | None, Field(description='With auth_type "password" only.')] = None,
+    password: Annotated[str | None, Field(description='With auth_type "password" only.')] = None,
+    ssh_key: Annotated[str | None, Field(description='With auth_type "ssh_key" only.')] = None,
+    project_id: ProjectIdArg = None,
+) -> CheckedGitRepositoryOutput:
+    """Checks, without changing anything, whether `change_data_app_git_repository` would be accepted.
+
+    - **Call it before you ask the user to copy code or to confirm the deletion of a Keboola-managed repository**,
+      and again after the user says a blocker is fixed. Do not ask for the copy or the confirmation while
+      `can_change` is false.
+    - It reports every blocker at once, each with who can fix it and how: open drafts, a user who is not a project
+      admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
+      host without a GitHub App, a repository that cannot be read, a missing branch.
+    - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
+      checked when you call `change_data_app_git_repository`.
+    - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
+    - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
+    """
+    _validate_git_change_args(
+        target, repository, auth_type if target == 'external' else None, username, password, ssh_key
+    )
+    if target == 'managed' and not configuration_id:
+        raise ValueError('configuration_id is required with target "managed": the check reads the app\'s drafts.')
+    if target == 'external':
+        if not repository:
+            raise ValueError('repository is required with target "external".')
+        if auth_type == 'organization' and not repository.lower().startswith('https://'):
+            raise ValueError('auth_type "organization" needs an HTTPS GitHub repository URL.')
+
+    client = KeboolaClient.from_state(ctx.session.state)
+    blockers: list[GitChangeBlocker] = []
+    hint_parts: list[str] = []
+
+    if configuration_id:
+        data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
+        if data_app.type not in ('python-js', 'streamlit'):
+            raise ValueError(
+                f'check_data_app_git_repository supports python-js or streamlit data apps, but configuration '
+                f'"{configuration_id}" is type "{data_app.type}".'
+            )
+        if _is_draft_config(data_app.configuration):
+            raise ValueError(
+                f'Configuration "{configuration_id}" is a draft. Check its prod app: a draft serves a branch of the '
+                "prod app's repository."
+            )
+        if not (target == 'managed' and data_app.is_managed_git_repo is True):
+            drafts = await _list_drafts_or_none(client, data_app.data_app_id)
+            if drafts:
+                blockers.append(_open_drafts_blocker(configuration_id, drafts))
+            elif drafts is None:
+                hint_parts.append('The app\'s drafts could not be read: close any open draft before the change.')
+
+    branches: list[str] = []
+    repository_empty: bool | None = None
+    if target == 'external':
+        secrets = [value for value in (password, ssh_key) if value]
+        try:
+            branches = await client.data_science_client.check_git_repository(
+                cast(str, repository),
+                branch=branch,
+                auth=cast(dict[str, str], _git_change_auth(auth_type, username, password, ssh_key)),
+            )
+        except httpx.HTTPStatusError as e:
+            blocker = _git_check_blocker(e.response, repository=cast(str, repository), secrets=secrets)
+            if blocker is None:
+                raise
+            blockers.append(blocker)
+        else:
+            repository_empty = not branches
+            if repository_empty:
+                hint_parts.append(
+                    'The repository is readable and empty. The branch is checked when you call '
+                    '`change_data_app_git_repository`, after the code is copied.'
+                )
+            elif branch and branch not in branches:
+                blockers.append(
+                    GitChangeBlocker(
+                        reason='branchNotFound',
+                        message=f'The repository has no branch "{branch}". It has: {", ".join(branches)}.',
+                        fix='Push the branch to the repository, or pass one of the existing branches.',
+                    )
+                )
+
+    can_change = not blockers
+    if can_change:
+        hint_parts.insert(0, 'No blocker found.')
+    else:
+        hint_parts.insert(
+            0, 'Tell the user every blocker and who can fix it. Do not ask for the copy or the confirmation yet.'
+        )
+    return CheckedGitRepositoryOutput(
+        can_change=can_change,
+        blockers=blockers,
+        repository_empty=repository_empty,
+        branches=branches,
+        hint=' '.join(hint_parts),
+    )
+
+
+_FIX_ORGANIZATION_CONNECTION = (
+    'Someone who is both a Keboola organization admin and an owner of the GitHub organization installs the Keboola '
+    'GitHub App on the GitHub organization, then connects it to the Keboola organization: '
+    'https://help.keboola.com/management/organization/#connect-github'
+)
+
+
+def _open_drafts_blocker(configuration_id: str, drafts: Sequence[DraftInfo]) -> GitChangeBlocker:
+    listed = ', '.join(f'{d.draft_id} (branch {d.git_branch})' for d in drafts)
+    return GitChangeBlocker(
+        reason='openDrafts',
+        message=f'The app has open drafts, which serve the current repository: {listed}.',
+        fix=(
+            f'Delete each with delete_python_js_data_app_draft(configuration_id="{configuration_id}", '
+            'draft_id=...). Any project member who may edit the app can do it.'
+        ),
+    )
+
+
+def _git_check_blocker(response: httpx.Response, *, repository: str, secrets: Sequence[str]) -> GitChangeBlocker | None:
+    """The blocker for a refusal of `POST /git/repository`, or None for a status that is not a blocker.
+
+    Mapped by status and text; the 400 texts of oauth-service are documented, so a reworded one falls to
+    `targetUnreachable` with the platform's own text.
+    """
+    status = response.status_code
+    message = _api_error_text(response)
+    for secret in secrets:
+        message = message.replace(secret, '[redacted]')
+    lowered = message.lower()
+    if status == HTTPStatus.FORBIDDEN:
+        return GitChangeBlocker(
+            reason='notAdmin',
+            message='Organization Git authentication is available only to project administrators.',
+            fix=(
+                'A project administrator (a role other than read-only) must run the check and the change. '
+                'Ask the user to ask one.'
+            ),
+        )
+    if status != HTTPStatus.BAD_REQUEST:
+        return None
+    if 'no github connection for' in lowered or 'found no github connection' in lowered:
+        return GitChangeBlocker(
+            reason='noGitHubConnection',
+            message=f'The Keboola organization has no GitHub connection for the owner of {repository}. {message}',
+            fix=_FIX_ORGANIZATION_CONNECTION,
+        )
+    if 'no github connection in this organization covers' in lowered or 'not covered by this github' in lowered:
+        return GitChangeBlocker(
+            reason='repositoryNotCovered',
+            message=f'The Keboola GitHub App does not cover {repository}. {message}',
+            fix=(
+                'An owner of the GitHub organization adds the repository to the Keboola GitHub App installation '
+                '(GitHub organization settings, GitHub Apps, Configure). '
+                'https://help.keboola.com/management/organization/#connect-github'
+            ),
+        )
+    if (
+        any(fragment in lowered for fragment in _NO_GITHUB_APP_ERRORS)
+        or 'cannot use "authtype: organization"' in lowered
+    ):
+        return GitChangeBlocker(
+            reason='hostNotSupported',
+            message=f'Organization git authentication is not available for the host of {repository}. {message}',
+            fix=(
+                'For a host other than the ones named in the message, use auth_type "password" (username and '
+                'password) or "ssh_key". If the host is a GitHub host this stack has no GitHub App for, '
+                'contact Keboola support.'
+            ),
+        )
+    return GitChangeBlocker(
+        reason='targetUnreachable',
+        message=f'The platform could not read {repository}. {message}',
+        fix=(
+            'Check the URL and the credentials with the user. For a private GitHub repository use '
+            'auth_type "organization" with the Keboola GitHub App installed on the owner.'
+        ),
     )
 
 

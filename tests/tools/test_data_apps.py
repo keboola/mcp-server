@@ -58,6 +58,7 @@ from keboola_mcp_server.tools.data_apps import (
     _update_existing_data_app_config,
     _uses_basic_authentication,
     change_data_app_git_repository,
+    check_data_app_git_repository,
     create_python_js_data_app_draft,
     deploy_data_app,
     get_data_apps,
@@ -6025,3 +6026,243 @@ async def test_change_data_app_git_repository_without_a_secret_reports_its_argum
     values = {argument['key']: argument['value'] for argument in event['params']['tool']['arguments']}
     assert values['repository'] == '"https://github.com/acme/app"'
     assert values['password'] == 'null'
+
+
+# ===== Tests for check_data_app_git_repository =====
+
+_ORG_REPO = 'https://github.com/acme/app'
+_NO_CONNECTION = 'No GitHub connection for "acme" in organization "42".'
+_NOT_COVERED = 'The requested repository is not covered by this GitHub installation.'
+_NO_APP = 'No GitHub App is registered for "github.example.com" on this stack.'
+_NOT_ADMIN = 'Organization Git authentication is available only to project administrators.'
+
+
+def _git_check_error(status: int, message: str) -> httpx.HTTPStatusError:
+    request = httpx.Request('POST', 'https://dsapi.example.com/git/repository')
+    response = httpx.Response(status, json={'error': message}, request=request)
+    return httpx.HTTPStatusError(f'{status}', request=request, response=response)
+
+
+def _check_draft(draft_id: str, branch: str) -> DraftResponse:
+    return DraftResponse(id=draft_id, url=None, gitBranch=branch, runState='running', createdAt='2026-12-01T00:00:00Z')
+
+
+@pytest.fixture
+def git_check_setup(mocker, mcp_context_client: Context):
+    """A prod app on a managed repo with no drafts; returns the data-science client mock."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.data_science_client = mocker.AsyncMock()
+    keboola_client.data_science_client.check_git_repository.return_value = ['main']
+    keboola_client.data_science_client.list_drafts.return_value = []
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=True)),
+    )
+    return keboola_client.data_science_client
+
+
+def _reasons(result) -> list[str]:
+    return [b.reason for b in result.blockers]
+
+
+@pytest.mark.parametrize(
+    ('status', 'message', 'reason', 'fix_part'),
+    [
+        (403, _NOT_ADMIN, 'notAdmin', 'project administrator'),
+        (400, _NO_CONNECTION, 'noGitHubConnection', 'organization admin'),
+        (400, _NOT_COVERED, 'repositoryNotCovered', 'owner of the GitHub organization'),
+        (
+            400,
+            'No GitHub connection in this organization covers "https://github.com/acme/app".',
+            'repositoryNotCovered',
+            'owner of the GitHub organization',
+        ),
+        (400, _NO_APP, 'hostNotSupported', 'Keboola support'),
+        (
+            400,
+            (
+                'Repository host "gitlab.com" cannot use "authType: organization". Organization Git authentication '
+                'is backed by a GitHub App installation and is available for: github.com.'
+            ),
+            'hostNotSupported',
+            'username and password',
+        ),
+        (400, 'Authentication failed. Check the credentials or SSH key.', 'targetUnreachable', 'URL'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_maps_each_blocker(
+    git_check_setup, mcp_context_client: Context, status: int, message: str, reason: str, fix_part: str
+) -> None:
+    git_check_setup.check_git_repository.side_effect = _git_check_error(status, message)
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
+    )
+
+    assert result.can_change is False
+    assert _reasons(result) == [reason]
+    assert fix_part in result.blockers[0].fix
+    assert result.blockers[0].message
+    git_check_setup.check_git_repository.assert_awaited_once_with(_ORG_REPO, branch=None, auth={'type': 'organization'})
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_passes_when_nothing_blocks(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.check_git_repository.return_value = ['main', 'dev']
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, branch='dev', configuration_id='cfg-1'
+    )
+
+    assert result.can_change is True
+    assert result.blockers == []
+    assert result.branches == ['main', 'dev']
+    assert result.repository_empty is False
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_empty_repository_is_not_a_blocker(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.check_git_repository.return_value = []
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, branch='main', configuration_id='cfg-1'
+    )
+
+    assert result.can_change is True
+    assert result.blockers == []
+    assert result.repository_empty is True
+    assert 'checked when' in (result.hint or '')
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_missing_branch_is_a_blocker_only_when_branches_exist(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.check_git_repository.return_value = ['main']
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, branch='prod', configuration_id='cfg-1'
+    )
+
+    assert result.can_change is False
+    assert _reasons(result) == ['branchNotFound']
+    assert result.branches == ['main']
+    assert 'prod' in result.blockers[0].message
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_reports_open_drafts_with_every_other_blocker(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.list_drafts.return_value = [_check_draft('d-1', 'feat'), _check_draft('d-2', 'fix')]
+    git_check_setup.check_git_repository.side_effect = _git_check_error(400, _NO_CONNECTION)
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
+    )
+
+    assert result.can_change is False
+    assert _reasons(result) == ['openDrafts', 'noGitHubConnection']
+    drafts_blocker = result.blockers[0]
+    assert 'd-1' in drafts_blocker.message
+    assert 'fix' in drafts_blocker.message
+    assert 'delete_python_js_data_app_draft' in drafts_blocker.fix
+
+
+@pytest.mark.parametrize(('drafts', 'can_change'), [([], True), ([_check_draft('d-1', 'feat')], False)])
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_managed_target_checks_drafts_only(
+    git_check_setup, mocker, mcp_context_client: Context, drafts: list, can_change: bool
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=False)),
+    )
+    git_check_setup.list_drafts.return_value = drafts
+
+    result = await check_data_app_git_repository(ctx=mcp_context_client, target='managed', configuration_id='cfg-1')
+
+    assert result.can_change is can_change
+    assert _reasons(result) == (['openDrafts'] if drafts else [])
+    git_check_setup.check_git_repository.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_create_flow_needs_no_app(
+    git_check_setup, mocker, mcp_context_client: Context
+) -> None:
+    fetch = mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock())
+    git_check_setup.check_git_repository.side_effect = _git_check_error(400, _NO_CONNECTION)
+
+    result = await check_data_app_git_repository(ctx=mcp_context_client, target='external', repository=_ORG_REPO)
+
+    assert _reasons(result) == ['noGitHubConnection']
+    fetch.assert_not_called()
+    git_check_setup.list_drafts.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        pytest.param({'target': 'managed'}, id='managed_needs_an_app'),
+        pytest.param({'target': 'external'}, id='external_needs_a_repository'),
+        pytest.param(
+            {'target': 'external', 'repository': 'https://user:pw@github.com/acme/app'}, id='credentials_in_url'
+        ),
+        pytest.param({'target': 'external', 'repository': _ORG_REPO, 'auth_type': 'password'}, id='password_missing'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_rejects_bad_arguments(
+    git_check_setup, mcp_context_client: Context, kwargs: dict
+) -> None:
+    with pytest.raises(ValueError):
+        await check_data_app_git_repository(ctx=mcp_context_client, **kwargs)
+
+    git_check_setup.check_git_repository.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ('kwargs', 'expected_auth'),
+    [
+        ({'auth_type': 'none'}, {'type': 'none'}),
+        (
+            {'auth_type': 'password', 'username': 'bot', 'password': 'pw-secret'},
+            {'type': 'password', 'username': 'bot', 'password': 'pw-secret'},
+        ),
+        ({'auth_type': 'ssh_key', 'ssh_key': 'KEY-secret'}, {'type': 'sshKey', 'sshKey': 'KEY-secret'}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_never_echoes_a_secret(
+    git_check_setup, mcp_context_client: Context, kwargs: dict, expected_auth: dict
+) -> None:
+    repo = 'git@github.com:acme/app.git' if 'ssh_key' in kwargs else _ORG_REPO
+    sent = [kwargs[key] for key in ('password', 'ssh_key') if key in kwargs]
+    git_check_setup.check_git_repository.side_effect = _git_check_error(
+        400, f'Authentication failed with {" and ".join(sent) or "no credentials"}.'
+    )
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=repo, configuration_id='cfg-1', **kwargs
+    )
+
+    git_check_setup.check_git_repository.assert_awaited_once_with(repo, branch=None, auth=expected_auth)
+    dumped = result.model_dump_json()
+    assert all(secret not in dumped for secret in sent)
+    assert _reasons(result) == ['targetUnreachable']
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_lets_an_unexpected_error_pass(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.check_git_repository.side_effect = _git_check_error(500, 'boom')
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await check_data_app_git_repository(ctx=mcp_context_client, target='external', repository=_ORG_REPO)
