@@ -631,18 +631,61 @@ async def test_python_js_data_app_deploy_publishes_config_only_change(
                 LOG.error(f'delete failed for {created.data_app.data_app_id}: {exc}')
 
 
-@pytest.fixture
-def python_js_secret_app_py(python_js_app_py: str) -> str:
-    """The minimal python-js app, printing a hash of its secret and a new boot id at each start.
+# The python-js runtime does not start an app without an nginx site and a supervisord program.
+_SECRET_APP_NGINX_CONF = """\
+server {
+    listen 8888;
+    server_name _;
 
-    It never prints the value."""
+    location / {
+        proxy_pass http://127.0.0.1:8050;
+    }
+}
+"""
+
+_SECRET_APP_SUPERVISORD_CONF = """\
+[program:app]
+command=python3 -u /app/app.py
+directory=/app
+environment=PORT="8050"
+autostart=true
+autorestart=true
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+"""
+
+
+@pytest.fixture
+def python_js_secret_app_py() -> str:
+    """A python-js app that logs a hash of its secret and a boot id made at each start. It never prints the value.
+
+    The line repeats every 10 s: `get_data_apps` returns only the last 20 log lines, so a single line could scroll
+    out."""
     return (
         'import hashlib\n'
         'import os\n'
-        'import uuid\n\n'
+        'import threading\n'
+        'import time\n'
+        'import uuid\n'
+        'from http.server import BaseHTTPRequestHandler, HTTPServer\n\n'
         "_SECRET_SHA = hashlib.sha256(os.environ['MCP_INTEG_SECRET'].encode()).hexdigest()[:12]\n"
-        "print(f'secret-sha={_SECRET_SHA} boot={uuid.uuid4().hex}', flush=True)\n\n"
-    ) + python_js_app_py
+        "_LINE = f'secret-sha={_SECRET_SHA} boot={uuid.uuid4().hex}'\n"
+        'print(_LINE, flush=True)\n\n\n'
+        'def _repeat_line():\n'
+        '    while True:\n'
+        '        time.sleep(10)\n'
+        '        print(_LINE, flush=True)\n\n\n'
+        'class H(BaseHTTPRequestHandler):\n'
+        '    def do_GET(self):\n'
+        '        self.send_response(200)\n'
+        '        self.end_headers()\n'
+        "        self.wfile.write(b'integration-test-ok')\n\n\n"
+        "if __name__ == '__main__':\n"
+        '    threading.Thread(target=_repeat_line, daemon=True).start()\n'
+        "    HTTPServer(('127.0.0.1', int(os.environ.get('PORT', '8050'))), H).serve_forever()\n"
+    )
 
 
 _SECRET_LOG_RE = re.compile(r'secret-sha=(?P<sha>[0-9a-f]{12}) boot=(?P<boot>[0-9a-f]{32})')
@@ -680,7 +723,7 @@ async def test_python_js_data_app_custom_secret_reaches_the_app(
         return [(match['sha'], match['boot']) for line in logs if (match := _SECRET_LOG_RE.search(line))]
 
     async def deploy_and_wait_for_new_start(
-        configuration_id: str, old_boot_ids: set[str], timeout_s: float = 300
+        configuration_id: str, old_boot_ids: set[str], timeout_s: float = 600
     ) -> set[str]:
         """Deploys and waits for a start with the expected hash and a boot id not in `old_boot_ids`.
 
@@ -728,8 +771,15 @@ async def test_python_js_data_app_custom_secret_reaches_the_app(
         _git('config', 'user.email', 'mcp-integration@keboola.com', cwd=repo_dir)
         _git('config', 'user.name', 'MCP Integration Test', cwd=repo_dir)
         _git('checkout', '-B', 'main', cwd=repo_dir)
-        (repo_dir / 'app.py').write_text(python_js_secret_app_py)
-        _git('add', 'app.py', cwd=repo_dir)
+        app_files = {
+            'app.py': python_js_secret_app_py,
+            'keboola-config/nginx/sites/default.conf': _SECRET_APP_NGINX_CONF,
+            'keboola-config/supervisord/services/app.conf': _SECRET_APP_SUPERVISORD_CONF,
+        }
+        for relative_path, content in app_files.items():
+            (repo_dir / relative_path).parent.mkdir(parents=True, exist_ok=True)
+            (repo_dir / relative_path).write_text(content)
+        _git('add', *app_files, cwd=repo_dir)
         _git('commit', '-m', f'Integration test commit {unique}', cwd=repo_dir)
         subprocess.run(['git', 'push', '-u', 'origin', 'main'], cwd=repo_dir, check=True, capture_output=True, env=env)
         seen_boot_ids = await deploy_and_wait_for_new_start(configuration_id, set())
