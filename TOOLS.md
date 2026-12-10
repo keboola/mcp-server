@@ -2226,8 +2226,8 @@ Switches the git repository a **prod** data app (python-js or Streamlit) deploys
   back to "managed" gives a new empty repository: push the code with a token from
   `create_python_js_data_app_git_credential`, then deploy.
 - **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
-- A Keboola-managed repository the app leaves is deleted with its credentials: tell the user to update every
-  reference to it.
+- A Keboola-managed repository the app leaves is deleted with its credentials: tell the user
+  `message_for_user` in your closing message.
 - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
   it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
 - Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
@@ -2381,6 +2381,9 @@ Checks, without changing anything, whether `change_data_app_git_repository` woul
   host without a GitHub App, a repository that cannot be read, a missing branch.
 - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
   checked when you call `change_data_app_git_repository`.
+- **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
+  stop there and do not describe the later steps; with `can_change` true it is what to say before the change
+  (to a managed repository, or when leaving one).
 - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
 - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
 

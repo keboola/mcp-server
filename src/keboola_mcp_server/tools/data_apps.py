@@ -766,6 +766,10 @@ class ChangedGitRepositoryOutput(BaseModel):
     )
     config_version: str | None = Field(default=None, description='The configuration version that holds the change.')
     hint: str | None = Field(default=None, description='What to do next.')
+    message_for_user: str | None = Field(
+        default=None,
+        description='Text to tell the user in your closing message. Set when the app left a managed repository.',
+    )
     links: list[Link] = Field(description='Navigation links for the web interface.')
 
 
@@ -796,6 +800,14 @@ class CheckedGitRepositoryOutput(BaseModel):
     )
     branches: list[str] = Field(default_factory=list, description='The branches of the target repository.')
     hint: str | None = Field(default=None, description='What to do next.')
+    message_for_user: str | None = Field(
+        default=None,
+        description=(
+            'Text to tell the user as it is. With `can_change` false: the blockers and their fixes, nothing else. '
+            'With `can_change` true: what to say before the change, set when the target is "managed" or the app '
+            'leaves a managed repository. None otherwise.'
+        ),
+    )
 
 
 class CreatedGitCredentialOutput(BaseModel):
@@ -1949,8 +1961,8 @@ async def change_data_app_git_repository(
       back to "managed" gives a new empty repository: push the code with a token from
       `create_python_js_data_app_git_credential`, then deploy.
     - **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
-    - A Keboola-managed repository the app leaves is deleted with its credentials: tell the user to update every
-      reference to it.
+    - A Keboola-managed repository the app leaves is deleted with its credentials: tell the user
+      `message_for_user` in your closing message.
     - Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
       it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
     - Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
@@ -2009,6 +2021,7 @@ async def change_data_app_git_repository(
             hint='The app already uses this repository, branch and credentials. Nothing was changed.',
             links=links,
         )
+    left_managed = data_app.is_managed_git_repo is True and not result.is_managed_git_repo
     return ChangedGitRepositoryOutput(
         response='changed',
         configuration_id=data_app.configuration_id,
@@ -2018,7 +2031,8 @@ async def change_data_app_git_repository(
         branch=result.branch,
         auth_type=result.auth_type,
         config_version=result.config_version,
-        hint=_git_change_next_steps(result, left_managed=data_app.is_managed_git_repo is True),
+        hint=_git_change_next_steps(result, left_managed=left_managed),
+        message_for_user=_GIT_LEFT_MANAGED_CLOSING if left_managed else None,
         links=links,
     )
 
@@ -2072,6 +2086,9 @@ async def check_data_app_git_repository(
       host without a GitHub App, a repository that cannot be read, a missing branch.
     - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
       checked when you call `change_data_app_git_repository`.
+    - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
+      stop there and do not describe the later steps; with `can_change` true it is what to say before the change
+      (to a managed repository, or when leaving one).
     - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
     - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
     """
@@ -2089,6 +2106,7 @@ async def check_data_app_git_repository(
     client = KeboolaClient.from_state(ctx.session.state)
     blockers: list[GitChangeBlocker] = []
     hint_parts: list[str] = []
+    app_is_managed: bool | None = None
 
     if configuration_id:
         data_app = await _fetch_data_app(client, configuration_id=configuration_id, with_repo=True)
@@ -2102,6 +2120,7 @@ async def check_data_app_git_repository(
                 f'Configuration "{configuration_id}" is a draft. Check its prod app: a draft serves a branch of the '
                 "prod app's repository."
             )
+        app_is_managed = data_app.is_managed_git_repo
         if not (target == 'managed' and data_app.is_managed_git_repo is True):
             drafts = await _list_drafts_or_none(client, data_app.data_app_id)
             if drafts:
@@ -2150,19 +2169,48 @@ async def check_data_app_git_repository(
                 )
 
     can_change = not blockers
-    if can_change:
-        hint_parts.insert(0, 'No blocker found.')
-    else:
+    message_for_user: str | None = None
+    if not can_change:
+        message_for_user = '\n'.join([*(f'- {b.message} {b.fix}' for b in blockers), 'Nothing has changed.'])
         hint_parts.insert(
-            0, 'Tell the user every blocker and who can fix it. Do not ask for the copy or the confirmation yet.'
+            0,
+            'Tell the user `message_for_user` as it is, then stop. Do not describe the later steps (copy, switch, '
+            'deletion) and do not ask for the copy or the confirmation yet. Check again after the user says a '
+            'blocker is fixed.',
         )
+    else:
+        hint_parts.insert(0, 'No blocker found.')
+        if target == 'managed' and app_is_managed is False:
+            message_for_user = _GIT_TO_MANAGED_NOTICE
+        elif target == 'external' and app_is_managed is True:
+            message_for_user = _GIT_LEAVING_MANAGED_WARNING
+        if message_for_user:
+            hint_parts.append(
+                'Tell the user `message_for_user` before the change'
+                + (', and before you ask for the confirmation.' if target == 'external' else '.')
+            )
     return CheckedGitRepositoryOutput(
         can_change=can_change,
         blockers=blockers,
         repository_empty=repository_empty,
         branches=branches,
         hint=' '.join(hint_parts),
+        message_for_user=message_for_user,
     )
+
+
+_GIT_TO_MANAGED_NOTICE = (
+    'The app gets a new, empty Keboola-managed repository. No code is copied to it. The external repository stays '
+    'as it is. The app keeps its branch and keeps running until the next deploy.'
+)
+_GIT_LEAVING_MANAGED_WARNING = (
+    'The Keboola-managed repository is deleted when the app switches, and its tokens stop working at once. Copy '
+    'the code to the new repository first, with all branches and tags.'
+)
+_GIT_LEFT_MANAGED_CLOSING = (
+    'The Keboola-managed repository is deleted and its tokens stopped working. Update every clone, remote, CI job '
+    'and link that used it.'
+)
 
 
 _FIX_ORGANIZATION_CONNECTION = (
@@ -2342,6 +2390,7 @@ def _git_change_next_steps(result: GitRepositoryChangeResponse, *, left_managed:
     return (
         f'{where} It did not copy any code and did not deploy: the code must already be in the repository. '
         'Call deploy_data_app to serve it.'
+        + (' Tell the user `message_for_user`.' if left_managed and not result.is_managed_git_repo else '')
     )
 
 

@@ -5779,6 +5779,11 @@ async def test_change_data_app_git_repository_warns_that_a_left_managed_reposito
     assert result.hint is not None
     assert ('will be deleted' in result.hint) is warns
     assert ('every reference' in result.hint) is warns
+    assert (result.message_for_user is not None) is warns
+    if warns:
+        assert 'managed repository is deleted' in result.message_for_user
+        assert 'tokens stopped working' in result.message_for_user
+        assert 'message_for_user' in result.hint
 
 
 @pytest.mark.asyncio
@@ -6188,6 +6193,90 @@ async def test_check_data_app_git_repository_unreadable_drafts_block_the_change(
     assert result.can_change is False
     assert _reasons(result) == ['draftsUnknown']
     assert 'retry' in result.blockers[0].fix.lower()
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_blocked_result_carries_only_the_blockers_to_relay(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    git_check_setup.list_drafts.return_value = [_check_draft('d-1', 'feat')]
+    git_check_setup.check_git_repository.side_effect = _git_check_error(400, _NO_CONNECTION)
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
+    )
+
+    message = result.message_for_user or ''
+    for blocker in result.blockers:
+        assert blocker.message in message
+        assert blocker.fix in message
+    assert message.endswith('Nothing has changed.')
+    assert 'deleted' not in message
+    assert 'message_for_user' in (result.hint or '')
+    assert 'stop' in (result.hint or '')
+
+
+@pytest.mark.parametrize(
+    ('target', 'app_is_managed', 'expected', 'absent'),
+    [
+        pytest.param(
+            'managed',
+            False,
+            ['new, empty', 'No code is copied', 'external repository stays as it is', 'keeps its branch'],
+            ['deleted'],
+            id='to_managed',
+        ),
+        pytest.param(
+            'external',
+            True,
+            ['deleted', 'tokens stop working at once', 'all branches and tags'],
+            ['No code is copied'],
+            id='leaving_managed',
+        ),
+        pytest.param('external', False, [], [], id='external_to_external'),
+        pytest.param('managed', True, [], [], id='managed_to_managed'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_passing_result_carries_the_text_to_say_before_the_change(
+    git_check_setup,
+    mocker,
+    mcp_context_client: Context,
+    target: str,
+    app_is_managed: bool,
+    expected: list[str],
+    absent: list[str],
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=app_is_managed)),
+    )
+    kwargs = {'repository': _ORG_REPO} if target == 'external' else {}
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target=target, configuration_id='cfg-1', **kwargs
+    )
+
+    assert result.can_change is True
+    if not expected:
+        assert result.message_for_user is None
+        return
+    message = result.message_for_user or ''
+    for part in expected:
+        assert part in message
+    for part in absent:
+        assert part not in message
+    assert 'message_for_user' in (result.hint or '')
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_create_flow_has_no_message(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    result = await check_data_app_git_repository(ctx=mcp_context_client, target='external', repository=_ORG_REPO)
+
+    assert result.can_change is True
+    assert result.message_for_user is None
 
 
 @pytest.mark.parametrize(('drafts', 'can_change'), [([], True), ([_check_draft('d-1', 'feat')], False)])
