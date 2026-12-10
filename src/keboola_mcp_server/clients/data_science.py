@@ -837,6 +837,19 @@ class DataScienceClient(KeboolaServiceClient):
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)
         return GitRepositoryChangeResponse.model_validate(response) if response else None
 
+    async def list_app_git_branches(self, data_app_id: str) -> list[str]:
+        """
+        List the branches of the app's configured Git repository (`GET /apps/{appId}/git-repo/branches`).
+
+        The platform reads the repository with the credentials it stores, so no credential is needed here.
+
+        :param data_app_id: The ID of the data app
+        :return: The branch names; empty for a repository with no commits.
+        """
+        response = await self.get(endpoint=f'v2/apps/{data_app_id}/git-repo/branches')
+        branches = response.get('branches', []) if isinstance(response, dict) else []
+        return [b['name'] for b in branches if isinstance(b, dict) and isinstance(b.get('name'), str)]
+
     async def check_git_repository(
         self, repository: str, *, branch: str | None = None, auth: dict[str, str]
     ) -> list[str]:

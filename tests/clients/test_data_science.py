@@ -710,3 +710,21 @@ async def test_check_git_repository_posts_the_probe_and_lists_branch_names(
 
     assert result == ['main']
     client.post.assert_awaited_once_with(endpoint='git/repository', data=expected_body)
+
+
+@pytest.mark.parametrize(
+    ('response', 'expected'),
+    [
+        ({'defaultBranch': 'main', 'branches': [{'name': 'main'}, {'name': 'dev'}]}, ['main', 'dev']),
+        ({'defaultBranch': 'main', 'branches': []}, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_list_app_git_branches_reads_the_branch_names(response: dict, expected: list[str]) -> None:
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.get = AsyncMock(return_value=response)  # type: ignore[assignment]
+
+    result = await client.list_app_git_branches('app-1')
+
+    assert result == expected
+    client.get.assert_awaited_once_with(endpoint='v2/apps/app-1/git-repo/branches')

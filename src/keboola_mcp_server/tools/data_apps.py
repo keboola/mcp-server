@@ -798,6 +798,13 @@ class CheckedGitRepositoryOutput(BaseModel):
     repository_empty: bool | None = Field(
         default=None, description='True when the target repository is readable but has no branch. None when not read.'
     )
+    source_repository_empty: bool | None = Field(
+        default=None,
+        description=(
+            'True when the app\'s current Keboola-managed repository has no branch: there is no code to copy. '
+            'None when the app is not on a managed repository, the target is "managed", or the read failed.'
+        ),
+    )
     branches: list[str] = Field(default_factory=list, description='The branches of the target repository.')
     hint: str | None = Field(default=None, description='What to do next.')
     message_for_user: str | None = Field(
@@ -1799,16 +1806,28 @@ async def modify_python_js_data_app(
 async def create_python_js_data_app_git_credential(
     ctx: Context,
     configuration_id: Annotated[str, Field(description='Storage configuration ID of the python-js data app.')],
+    permissions: Annotated[
+        Literal['readOnly', 'readWrite'],
+        Field(
+            description=(
+                '"readWrite" (the default) to push code. "readOnly" to only read the repository, e.g. to copy its '
+                'code elsewhere. Keboola-managed repositories only.'
+            ),
+        ),
+    ] = 'readWrite',
     project_id: ProjectIdArg = None,
 ) -> CreatedGitCredentialOutput:
     """Mints an HTTPS token for the git repo of a python-js **prod** data app.
 
     - Returns `git_clone_url` (token embedded) and the raw `secret`.
+    - To **copy** the code to another repository, pass `permissions="readOnly"`: copying needs no write access.
+      Pass `readWrite` (the default) only to push to the app's repository.
 
     - Call it after creating a prod app, or when the token you had is gone. Always pass the prod app's
       `configuration_id`: drafts use branches of the prod app's repo.
-    - Keboola-managed repo: the secret is shown only once. Each call mints another `readWrite` token; existing
-      ones stay valid.
+    - Keboola-managed repo: the secret is shown only once. Each call mints another token of the requested
+      `permissions`; existing ones stay valid. The token does not expire. It stops working when the app leaves
+      the managed repository.
     - Customer GitHub repo (organization auth): the token expires at `expires_at`, in about an hour. On a push
       that fails with 401 or 403, call this tool again and `git remote set-url origin <new git_clone_url>`.
       Never ask the user for a GitHub token.
@@ -1850,6 +1869,7 @@ async def create_python_js_data_app_git_credential(
     if repo_resp.is_managed_git_repo:
         credential_resp = await client.data_science_client.create_app_git_credential(
             data_app_id=data_app.data_app_id,
+            permissions=permissions,
         )
         if not credential_resp.secret:
             raise ValueError(
@@ -1858,6 +1878,12 @@ async def create_python_js_data_app_git_credential(
             )
         username, secret = _MANAGED_GIT_REPO_USERNAME, credential_resp.secret
         credential_id, permissions = credential_resp.id, credential_resp.permissions
+    elif permissions == 'readOnly':
+        raise ValueError(
+            f'Data app "{configuration_id}" is not on a Keboola-managed repository, and the token the platform issues '
+            'for its repository is always `readWrite`. `readOnly` is available for managed repositories only. Ask '
+            'the user for read access to that repository instead.'
+        )
     elif repo_resp.supports_access_token:
         token_resp = await _create_access_token(client, data_app)
         username, secret = token_resp.username, token_resp.token
@@ -2089,6 +2115,9 @@ async def check_data_app_git_repository(
     - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
       stop there and do not describe the later steps; with `can_change` true it is what to say before the change
       (to a managed repository, or when leaving one).
+    - With target "external" on an app in a Keboola-managed repository, `source_repository_empty` is true when that
+      repository has no branch: there is no code to copy, so do not ask the user to copy anything. The
+      `message_for_user` says what happens instead.
     - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
     - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
     """
@@ -2139,6 +2168,12 @@ async def check_data_app_git_repository(
 
     branches: list[str] = []
     repository_empty: bool | None = None
+    source_repository_empty: bool | None = None
+    if target == 'external' and configuration_id and app_is_managed is True:
+        try:
+            source_repository_empty = not await client.data_science_client.list_app_git_branches(data_app.data_app_id)
+        except Exception as e:
+            LOG.warning(f'Could not read the branches of the managed repository of app "{configuration_id}": {e}')
     if target == 'external':
         secrets = [form for value in (password, ssh_key) if value for form in (value, quote(value, safe=''))]
         try:
@@ -2183,7 +2218,12 @@ async def check_data_app_git_repository(
         if target == 'managed' and app_is_managed is False:
             message_for_user = _GIT_TO_MANAGED_NOTICE
         elif target == 'external' and app_is_managed is True:
-            message_for_user = _GIT_LEAVING_MANAGED_WARNING
+            if source_repository_empty:
+                message_for_user = _GIT_SOURCE_EMPTY_NOTICE + (
+                    _GIT_TARGET_EMPTY_NOTICE if repository_empty else _GIT_NEXT_DEPLOY_NOTICE
+                )
+            else:
+                message_for_user = _GIT_LEAVING_MANAGED_WARNING
         if message_for_user:
             hint_parts.append(
                 'Tell the user `message_for_user` before the change'
@@ -2193,6 +2233,7 @@ async def check_data_app_git_repository(
         can_change=can_change,
         blockers=blockers,
         repository_empty=repository_empty,
+        source_repository_empty=source_repository_empty,
         branches=branches,
         hint=' '.join(hint_parts),
         message_for_user=message_for_user,
@@ -2207,6 +2248,12 @@ _GIT_LEAVING_MANAGED_WARNING = (
     'The Keboola-managed repository is deleted when the app switches, and its tokens stop working at once. Copy '
     'the code to the new repository first, with all branches and tags.'
 )
+_GIT_SOURCE_EMPTY_NOTICE = (
+    'The current Keboola-managed repository has no code, so there is nothing to copy. The app runs from an older '
+    'build. The empty repository is deleted when the app switches.'
+)
+_GIT_NEXT_DEPLOY_NOTICE = ' The next deploy builds from the new repository.'
+_GIT_TARGET_EMPTY_NOTICE = ' The new repository is also empty, so the next deploy will fail until code is pushed to it.'
 _GIT_LEFT_MANAGED_CLOSING = (
     'The Keboola-managed repository is deleted and its tokens stopped working. Update every clone, remote, CI job '
     'and link that used it.'
