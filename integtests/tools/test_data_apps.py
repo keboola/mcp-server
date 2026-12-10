@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
 import logging
 import os
+import re
+import secrets
 import subprocess
 import time
 import uuid
@@ -615,6 +618,142 @@ async def test_python_js_data_app_deploy_publishes_config_only_change(
         assert second.deployment_info.has_unpublished_changes is False
         app = await keboola_client.data_science_client.get_data_app(created.data_app.data_app_id)
         assert app.production.desired_config_version == pending.config_version
+
+    finally:
+        if created is not None:
+            try:
+                await keboola_client.data_science_client.suspend_data_app(created.data_app.data_app_id)
+            except Exception as exc:
+                LOG.info(f'suspend failed for {created.data_app.data_app_id}: {exc}')
+            try:
+                await keboola_client.data_science_client.delete_data_app(created.data_app.data_app_id)
+            except Exception as exc:
+                LOG.error(f'delete failed for {created.data_app.data_app_id}: {exc}')
+
+
+@pytest.fixture
+def python_js_secret_app_py(python_js_app_py: str) -> str:
+    """The minimal python-js app, printing a hash of its secret and a new boot id at each start.
+
+    It never prints the value."""
+    return (
+        'import hashlib\n'
+        'import os\n'
+        'import uuid\n\n'
+        "_SECRET_SHA = hashlib.sha256(os.environ['MCP_INTEG_SECRET'].encode()).hexdigest()[:12]\n"
+        "print(f'secret-sha={_SECRET_SHA} boot={uuid.uuid4().hex}', flush=True)\n\n"
+    ) + python_js_app_py
+
+
+_SECRET_LOG_RE = re.compile(r'secret-sha=(?P<sha>[0-9a-f]{12}) boot=(?P<boot>[0-9a-f]{32})')
+
+
+@pytest.mark.asyncio
+async def test_python_js_data_app_custom_secret_reaches_the_app(
+    mcp_client: Client,
+    keboola_client: KeboolaClient,
+    tmp_path: Path,
+    python_js_secret_app_py: str,
+) -> None:
+    """A secret set with `secrets` is stored encrypted, reaches the app as an env var, survives an unrelated
+    update, and `{NAME: null}` removes it."""
+    secret_value = secrets.token_hex(16)
+    expected_sha = hashlib.sha256(secret_value.encode()).hexdigest()[:12]
+
+    async def stored_secrets(configuration_id: str) -> Mapping[str, Any]:
+        detail = await keboola_client.storage_client.configuration_detail(DATA_APP_COMPONENT_ID, configuration_id)
+        configuration = cast(Mapping[str, Any], detail.get('configuration') or {})
+        return ((configuration.get('parameters') or {}).get('dataApp') or {}).get('secrets') or {}
+
+    async def modify(arguments: dict[str, Any]) -> ModifiedPythonJsDataAppOutput:
+        result = await mcp_client.call_tool(name='modify_python_js_data_app', arguments=arguments)
+        assert result.structured_content is not None
+        return ModifiedPythonJsDataAppOutput.model_validate(result.structured_content)
+
+    async def logged_starts(configuration_id: str) -> list[tuple[str, str]]:
+        """(secret hash, boot id) of every app start in the current logs."""
+        detail = await mcp_client.call_tool(name='get_data_apps', arguments={'configuration_ids': [configuration_id]})
+        assert detail.structured_content is not None
+        app = GetDataAppsOutput.model_validate(detail.structured_content).data_apps[0]
+        assert isinstance(app, DataApp)
+        logs = app.deployment_info.logs if app.deployment_info is not None else []
+        return [(match['sha'], match['boot']) for line in logs if (match := _SECRET_LOG_RE.search(line))]
+
+    async def deploy_and_wait_for_new_start(
+        configuration_id: str, old_boot_ids: set[str], timeout_s: float = 300
+    ) -> set[str]:
+        """Deploys and waits for a start with the expected hash and a boot id not in `old_boot_ids`.
+
+        :return: Every boot id seen in the logs by then.
+        """
+        await mcp_client.call_tool(
+            name='deploy_data_app', arguments={'action': 'deploy', 'configuration_id': configuration_id}
+        )
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            starts = await logged_starts(configuration_id)
+            if any(sha == expected_sha and boot not in old_boot_ids for sha, boot in starts):
+                return old_boot_ids | {boot for _, boot in starts}
+            await asyncio.sleep(10)
+        pytest.fail(f'No new start with secret-sha={expected_sha} in the app logs within {timeout_s}s')
+
+    unique = uuid.uuid4().hex[:8]
+    created: ModifiedPythonJsDataAppOutput | None = None
+    try:
+        # Step 1: create with the secret; it is stored encrypted and only its name is returned.
+        created = await modify(
+            {
+                'name': f'Integration secrets {unique}',
+                'description': 'Custom secrets integration test',
+                'slug': f'int-sec-{unique}',
+                'authentication_type': 'no-auth',
+                'storage_access': False,
+                'secrets': {'MCP_INTEG_SECRET': secret_value},
+            }
+        )
+        configuration_id = created.data_app.configuration_id
+        assert created.secrets_set == ['MCP_INTEG_SECRET']
+        assert secret_value not in created.model_dump_json()
+        assert str((await stored_secrets(configuration_id))['#MCP_INTEG_SECRET']).startswith('KBC::')
+
+        # Step 2: push the app and deploy; the app sees the secret.
+        credential_result = await mcp_client.call_tool(
+            name='create_python_js_data_app_git_credential', arguments={'configuration_id': configuration_id}
+        )
+        assert credential_result.structured_content is not None
+        git_clone_url = credential_result.structured_content['git_clone_url']
+        repo_dir = tmp_path / 'repo'
+        env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+        subprocess.run(['git', 'clone', git_clone_url, str(repo_dir)], check=True, capture_output=True, env=env)
+        _git('config', 'user.email', 'mcp-integration@keboola.com', cwd=repo_dir)
+        _git('config', 'user.name', 'MCP Integration Test', cwd=repo_dir)
+        _git('checkout', '-B', 'main', cwd=repo_dir)
+        (repo_dir / 'app.py').write_text(python_js_secret_app_py)
+        _git('add', 'app.py', cwd=repo_dir)
+        _git('commit', '-m', f'Integration test commit {unique}', cwd=repo_dir)
+        subprocess.run(['git', 'push', '-u', 'origin', 'main'], cwd=repo_dir, check=True, capture_output=True, env=env)
+        seen_boot_ids = await deploy_and_wait_for_new_start(configuration_id, set())
+
+        # Step 3: an unrelated update keeps the secret; the redeployed app (a new start) still gets it.
+        updated = await modify(
+            {'name': '', 'description': '', 'configuration_id': configuration_id, 'auto_suspend_after_seconds': 1800}
+        )
+        assert updated.secrets_set is None
+        assert str((await stored_secrets(configuration_id))['#MCP_INTEG_SECRET']).startswith('KBC::')
+        seen_boot_ids |= {boot for _, boot in await logged_starts(configuration_id)}
+        await deploy_and_wait_for_new_start(configuration_id, seen_boot_ids)
+
+        # Step 4: null removes it.
+        removed = await modify(
+            {
+                'name': '',
+                'description': '',
+                'configuration_id': configuration_id,
+                'secrets': {'MCP_INTEG_SECRET': None},
+            }
+        )
+        assert removed.secrets_removed == ['MCP_INTEG_SECRET']
+        assert '#MCP_INTEG_SECRET' not in await stored_secrets(configuration_id)
 
     finally:
         if created is not None:

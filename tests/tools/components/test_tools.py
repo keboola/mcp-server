@@ -1859,7 +1859,11 @@ async def test_update_config_folder_skipped_for_extractor(
             update_config,
             {'configuration_id': 'foo', 'change_description': 'bar'},
             DATA_APP_COMPONENT_ID,
-            'Use `modify_python_js_data_app` / `modify_streamlit_data_app` / `deploy_data_app` instead.',
+            (
+                'Use `modify_python_js_data_app` / `modify_streamlit_data_app` / `deploy_data_app` instead. '
+                "To set a data app's secrets, use the `secrets` argument of `modify_python_js_data_app` / "
+                '`modify_streamlit_data_app`.'
+            ),
         ),
         (
             # A `runtime.workspace` write is an attempt to toggle Storage access, so the rejection

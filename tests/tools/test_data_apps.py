@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sys
+from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock
@@ -580,7 +581,7 @@ def test_update_existing_data_app_config():
         source_code='new-code',
         packages=['pandas'],
         authentication_type='basic-auth',
-        secrets={'FOO': 'new', 'NEW': 'y'},
+        platform_secrets={'FOO': 'new', 'NEW': 'y'},
         sql_dialect='snowflake',
     )
 
@@ -619,7 +620,7 @@ def test_update_existing_data_app_config_preserves_existing_secrets():
         source_code='new-code',
         packages=['pandas'],
         authentication_type='basic-auth',
-        secrets={'WORKSPACE_ID': 'wid-new', 'BRANCH_ID': 'branch-new', 'NEW': 'y'},
+        platform_secrets={'WORKSPACE_ID': 'wid-new', 'BRANCH_ID': 'branch-new', 'NEW': 'y'},
         sql_dialect='snowflake',
     )
 
@@ -667,7 +668,7 @@ def test_update_existing_data_app_config_keeps_previous_properties_when_undefine
         source_code='',
         packages=[],
         authentication_type='default',
-        secrets={},
+        platform_secrets={},
         sql_dialect='snowflake',
     )
 
@@ -712,7 +713,7 @@ def test_update_existing_data_app_config_normalizes_storage(
         source_code='',
         packages=[],
         authentication_type='default',
-        secrets={},
+        platform_secrets={},
         sql_dialect='snowflake',
     )
     assert ('storage' in new) is storage_key_present
@@ -735,7 +736,7 @@ def test_update_existing_data_app_config_no_authorization_key():
         source_code='',
         packages=[],
         authentication_type='default',
-        secrets={},
+        platform_secrets={},
         sql_dialect='snowflake',
     )
     assert 'authorization' not in new
@@ -787,7 +788,7 @@ def test_update_existing_data_app_config_authentication(
         source_code='',
         packages=[],
         authentication_type=authentication_type,
-        secrets={},
+        platform_secrets={},
         sql_dialect='snowflake',
         oidc=oidc,
     )
@@ -6376,3 +6377,485 @@ async def test_check_data_app_git_repository_lets_an_unexpected_error_pass(
 
     with pytest.raises(httpx.HTTPStatusError):
         await check_data_app_git_repository(ctx=mcp_context_client, target='external', repository=_ORG_REPO)
+
+
+# ===== Custom secrets of modify_python_js_data_app / modify_streamlit_data_app =====
+
+from keboola_mcp_server.clients.storage import AsyncStorageClient  # noqa: E402
+from keboola_mcp_server.tools.data_apps import _apply_custom_secrets  # noqa: E402
+
+_CIPHER = 'KBC::ProjectSecure::cipher'
+
+
+def _fake_encrypt(value: Any, **_: Any) -> Any:
+    """Encrypts like the encryption service: every plaintext `#` value becomes a cipher, the rest is kept."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                _CIPHER
+                if isinstance(key, str) and key.startswith('#') and not str(item).startswith('KBC::')
+                else _fake_encrypt(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_fake_encrypt(item) for item in value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ('stored', 'requested', 'app_type', 'expected', 'expected_set', 'expected_removed'),
+    [
+        pytest.param({}, {'API_KEY': 'v'}, 'python-js', {'#API_KEY': 'v'}, ['API_KEY'], [], id='set'),
+        pytest.param(
+            {'#API_KEY': 'KBC::old', 'KEEP': 'x', 'WORKSPACE_ID': 'w'},
+            {'API_KEY': 'new'},
+            'python-js',
+            {'KEEP': 'x', 'WORKSPACE_ID': 'w', '#API_KEY': 'new'},
+            ['API_KEY'],
+            [],
+            id='replace_keeps_others',
+        ),
+        pytest.param(
+            {'#API_KEY': 'KBC::old', 'KEEP': 'x'},
+            {'API_KEY': None},
+            'streamlit',
+            {'KEEP': 'x'},
+            [],
+            ['API_KEY'],
+            id='null_removes',
+        ),
+        pytest.param({'KEEP': 'x'}, {'GONE': None}, 'python-js', {'KEEP': 'x'}, [], ['GONE'], id='remove_missing'),
+        pytest.param({}, {'#API_KEY': 'v'}, 'streamlit', {'#API_KEY': 'v'}, ['API_KEY'], [], id='hash_key'),
+        pytest.param(
+            {'API_KEY': 'old'},
+            {'#API_KEY': 'v'},
+            'python-js',
+            {'#API_KEY': 'v'},
+            ['API_KEY'],
+            [],
+            id='replaces_a_key_without_hash',
+        ),
+        pytest.param(
+            {'#API_KEY': 'KBC::old'},
+            {'api_key': 'v'},
+            'python-js',
+            {'#api_key': 'v'},
+            ['api_key'],
+            [],
+            id='python_js_ignores_case',
+        ),
+        pytest.param(
+            {'#API_KEY': 'KBC::old'},
+            {'api_key': 'v'},
+            'streamlit',
+            {'#API_KEY': 'KBC::old', '#api_key': 'v'},
+            ['api_key'],
+            [],
+            id='streamlit_keeps_case',
+        ),
+        pytest.param(
+            {},
+            {'api_key': 'v', 'API_KEY': 'w'},
+            'streamlit',
+            {'#api_key': 'v', '#API_KEY': 'w'},
+            ['api_key', 'API_KEY'],
+            [],
+            id='streamlit_two_cases',
+        ),
+        pytest.param(
+            {},
+            {'A': 'KBC::ProjectSecure::x'},
+            'python-js',
+            {'#A': 'KBC::ProjectSecure::x'},
+            ['A'],
+            [],
+            id='cipher_passes',
+        ),
+    ],
+)
+def test_apply_custom_secrets(
+    stored: dict, requested: dict, app_type: Any, expected: dict, expected_set: list, expected_removed: list
+) -> None:
+    stored_before = copy.deepcopy(stored)
+
+    assert _apply_custom_secrets(stored, requested, app_type=app_type) == (expected, expected_set, expected_removed)
+    assert stored == stored_before
+
+
+@pytest.mark.parametrize(
+    ('requested', 'app_type', 'error_fragment'),
+    [
+        pytest.param({'1BAD': CANARY}, 'python-js', '"1BAD" is not a valid name', id='leading_digit'),
+        pytest.param({'BAD-NAME': CANARY}, 'streamlit', '"BAD-NAME" is not a valid name', id='dash'),
+        pytest.param({'#': CANARY}, 'python-js', '"#" is not a valid name', id='empty_name'),
+        pytest.param({'kbc_token': CANARY}, 'python-js', '"kbc_token" is set by the platform', id='reserved_set'),
+        pytest.param({'Branch_Id': CANARY}, 'streamlit', '"Branch_Id" is set by the platform', id='reserved_case'),
+        pytest.param({'#WORKSPACE_ID': None}, 'python-js', '"WORKSPACE_ID" is set by the platform', id='reserved_rm'),
+        pytest.param({'KBC_URL': None}, 'streamlit', '"KBC_URL" is set by the platform', id='reserved_rm_url'),
+        pytest.param({'A': ''}, 'python-js', 'use null to remove it', id='empty_value'),
+        pytest.param({'A': '[REDACTED]'}, 'streamlit', 'placeholder value', id='redacted_value'),
+        pytest.param({'A': 5}, 'python-js', '"A" must have a string value', id='not_a_string'),
+        pytest.param({'API_KEY': CANARY, '#API_KEY': CANARY}, 'streamlit', 'name the same secret', id='hash_duplicate'),
+        pytest.param({'api_key': CANARY, 'API_KEY': CANARY}, 'python-js', 'name the same secret', id='case_duplicate'),
+        pytest.param({'GOOD': CANARY, 'BAD-': CANARY}, 'python-js', '"BAD-" is not a valid name', id='one_bad_of_two'),
+    ],
+)
+def test_apply_custom_secrets_refuses_invalid_requests(requested: dict, app_type: Any, error_fragment: str) -> None:
+    stored = {'#KEEP': 'KBC::keep', 'WORKSPACE_ID': 'w'}
+
+    with pytest.raises(ValueError, match=re.escape(error_fragment)) as excinfo:
+        _apply_custom_secrets(stored, requested, app_type=app_type)
+
+    assert CANARY not in str(excinfo.value)
+    assert stored == {'#KEEP': 'KBC::keep', 'WORKSPACE_ID': 'w'}
+
+
+@pytest.mark.parametrize(
+    ('storage_access', 'secrets', 'expected_secrets'),
+    [
+        pytest.param(None, None, {'#OLD': 'KBC::old', 'WORKSPACE_ID': 'w'}, id='no_secrets_untouched'),
+        pytest.param(None, {'NEW': 'v', 'OLD': None}, {'WORKSPACE_ID': 'w', '#NEW': 'v'}, id='keeps_workspace_id'),
+        pytest.param(False, {'NEW': 'v'}, {'#OLD': 'KBC::old', '#NEW': 'v'}, id='with_storage_access_off'),
+        pytest.param(False, {'OLD': None}, None, id='last_secret_removed_drops_the_block'),
+    ],
+)
+def test_update_existing_code_data_app_config_secrets(
+    storage_access: bool | None, secrets: dict | None, expected_secrets: dict | None
+) -> None:
+    existing = {
+        'parameters': {'dataApp': {'slug': 's', 'secrets': {'#OLD': 'KBC::old', 'WORKSPACE_ID': 'w'}}},
+        'runtime': {'workspace': {'enabled': True}},
+    }
+
+    new = _update_existing_code_data_app_config(existing, storage_access=storage_access, secrets=secrets)
+
+    assert new['parameters']['dataApp'].get('secrets') == expected_secrets
+    assert existing['parameters']['dataApp']['secrets'] == {'#OLD': 'KBC::old', 'WORKSPACE_ID': 'w'}
+
+
+@dataclass
+class _SecretsUpdateMocks:
+    raw: Any
+    encrypt: Any
+
+
+@pytest.fixture
+def python_js_secrets_update(mocker, mcp_context_client: Context) -> _SecretsUpdateMocks:
+    """A python-js update whose `configuration_update` runs for real, so `_encrypt_secrets` encrypts the payload.
+
+    `raw.put` gets the Storage payload."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    raw = mocker.AsyncMock(RawKeboolaClient)
+    raw.put.return_value = {'version': 3}
+    encryption = mocker.AsyncMock()
+    encryption.encrypt = mocker.AsyncMock(side_effect=_fake_encrypt)
+    storage = AsyncStorageClient(raw_client=raw, branch_id='branch-1', encryption_client=encryption)
+    storage.project_id = mocker.AsyncMock(return_value='proj-1')  # type: ignore[method-assign]
+    keboola_client.storage_client.configuration_update = storage.configuration_update
+    app = DataApp(
+        name='Old',
+        description='old desc',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='branch-1',
+        config_version='2',
+        type='python-js',
+        configuration={
+            'parameters': {
+                'autoSuspendAfterSeconds': 900,
+                'dataApp': {'slug': 'old', 'secrets': {'#OLD': 'KBC::old', 'WORKSPACE_ID': 'w', 'KEEP': 'x'}},
+            },
+            'runtime': {'workspace': {'enabled': True}},
+        },
+        state='running',
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=app))
+    keboola_client.data_science_client = mocker.AsyncMock()
+    mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_update_metadata', mocker.AsyncMock())
+    mocker.patch('keboola_mcp_server.tools.data_apps.apply_configuration_folder', mocker.AsyncMock(return_value=None))
+    return _SecretsUpdateMocks(raw=raw, encrypt=encryption.encrypt)
+
+
+_DRAFT_LINE = (
+    'Drafts copy the prod configuration when they are created: delete and recreate a draft to give it the new secret.'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('secrets', 'storage_access', 'expected_secrets', 'expected_set', 'expected_removed', 'expected_summary'),
+    [
+        pytest.param(
+            {'API_KEY': CANARY, 'OLD': None},
+            None,
+            {'WORKSPACE_ID': 'w', 'KEEP': 'x', '#API_KEY': _CIPHER},
+            ['API_KEY'],
+            ['OLD'],
+            f'Secrets set: API_KEY; removed: OLD. Redeploy with deploy_data_app to apply. {_DRAFT_LINE}',
+            id='set_and_remove',
+        ),
+        pytest.param(
+            {'#API_KEY': CANARY},
+            False,
+            {'#OLD': 'KBC::old', 'KEEP': 'x', '#API_KEY': _CIPHER},
+            ['API_KEY'],
+            [],
+            f'Secrets set: API_KEY. Redeploy with deploy_data_app to apply. {_DRAFT_LINE}',
+            id='with_storage_access_off',
+        ),
+        pytest.param(
+            {'OLD': None},
+            None,
+            {'WORKSPACE_ID': 'w', 'KEEP': 'x'},
+            [],
+            ['OLD'],
+            f'Secrets removed: OLD. Redeploy with deploy_data_app to apply. {_DRAFT_LINE}',
+            id='remove_only',
+        ),
+        pytest.param(
+            None, None, {'#OLD': 'KBC::old', 'WORKSPACE_ID': 'w', 'KEEP': 'x'}, None, None, None, id='no_secrets'
+        ),
+    ],
+)
+async def test_modify_python_js_data_app_update_secrets(
+    mcp_context_client: Context,
+    python_js_secrets_update: _SecretsUpdateMocks,
+    secrets: dict | None,
+    storage_access: bool | None,
+    expected_secrets: dict,
+    expected_set: list | None,
+    expected_removed: list | None,
+    expected_summary: str | None,
+) -> None:
+    result = await modify_python_js_data_app(
+        ctx=mcp_context_client,
+        name='',
+        description='',
+        configuration_id='cfg-1',
+        secrets=secrets,
+        storage_access=storage_access,
+    )
+
+    payload = python_js_secrets_update.raw.put.await_args.kwargs['data']
+    assert payload['configuration']['parameters']['dataApp']['secrets'] == expected_secrets
+    assert CANARY not in json.dumps(payload)
+    assert (result.secrets_set, result.secrets_removed) == (expected_set, expected_removed)
+    summary_lines = (result.change_summary or '').splitlines()
+    if expected_summary is None:
+        assert not any('Secrets' in line for line in summary_lines)
+    else:
+        assert expected_summary in summary_lines
+    assert CANARY not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_modify_python_js_data_app_update_invalid_secrets_change_nothing(
+    mcp_context_client: Context, python_js_secrets_update: _SecretsUpdateMocks
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+
+    with pytest.raises(ToolError, match='is set by the platform'):
+        await modify_python_js_data_app(
+            ctx=mcp_context_client,
+            name='',
+            description='',
+            configuration_id='cfg-1',
+            branch='feature',
+            secrets={'GOOD': 'v', 'WORKSPACE_ID': 'w2'},
+        )
+
+    keboola_client.data_science_client.change_app_git_repository.assert_not_awaited()
+    python_js_secrets_update.raw.put.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('secrets', 'encrypt_works', 'expected_error'),
+    [
+        pytest.param({'API_KEY': CANARY, 'GONE': None}, True, None, id='encrypted'),
+        pytest.param({'API_KEY': CANARY}, False, 'Encrypting the secrets #API_KEY failed', id='encryption_fails'),
+        pytest.param(None, True, None, id='no_secrets'),
+    ],
+)
+async def test_modify_python_js_data_app_create_encrypts_secrets_before_the_create_call(
+    mocker,
+    mcp_context_client: Context,
+    secrets: dict | None,
+    encrypt_works: bool,
+    expected_error: str | None,
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+    calls: list[str] = []
+
+    async def encrypt(value: Any, **kwargs: Any) -> Any:
+        calls.append('encrypt')
+        assert kwargs == {'component_id': DATA_APP_COMPONENT_ID, 'project_id': 'proj-1'}
+        return _fake_encrypt(value) if encrypt_works else value
+
+    async def create_data_app(**_: Any) -> DataAppResponse:
+        calls.append('create')
+        return _make_python_js_data_app_response()
+
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=encrypt)
+    keboola_client.data_science_client = mocker.AsyncMock()
+    keboola_client.data_science_client.create_data_app = mocker.AsyncMock(side_effect=create_data_app)
+    keboola_client.data_science_client.get_app_git_repo = mocker.AsyncMock(
+        return_value=AppGitRepoResponse(
+            ssh_url='git@r:o/a.git', https_url='https://r/o/a.git', is_managed_git_repo=True
+        )
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_creation_metadata', mocker.AsyncMock())
+    mocker.patch('keboola_mcp_server.tools.data_apps.apply_configuration_folder', mocker.AsyncMock(return_value=None))
+
+    call = modify_python_js_data_app(ctx=mcp_context_client, name='My App', description='desc', secrets=secrets)
+    if expected_error:
+        with pytest.raises(ToolError, match=expected_error) as excinfo:
+            await call
+        assert CANARY not in str(excinfo.value)
+        assert calls == ['encrypt']
+        return
+    result = await call
+
+    assert calls == (['encrypt', 'create'] if secrets else ['create'])
+    sent = keboola_client.data_science_client.create_data_app.await_args.kwargs['configuration'].model_dump(
+        by_alias=True, exclude_none=True
+    )
+    assert sent['parameters']['dataApp'].get('secrets') == ({'#API_KEY': _CIPHER} if secrets else None)
+    assert result.secrets_set == (['API_KEY'] if secrets else None)
+    assert result.secrets_removed == (['GONE'] if secrets else None)
+    assert (_DRAFT_LINE in (result.change_summary or '')) is bool(secrets)
+
+
+@pytest.mark.asyncio
+async def test_modify_streamlit_data_app_secrets_only_update(
+    mocker, mcp_context_client: Context, streamlit_client: KeboolaClient
+) -> None:
+    """The user's secret replaces a stored key, which the add-if-missing merge of the platform pair never does."""
+    streamlit_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=_fake_encrypt)
+    existing = DataApp(
+        name='Stored Name',
+        description='stored desc',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='default',
+        config_version='2',
+        type='streamlit',
+        configuration={
+            'parameters': {
+                'dataApp': {
+                    'slug': 'stored-slug',
+                    'secrets': {'#API_KEY': 'KBC::old', 'WORKSPACE_ID': 'w-old', 'KEEP': 'x'},
+                },
+                'script': ['stored script'],
+                'packages': ['httpx', 'numpy', 'pandas'],
+            },
+            'authorization': _build_authorization('basic-auth'),
+        },
+        state='running',
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', mocker.AsyncMock(return_value=existing))
+    streamlit_client.storage_client.configuration_update = mocker.AsyncMock(return_value={'version': 3})
+
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='',
+        description='',
+        source_code='',
+        packages=[],
+        authentication_type='default',
+        configuration_id='cfg-1',
+        secrets={'API_KEY': CANARY, 'NEW': CANARY},
+    )
+
+    update = streamlit_client.storage_client.configuration_update.await_args.kwargs
+    parameters = update['configuration']['parameters']
+    assert parameters['dataApp']['secrets'] == {
+        'WORKSPACE_ID': 'w-old',
+        'KEEP': 'x',
+        'BRANCH_ID': 'default',
+        '#API_KEY': _CIPHER,
+        '#NEW': _CIPHER,
+    }
+    assert parameters['dataApp']['slug'] == 'stored-slug'
+    assert parameters['script'] == ['stored script']
+    assert parameters['packages'] == ['httpx', 'numpy', 'pandas']
+    assert (update['updated_name'], update['updated_description']) == ('Stored Name', 'stored desc')
+    assert (result.secrets_set, result.secrets_removed) == (['API_KEY', 'NEW'], [])
+    assert result.change_summary == 'Secrets set: API_KEY, NEW. Redeploy with deploy_data_app to apply.'
+    assert CANARY not in json.dumps(update) + result.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('encrypt', 'expected_error'),
+    [
+        pytest.param(_fake_encrypt, None, id='encrypted'),
+        pytest.param(lambda value, **_: value, 'Encrypting the secrets #API_KEY failed', id='encryption_fails'),
+    ],
+)
+async def test_modify_streamlit_data_app_create_with_secrets(
+    mocker, mcp_context_client: Context, streamlit_client: KeboolaClient, encrypt: Any, expected_error: str | None
+) -> None:
+    streamlit_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=encrypt)
+    streamlit_client.data_science_client = mocker.AsyncMock()
+    streamlit_client.data_science_client.create_data_app = mocker.AsyncMock(
+        return_value=_make_data_app_response(data_app_id='app-1', config_id='cfg-1')
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._config_version_or_blank', mocker.AsyncMock(return_value='1'))
+
+    call = modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code='print(1)',
+        packages=[],
+        authentication_type='basic-auth',
+        secrets={'API_KEY': CANARY},
+    )
+    if expected_error:
+        with pytest.raises(ToolError, match=expected_error):
+            await call
+        streamlit_client.data_science_client.create_data_app.assert_not_awaited()
+        return
+    result = await call
+
+    sent = streamlit_client.data_science_client.create_data_app.await_args.kwargs['configuration']
+    assert sent.parameters.data_app.secrets == {'WORKSPACE_ID': '1', 'BRANCH_ID': 'default', '#API_KEY': _CIPHER}
+    assert (result.secrets_set, result.secrets_removed) == (['API_KEY'], [])
+    assert 'Secrets set: API_KEY. Redeploy with deploy_data_app to apply.' in (result.change_summary or '')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fails', [False, True], ids=['success', 'failure'])
+async def test_modify_python_js_data_app_secrets_never_leak(
+    mcp_context_client: Context, python_js_secrets_update: _SecretsUpdateMocks, caplog, fails: bool
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    caplog.set_level(logging.DEBUG)
+    if fails:
+        python_js_secrets_update.encrypt.side_effect = RuntimeError('The encryption service is not available.')
+
+    call = modify_python_js_data_app(
+        ctx=mcp_context_client, name='', description='', configuration_id='cfg-1', secrets={'API_KEY': CANARY}
+    )
+    if fails:
+        with pytest.raises(ToolError) as excinfo:
+            await call
+        output = str(excinfo.value)
+        python_js_secrets_update.raw.put.assert_not_awaited()
+    else:
+        output = (await call).model_dump_json()
+
+    assert CANARY not in output
+    event = keboola_client.storage_client.trigger_event.await_args.kwargs
+    assert event['event_type'] == ('error' if fails else 'success')
+    assert CANARY not in event['message']
+    assert CANARY not in json.dumps(event['params'])
+    assert CANARY not in formatted_logs(caplog)

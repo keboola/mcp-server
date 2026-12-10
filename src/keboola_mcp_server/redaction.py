@@ -21,7 +21,7 @@ _MAX_DECODE_DEPTH = 3
 
 # Tool arguments whose value is a secret although nothing in it shows that. A new tool argument that takes a
 # plain secret must be listed here, or it reaches Storage events and logs in clear.
-_SECRET_ARGUMENTS = frozenset({'password', 'ssh_key'})
+_SECRET_ARGUMENTS = frozenset({'password', 'ssh_key', 'secrets'})
 # Keys of path-based update operations (e.g. `update_config`'s `parameter_updates`) that carry the value
 # written to the `path`.
 _PATH_UPDATE_VALUE_KEYS = frozenset({'value', 'search_for', 'replace_with'})
