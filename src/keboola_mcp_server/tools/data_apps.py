@@ -802,7 +802,8 @@ class CheckedGitRepositoryOutput(BaseModel):
         default=None,
         description=(
             'True when the app\'s current Keboola-managed repository has no branch: there is no code to copy. '
-            'None when the app is not on a managed repository, the target is "managed", or the read failed.'
+            'None when not read: the target is "managed", there is no `configuration_id`, the app is not on a '
+            'managed repository (or that is unknown), or the read failed.'
         ),
     )
     branches: list[str] = Field(default_factory=list, description='The branches of the target repository.')
@@ -1811,7 +1812,7 @@ async def create_python_js_data_app_git_credential(
         Field(
             description=(
                 '"readWrite" (the default) to push code. "readOnly" to only read the repository, e.g. to copy its '
-                'code elsewhere. Keboola-managed repositories only.'
+                'code elsewhere.'
             ),
         ),
     ] = 'readWrite',
@@ -1878,16 +1879,10 @@ async def create_python_js_data_app_git_credential(
             )
         username, secret = _MANAGED_GIT_REPO_USERNAME, credential_resp.secret
         credential_id, permissions = credential_resp.id, credential_resp.permissions
-    elif permissions == 'readOnly':
-        raise ValueError(
-            f'Data app "{configuration_id}" is not on a Keboola-managed repository, and the token the platform issues '
-            'for its repository is always `readWrite`. `readOnly` is available for managed repositories only. Ask '
-            'the user for read access to that repository instead.'
-        )
     elif repo_resp.supports_access_token:
-        token_resp = await _create_access_token(client, data_app)
+        token_resp = await _create_access_token(client, data_app, permissions)
         username, secret = token_resp.username, token_resp.token
-        credential_id, permissions, expires_at = None, 'readWrite', token_resp.expires_at
+        credential_id, expires_at = None, token_resp.expires_at
     elif _uses_organization_git_auth(data_app.configuration):
         raise ValueError(
             f'Data app "{configuration_id}" uses the organization\'s GitHub connection, but this Keboola stack cannot '
@@ -2110,8 +2105,9 @@ async def check_data_app_git_repository(
       read), a user who is not a project
       admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
       host without a GitHub App, a repository that cannot be read, a missing branch.
-    - An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
-      checked when you call `change_data_app_git_repository`.
+    - An empty target repository is not a blocker when there is code to copy: it is the normal state before the
+      copy. The branch is then checked when you call `change_data_app_git_repository`. It is a blocker when the
+      app's own managed repository is empty too: the change is refused until the target has a branch.
     - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
       stop there and do not describe the later steps; with `can_change` true it is what to say before the change
       (to a managed repository, or when leaving one).
@@ -2189,7 +2185,21 @@ async def check_data_app_git_repository(
             blockers.append(blocker)
         else:
             repository_empty = not branches
-            if repository_empty:
+            if repository_empty and source_repository_empty:
+                blockers.append(
+                    GitChangeBlocker(
+                        reason='branchNotFound',
+                        message=(
+                            'The current Keboola-managed repository has no code on any branch, and the new repository '
+                            'has no branch either. The switch is refused until the new repository has a branch.'
+                        ),
+                        fix=(
+                            'Push a first commit to a branch of the new repository (there is no code to copy, so any '
+                            'initial commit will do), then check again.'
+                        ),
+                    )
+                )
+            elif repository_empty:
                 hint_parts.append(
                     'The repository is readable and empty. The branch is checked when you call '
                     '`change_data_app_git_repository`, after the code is copied.'
@@ -2219,9 +2229,7 @@ async def check_data_app_git_repository(
             message_for_user = _GIT_TO_MANAGED_NOTICE
         elif target == 'external' and app_is_managed is True:
             if source_repository_empty:
-                message_for_user = _GIT_SOURCE_EMPTY_NOTICE + (
-                    _GIT_TARGET_EMPTY_NOTICE if repository_empty else _GIT_NEXT_DEPLOY_NOTICE
-                )
+                message_for_user = _GIT_SOURCE_EMPTY_NOTICE
             else:
                 message_for_user = _GIT_LEAVING_MANAGED_WARNING
         if message_for_user:
@@ -2249,11 +2257,10 @@ _GIT_LEAVING_MANAGED_WARNING = (
     'the code to the new repository first, with all branches and tags.'
 )
 _GIT_SOURCE_EMPTY_NOTICE = (
-    'The current Keboola-managed repository has no code, so there is nothing to copy. The app runs from an older '
-    'build. The empty repository is deleted when the app switches.'
+    'The current Keboola-managed repository has no code on any branch, so there is nothing to copy. The app keeps '
+    'its current deployment, if any. The empty repository is deleted when the app switches. After the switch, the '
+    'next deploy builds from the new repository.'
 )
-_GIT_NEXT_DEPLOY_NOTICE = ' The next deploy builds from the new repository.'
-_GIT_TARGET_EMPTY_NOTICE = ' The new repository is also empty, so the next deploy will fail until code is pushed to it.'
 _GIT_LEFT_MANAGED_CLOSING = (
     'The Keboola-managed repository is deleted and its tokens stopped working. Update every clone, remote, CI job '
     'and link that used it.'
@@ -2493,15 +2500,19 @@ async def _git_change_conflict_message(client: KeboolaClient, data_app: DataApp,
     )
 
 
-async def _create_access_token(client: KeboolaClient, data_app: DataApp) -> AppGitAccessTokenResponse:
-    """A `readWrite` token for an app cloned through the organization's GitHub connection.
+async def _create_access_token(
+    client: KeboolaClient, data_app: DataApp, permissions: str = 'readWrite'
+) -> AppGitAccessTokenResponse:
+    """A token with the given permissions for an app cloned through the organization's GitHub connection.
 
     - 400 about unapproved permissions: the GitHub organization owner must approve the GitHub App's write access.
     - 400 otherwise: the caller cannot push (read-only role) or the organization connection is broken.
     - 502/503: the stack cannot issue write tokens, or GitHub did not confirm write access.
     """
     try:
-        return await client.data_science_client.create_app_git_access_token(data_app.data_app_id)
+        return await client.data_science_client.create_app_git_access_token(
+            data_app.data_app_id, permissions=permissions
+        )
     except httpx.HTTPStatusError as e:
         api_error = _api_error_text(e.response)
         status = e.response.status_code

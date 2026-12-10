@@ -788,16 +788,19 @@ class DataScienceClient(KeboolaServiceClient):
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/credentials', data=data)
         return CreatedGitCredentialResponse.model_validate(response)
 
-    async def create_app_git_access_token(self, data_app_id: str) -> AppGitAccessTokenResponse:
+    async def create_app_git_access_token(
+        self, data_app_id: str, *, permissions: str = 'readWrite'
+    ) -> AppGitAccessTokenResponse:
         """
-        Issue a short-lived `readWrite` HTTP token for the repository of an app cloned through the organization's
+        Issue a short-lived HTTP token for the repository of an app cloned through the organization's
         GitHub connection (`supports_access_token` in `get_app_git_repo`).
 
         :param data_app_id: The ID of the data app
+        :param permissions: 'readWrite' (default) or 'readOnly'.
         :return: The token with its username and expiry.
         """
         response = await self.post(
-            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': 'readWrite'}
+            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': permissions}
         )
         return AppGitAccessTokenResponse.model_validate(response)
 

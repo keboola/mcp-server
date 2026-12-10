@@ -5151,23 +5151,28 @@ async def test_create_python_js_data_app_git_credential_on_organization_repo(
     assert result.secret == 'ghs_a/b'
     assert result.credential_id is None
     assert result.expires_at == '2026-11-12T12:00:00Z'
-    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1')
+    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1', permissions='readWrite')
     ds_client.create_app_git_credential.assert_not_called()
 
 
+@pytest.mark.parametrize('permissions', ['readOnly', 'readWrite'])
 @pytest.mark.asyncio
-async def test_create_python_js_data_app_git_credential_refuses_read_only_on_organization_repo(
-    mocker, mcp_context_client: Context
+async def test_create_python_js_data_app_git_credential_passes_the_permissions_to_the_organization_token(
+    mocker, mcp_context_client: Context, permissions: str
 ) -> None:
-    """The organization token is always readWrite, so a readOnly request must not be answered with one."""
     ds_client = _mock_customer_repo(mocker, mcp_context_client)
-
-    with pytest.raises(ValueError, match='readOnly'):
-        await create_python_js_data_app_git_credential(
-            ctx=mcp_context_client, configuration_id='cfg-org-1', permissions='readOnly'
+    ds_client.create_app_git_access_token = mocker.AsyncMock(
+        return_value=AppGitAccessTokenResponse(
+            username='x-access-token', token='ghs_a', expires_at='2026-11-12T12:00:00Z'
         )
+    )
 
-    ds_client.create_app_git_access_token.assert_not_called()
+    result = await create_python_js_data_app_git_credential(
+        ctx=mcp_context_client, configuration_id='cfg-org-1', permissions=permissions
+    )
+
+    assert result.permissions == permissions
+    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1', permissions=permissions)
 
 
 @pytest.mark.asyncio
@@ -6259,33 +6264,43 @@ async def test_check_data_app_git_repository_blocked_result_carries_only_the_blo
 
 
 @pytest.mark.parametrize(
-    ('source_branches', 'target_branches', 'expected_empty', 'expected', 'absent'),
+    ('source_branches', 'target_branches', 'expected_empty', 'can_change', 'expected', 'absent'),
     [
         pytest.param(
             [],
             ['main'],
             True,
-            ['has no code', 'nothing to copy', 'older build', 'next deploy builds from the new repository'],
-            ['will fail', 'Copy the code'],
+            True,
+            [
+                'no code on any branch',
+                'nothing to copy',
+                'current deployment, if any',
+                'next deploy builds from the new',
+            ],
+            ['older build', 'Copy the code'],
             id='source_empty',
         ),
         pytest.param(
             [],
             [],
             True,
-            [
-                'has no code',
-                'older build',
-                'new repository is also empty',
-                'next deploy will fail until code is pushed',
-            ],
-            ['Copy the code'],
+            False,
+            ['no code on any branch', 'no branch either', 'Push a first commit', 'Nothing has changed'],
+            ['next deploy will fail', 'Copy the code'],
             id='both_empty',
         ),
         pytest.param(
-            ['main'], [], False, ['Copy the code', 'tokens stop working at once'], ['has no code'], id='source_has_code'
+            ['main'],
+            [],
+            False,
+            True,
+            ['Copy the code', 'tokens stop working at once'],
+            ['no code'],
+            id='source_has_code',
         ),
-        pytest.param(RuntimeError('boom'), ['main'], None, ['Copy the code'], ['has no code'], id='source_unreadable'),
+        pytest.param(
+            RuntimeError('boom'), ['main'], None, True, ['Copy the code'], ['no code'], id='source_unreadable'
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -6295,6 +6310,7 @@ async def test_check_data_app_git_repository_reports_an_empty_managed_source(
     source_branches,
     target_branches: list[str],
     expected_empty: bool | None,
+    can_change: bool,
     expected: list[str],
     absent: list[str],
 ) -> None:
@@ -6308,13 +6324,45 @@ async def test_check_data_app_git_repository_reports_an_empty_managed_source(
         ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
     )
 
-    assert result.can_change is True
+    assert result.can_change is can_change
     assert result.source_repository_empty is expected_empty
     for part in expected:
         assert part in (result.message_for_user or '')
     for part in absent:
         assert part not in (result.message_for_user or '')
+    if source_branches == [] and target_branches == []:
+        assert _reasons(result) == ['branchNotFound']
+        assert 'after the code is copied' not in (result.hint or '')
     git_check_setup.list_app_git_branches.assert_awaited_once_with('app-1')
+
+
+@pytest.mark.parametrize(
+    ('app_is_managed', 'with_configuration_id'),
+    [
+        pytest.param(False, True, id='source_not_managed'),
+        pytest.param(None, True, id='managed_unknown'),
+        pytest.param(True, False, id='no_configuration_id'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_reads_the_source_only_for_a_known_managed_app(
+    git_check_setup, mocker, mcp_context_client: Context, app_is_managed: bool | None, with_configuration_id: bool
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=app_is_managed)),
+    )
+    git_check_setup.list_app_git_branches.return_value = []
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client,
+        target='external',
+        repository=_ORG_REPO,
+        configuration_id='cfg-1' if with_configuration_id else None,
+    )
+
+    assert result.source_repository_empty is None
+    git_check_setup.list_app_git_branches.assert_not_called()
 
 
 @pytest.mark.asyncio

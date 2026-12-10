@@ -2379,8 +2379,9 @@ Checks, without changing anything, whether `change_data_app_git_repository` woul
   read), a user who is not a project
   admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
   host without a GitHub App, a repository that cannot be read, a missing branch.
-- An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
-  checked when you call `change_data_app_git_repository`.
+- An empty target repository is not a blocker when there is code to copy: it is the normal state before the
+  copy. The branch is then checked when you call `change_data_app_git_repository`. It is a blocker when the
+  app's own managed repository is empty too: the change is refused until the target has a branch.
 - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
   stop there and do not describe the later steps; with `can_change` true it is what to say before the change
   (to a managed repository, or when leaving one).
@@ -2604,7 +2605,7 @@ Mints an HTTPS token for the git repo of a python-js **prod** data app.
     },
     "permissions": {
       "default": "readWrite",
-      "description": "\"readWrite\" (the default) to push code. \"readOnly\" to only read the repository, e.g. to copy its code elsewhere. Keboola-managed repositories only.",
+      "description": "\"readWrite\" (the default) to push code. \"readOnly\" to only read the repository, e.g. to copy its code elsewhere.",
       "enum": [
         "readOnly",
         "readWrite"
