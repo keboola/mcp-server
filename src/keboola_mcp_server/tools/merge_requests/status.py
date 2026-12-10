@@ -290,8 +290,18 @@ def build_next_step(
             return f'You already approved; wait for the other reviewers ({names}).'
         if viewer.is_creator is True:  # 8
             return f'Waiting for approval from {names}; you cannot approve your own merge request.'
-        if session.can_write:  # 9
+        # 9: only the review actions the backend allows this caller (allowedActions reflects the project role)
+        can_approve = session.can_write and 'approve' in allowed_actions
+        can_request_changes = session.can_write and 'request_changes' in allowed_actions
+        if can_approve and can_request_changes:
             return 'Approve it (approve_merge_request) or request changes (request_merge_request_changes).'
+        if can_approve:
+            return 'Approve it (approve_merge_request).'
+        if can_request_changes:
+            return (
+                "Waiting for a reviewer's approval; you cannot approve it, but you can request changes "
+                '(request_merge_request_changes).'
+            )
         return "Waiting for a reviewer's approval."  # 10
     if 'review_not_requested' in merge_blockers:  # 10a: the project requires approvals and none was requested
         rejected = ''
@@ -315,9 +325,14 @@ def build_next_step(
     if last_refusal == 'not_ready' and 'merge_in_progress' not in merge_blockers:  # 11
         backend = f' Backend: {refusal_message}' if refusal_message else ''
         if state == 'development':
+            if session.can_write and 'request_review' in allowed_actions:
+                return (
+                    'This project requires approvals before a merge; request a review (request_merge_request_review).'
+                    + backend
+                )
             return (
-                'This project requires approvals before a merge; request a review (request_merge_request_review).'
-                + backend
+                'This project requires approvals before a merge; ask the author or a project admin to request a '
+                'review.' + backend
             )
         return (
             'The merge was refused as not ready (a merge lock is held or another merge request is being processed); '

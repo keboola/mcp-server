@@ -263,9 +263,48 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
         ),
         pytest.param(
             9,
-            {'state': 'in_review', 'derived_state': 'in_review', 'merge_blockers': ['approvals']},
-            'Approve it (approve_merge_request) or request changes',
-            id='9_reviewer_can_write',
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals'],
+                'allowed_actions': ['approve', 'request_changes', 'update'],
+            },
+            'Approve it (approve_merge_request) or request changes (request_merge_request_changes).',
+            id='9_reviewer_may_approve_and_request_changes',
+        ),
+        pytest.param(
+            9,
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals'],
+                'allowed_actions': ['approve', 'update'],
+            },
+            'Approve it (approve_merge_request).',
+            id='9_reviewer_may_only_approve',
+        ),
+        pytest.param(
+            9,
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals'],
+                'allowed_actions': ['request_changes', 'update'],
+            },
+            "Waiting for a reviewer's approval; you cannot approve it, but you can request changes "
+            '(request_merge_request_changes).',
+            id='9_writer_may_only_request_changes',
+        ),
+        pytest.param(
+            10,
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals'],
+                'allowed_actions': ['update'],
+            },
+            "Waiting for a reviewer's approval.",
+            id='10_writer_without_review_actions_waits',
         ),
         pytest.param(
             10,
@@ -333,6 +372,17 @@ def test_derive_viewer(mr: dict[str, Any], admin_id: Any, expected: Viewer) -> N
             {'last_refusal': 'not_ready', 'refusal_message': 'Cannot merge, branch is in "development" state.'},
             'request a review (request_merge_request_review). Backend: Cannot merge',
             id='11_not_ready_in_development_means_request_review',
+        ),
+        pytest.param(
+            11,
+            {
+                'last_refusal': 'not_ready',
+                'refusal_message': 'Cannot merge.',
+                'allowed_actions': ['merge', 'update'],
+            },
+            'This project requires approvals before a merge; ask the author or a project admin to request a review. '
+            'Backend: Cannot merge.',
+            id='11_not_ready_in_development_without_request_review',
         ),
         pytest.param(
             11,
@@ -500,6 +550,7 @@ def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: s
                 'state': 'in_review',
                 'derived_state': 'in_review',
                 'merge_blockers': ['approvals', 'merge_in_progress'],
+                'allowed_actions': ['approve', 'request_changes', 'update', 'resolve_conflicts'],
             },
             'Approve it',
             'approvals win over waiting for another merge',
@@ -529,6 +580,7 @@ def test_next_step_rows(row: float, kwargs: dict[str, Any], expected_fragment: s
                 'derived_state': 'in_review',
                 'merge_blockers': ['approvals'],
                 'viewer': Viewer(is_creator=None, has_approved=None),
+                'allowed_actions': ['approve', 'request_changes', 'update', 'resolve_conflicts'],
             },
             'Approve it',
             'rows 7/8 fire only on True, not on None',
@@ -688,3 +740,29 @@ def test_build_status_names_and_reason() -> None:
     assert status.viewer == Viewer(is_creator=True, has_approved=False)
     assert 'fix the join' in status.next_step
     assert request_changes_reason(_mr()) is None
+
+
+@pytest.mark.parametrize(
+    ('extra', 'expected'),
+    [
+        pytest.param(
+            {},
+            'Approve it (approve_merge_request) or request changes (request_merge_request_changes).',
+            id='no_server_actions_falls_back_to_the_state_table',
+        ),
+        pytest.param(
+            {'allowedActions': ['request_changes', 'update']},
+            "Waiting for a reviewer's approval; you cannot approve it, but you can request changes "
+            '(request_merge_request_changes).',
+            id='server_actions_win',
+        ),
+    ],
+)
+def test_build_status_row_9_follows_the_server_allowed_actions(extra: dict[str, Any], expected: str) -> None:
+    """Server-first: the backend's `allowedActions` (per caller, role included) decide row 9; without them the local
+    state table keeps today's text."""
+    mr = _mr('in_review', reviewers=[{'id': 20, 'name': 'Bob', 'status': 'requested'}], **extra)
+
+    status = build_status(mr, conflicts=[], admin_id=99, session=ON_BRANCH_WRITER, branch_from_name='reporting')
+
+    assert status.next_step == expected
