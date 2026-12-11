@@ -24,7 +24,7 @@ dependencies = [
     "pydantic ~= 2.14.0",
     # Since 30.34.0 the Snowflake tokenizer reads stage paths as one STAGE_PATH token, which breaks quoted
     # stage names and bypasses _check_stage_paths; lift the cap when tools/sql.py handles that token.
-    "sqlglot >= 30.18, < 30.34",
+    "sqlglot>=30.18,<30.36",
     "toon-format ~= 1.1",
     "pyyaml ~= 6.0",
 ]
