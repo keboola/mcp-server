@@ -34,8 +34,8 @@ from keboola_mcp_server.mcp import toon_serializer_compact
 from keboola_mcp_server.tools.data_apps import (
     _APP_RUN_LOG_LINES,
     _APP_RUN_MESSAGE_LIMIT,
+    _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
     _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
-    _STORAGE_QUERY_DATA_FUNCTION_CODE,
     MAX_DNS_LABEL_LENGTH,
     AppRunInfo,
     ChangedGitRepositoryOutput,
@@ -59,6 +59,7 @@ from keboola_mcp_server.tools.data_apps import (
     _resolve_app_image,
     _update_existing_data_app_config,
     _uses_basic_authentication,
+    _uses_deprecated_query_endpoint,
     change_data_app_git_repository,
     check_data_app_git_repository,
     create_python_js_data_app_draft,
@@ -328,7 +329,7 @@ def test_is_authorized_behavior():
 @pytest.mark.parametrize(
     ('query_code', 'backend', 'source_template', 'expected_template'),
     [
-        (_STORAGE_QUERY_DATA_FUNCTION_CODE, 'bigquery', 'prelude{code}postlude', 'prelude{code}postlude'),
+        (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, 'bigquery', 'prelude{code}postlude', 'prelude{code}postlude'),
         # a placeholder sent on top of the already injected code must not be saved as a literal
         (
             _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
@@ -338,7 +339,7 @@ def test_is_authorized_behavior():
         ),
         # the injected code moves to the placeholder so query_data is defined before its first use
         (
-            _STORAGE_QUERY_DATA_FUNCTION_CODE,
+            _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
             'bigquery',
             '{{QUERY_DATA_FUNCTION}}\ndf = query_data("SELECT 1")\n{code}',
             '{code}\ndf = query_data("SELECT 1")\n',
@@ -363,7 +364,7 @@ def test_inject_query_to_source_code_with_markers():
         "print('hello')\n"
     )
     backend = 'bigquery'
-    query_code = _STORAGE_QUERY_DATA_FUNCTION_CODE
+    query_code = _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
     result = _inject_query_to_source_code(src, backend)
 
     assert result.startswith('import pandas as pd')
@@ -804,9 +805,69 @@ def test_update_existing_data_app_config_authentication(
         assert new['authorization'] == existing['authorization']
 
 
+def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
+    source_code = f'import pandas as pd\n\n{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\ndf = query_data("SELECT 1")\n'
+    result = _inject_query_to_source_code(source_code, 'bigquery')
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE not in result
+    assert result.endswith('df = query_data("SELECT 1")\n')
+
+
+@pytest.mark.parametrize(
+    ('configuration', 'expected'),
+    [
+        ({'parameters': {'script': [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE, 'import streamlit']}}, True),
+        (
+            # the customer added retries and changed the URL building, the marker block and the path remain
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            'def query_data(q):\n'
+                            '    for _ in range(5):\n'
+                            "        url = f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+                            '# ### END_OF_INJECTED_CODE ####\n'
+                        )
+                    ]
+                }
+            },
+            True,
+        ),
+        ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, False),
+        # the path outside of the marker block is the app's own code
+        (
+            {
+                'parameters': {
+                    'script': [
+                        f'{_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE}\nrequests.post(f"{{u}}/workspaces/{{w}}/query")'
+                    ]
+                }
+            },
+            False,
+        ),
+        ({'parameters': {'script': []}}, False),
+        ({'parameters': {}}, False),
+        ({}, False),
+    ],
+    ids=[
+        'legacy',
+        'legacy-edited',
+        'query-service',
+        'path-outside-block',
+        'empty-script',
+        'no-script',
+        'no-parameters',
+    ],
+)
+def test_uses_deprecated_query_endpoint(configuration: dict, expected: bool):
+    assert _uses_deprecated_query_endpoint(configuration) is expected
+
+
 def test_get_query_function_code_selects_snippets():
     assert _get_query_function_code('snowflake') == _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
-    assert _get_query_function_code('bigquery') == _STORAGE_QUERY_DATA_FUNCTION_CODE
+    assert _get_query_function_code('bigquery') == _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
     with pytest.raises(ValueError, match='Unsupported SQL dialect'):
         _get_query_function_code('UNKNOWN')
 
