@@ -2913,6 +2913,8 @@ Creates or updates a python-js data app.
 - **Slug**: the slug is the app URL. A never-deployed app's slug follows its name; a deployed app keeps
   it unless you pass `slug` (with the user's approval). The new URL applies on the next deploy and the old
   one stops working; tell the user. An OIDC app's slug never follows its name; a legacy draft's never changes.
+- **Secrets** (`secrets`): set on the prod app (`configuration_id` of prod). New drafts copy it; an
+  existing draft must be deleted and recreated; prod gets it on `deploy_data_app`. Values are never returned.
 
 
 **Input JSON Schema**:
@@ -3119,6 +3121,28 @@ Creates or updates a python-js data app.
       "default": null,
       "description": "Folder name to organize this data app in the Keboola UI. Pass an empty string to remove an existing folder assignment. Existing folder names are returned in the response change_summary when no folder is provided and there are 20 or more data apps in the project. If there are 20 or more data apps, you should assign one of the existing folders or create a new one that clearly reflects the data app purpose."
     },
+    "secrets": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Custom secrets exposed to the app as environment variables: `{NAME: value}` sets or replaces, `{NAME: null}` removes, other stored secrets are kept. Stored encrypted as `#NAME`. Redeploy to apply. Values are never returned."
+    },
     "project_id": {
       "anyOf": [
         {
@@ -3173,6 +3197,9 @@ new app does not start and a running app keeps the previous code.
 - **OIDC** (update only): first register the `oidc_callback_url` (returned on create) at the identity
 provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client secret in the
 Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
+- **Secrets** (`secrets`): the app gets them on `deploy_data_app`. To change only secrets, update with
+`name=''`, `description=''`, `source_code=''` and `packages=[]`: the script, packages, slug, name and
+description are kept. Values are never returned.
 
 SQL & DATA TYPE RULES:
 - Use delimited identifiers for the current SQL dialect for all column names and aliases in SQL.
@@ -3297,6 +3324,28 @@ SQL & DATA TYPE RULES:
       ],
       "default": null,
       "description": "Folder name to organize this data app in the Keboola UI. Pass an empty string to remove an existing folder assignment. Existing folder names are returned in the response change_summary when no folder is provided and there are 20 or more data apps in the project. If there are 20 or more data apps, you should assign one of the existing folders or create a new one that clearly reflects the data app purpose."
+    },
+    "secrets": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Custom secrets exposed to the Streamlit app as environment variables: `{NAME: value}` sets or replaces, `{NAME: null}` removes, other stored secrets are kept. Stored encrypted as `#NAME`. Redeploy to apply. Values are never returned."
     },
     "project_id": {
       "anyOf": [

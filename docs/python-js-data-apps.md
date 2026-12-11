@@ -111,9 +111,47 @@ Note the MCP does not currently verify that the platform-provisioned per-app wor
 
 Turning Storage access off does not deprovision an already-provisioned workspace; it only stops `WORKSPACE_ID` reaching the next deploy. Cleanup of the orphan is the platform's.
 
-Writing `parameters.dataApp.secrets.WORKSPACE_ID` by hand — through the UI or a generic config write — is not supported; `update_config` refuses `keboola.data-apps` outright.
+Writing `parameters.dataApp.secrets.WORKSPACE_ID` by hand — through the UI or a generic config write — is not supported: `update_config` refuses `keboola.data-apps` outright, and the `secrets` argument (see [Custom secrets](#custom-secrets)) refuses `WORKSPACE_ID`. Use `storage_access` instead. Other, custom secrets are written with the `secrets` argument.
 
 Note that the `WORKSPACE_ID` secret is still the mechanism for Streamlit apps: they have no `runtime` block, so the full secret set from the MCP server remains their only way to get Storage access.
+
+### Custom secrets
+
+`modify_python_js_data_app` and `modify_streamlit_data_app` take `secrets: dict[str, str | None]`, on create and on update. The app gets each secret as an environment variable.
+
+**Contract**
+
+- `{NAME: "value"}` sets the secret or replaces it. `{NAME: null}` removes it; removing a name that is not stored does nothing.
+- Secrets not named in the call are kept. The argument never replaces the whole `parameters.dataApp.secrets` block.
+- Without `secrets` (or with `None`), the stored secrets are not touched.
+- The whole request is checked before anything is written. One invalid entry refuses the call and nothing changes (on python-js, not even a Git change in the same call).
+
+**Names**
+
+- A key is `NAME` or `#NAME`; both mean the same secret. `NAME` must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+- Python-js matches names without case (`api_key` replaces a stored `#API_KEY`). Streamlit keeps the case (`#api_key` and `#API_KEY` are two secrets).
+- Two keys in one call that name the same secret (`API_KEY` + `#API_KEY`; on python-js also `api_key` + `API_KEY`) are refused.
+- The platform names `KBC_TOKEN`, `KBC_URL`, `WORKSPACE_ID` and `BRANCH_ID` (in any case) are refused, both to set and to remove. `WORKSPACE_ID` and `BRANCH_ID` stay managed by the MCP server and `storage_access`.
+- A value must be a non-empty string: `""` is refused (use `null` to remove), and so is the `[REDACTED]` placeholder that config reads return. A value that is already a `KBC::` cipher is stored as it is.
+
+**Encryption**
+
+- Every secret is stored as `#NAME` with a `KBC::` cipher, encrypted for the `keboola.data-apps` component and the project.
+- Updates go through the Storage config update, which encrypts every plaintext `#` value and refuses to store plaintext (fail closed).
+- The data-science create call (`POST /apps`) does not encrypt. On create the MCP server encrypts the secrets first; if any value is not a `KBC::` cipher afterwards, the call fails and no app is created.
+
+**Deploy and drafts**
+
+- The app gets a changed secret on the next `deploy_data_app`.
+- A v2 draft copies the prod configuration when it is created, and drafts have no update API. Set secrets on the prod app (`configuration_id` of prod), then create a new draft, or delete and recreate an existing one.
+- A legacy draft (`isDraft` configuration) takes `secrets` on its own `configuration_id`.
+
+**Values never leave the server**
+
+- The output has only the names: `secrets_set` and `secrets_removed` (without `#`, `None` when `secrets` was not given), and a `change_summary` line.
+- Errors name keys, never values.
+- `secrets` is in the redacted tool arguments (`_SECRET_ARGUMENTS` in `redaction.py`), so telemetry events and logs carry neither the argument values nor the failure text of such a call.
+- There is no tool to list or read secret values.
 
 ### Authentication: HTTPS tokens
 
@@ -487,6 +525,7 @@ The tool surface maps to the underlying APIs as follows. Confirm field names wit
 | `create_python_js_data_app_git_credential` | `POST /apps/{id}/git-repo/credentials` | Request: `{type: 'http_token', permissions: 'readWrite'}`. Response: `{id, type, permissions, secret, ...}`. The one-time `secret` is what we embed (with `kai` as username) into `git_clone_url`. |
 | (clone URL lookup) | `GET /apps/{id}/git-repo` | Response: `{sshUrl, httpsUrl, isManagedGitRepo}`. The MCP server uses `httpsUrl` only. |
 | `storage_access` (create default on; update explicit only) | `POST /apps` / Storage config update | `configuration.runtime.workspace.enabled` (disable also removes a legacy `configuration.parameters.dataApp.secrets.WORKSPACE_ID`) |
+| `secrets` (create and update) | `POST /apps` / Storage config update | `configuration.parameters.dataApp.secrets['#NAME']` = `KBC::` cipher. Create encrypts through the Encryption API before `POST /apps`; update encrypts in the Storage config update. Other stored secrets are kept. |
 | `delete_python_js_data_app_draft` | `DELETE /apps/{id}` + `DELETE /branch/{branch}/components/keboola.data-apps/configs/{cfg}` | Two-call sequence: DSAPI delete first, then Storage delete (without `skip_trash`). |
 | `get_data_app_preview_link` | `POST /apps/{id}/preview-link` | No request body. Response: `{url, linkExpiresAt}`. 400 when the app is not in dev mode or has no URL yet; 503 when the stack has no preview signing keys. |
 | `get_data_apps` drafts lookup | `GET /branch/{branch}/components/keboola.data-apps/configs` | One Storage list call per prod detail fetch; results filtered by `configuration.parameters.dataApp.parentConfigurationId`. |

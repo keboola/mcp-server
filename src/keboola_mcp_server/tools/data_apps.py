@@ -30,6 +30,7 @@ from keboola_mcp_server.clients.data_science import (
     RuntimeResponse,
     validate_organization_repository_url,
 )
+from keboola_mcp_server.clients.encryption import REDACTED_SECRET_VALUE, is_encrypted_value, is_secret_key
 from keboola_mcp_server.clients.storage import ConfigurationAPIResponse
 from keboola_mcp_server.elicitation import offer_url
 from keboola_mcp_server.errors import is_caller_error, tool_errors
@@ -285,6 +286,103 @@ def _validate_oidc_args(
 
 SECRET_WORKSPACE_ID = 'WORKSPACE_ID'
 SECRET_BRANCH_ID = 'BRANCH_ID'
+
+_RESERVED_SECRET_NAMES = frozenset({'KBC_TOKEN', 'KBC_URL', SECRET_WORKSPACE_ID, SECRET_BRANCH_ID})
+_SECRET_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def _secrets_field_description(app_kind: str) -> str:
+    return (
+        f'Custom secrets exposed to the {app_kind} as environment variables: `{{NAME: value}}` sets or replaces, '
+        '`{NAME: null}` removes, other stored secrets are kept. Stored encrypted as `#NAME`. Redeploy to apply. '
+        'Values are never returned.'
+    )
+
+
+def _apply_custom_secrets(
+    stored: Mapping[str, Any],
+    requested: Mapping[str, Any],
+    *,
+    app_type: Literal['python-js', 'streamlit'],
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """
+    Applies the user's secret changes to the stored `parameters.dataApp.secrets`.
+
+    The whole request is validated before anything changes. Errors and results carry key names only, never values.
+    Python-js matches names case-insensitively (its env var names are upper-cased); Streamlit keeps the case.
+
+    :return: The new secrets, the names set and the names removed (without '#').
+    :raises ValueError: When any requested secret is invalid.
+    """
+
+    def normalized(name: str) -> str:
+        return name.upper() if app_type == 'python-js' else name
+
+    errors: list[str] = []
+    seen: dict[str, str] = {}
+    changes: list[tuple[str, str | None]] = []
+    for key, value in requested.items():
+        name = key.removeprefix('#') if isinstance(key, str) else ''
+        if not _SECRET_NAME_RE.fullmatch(name):
+            errors.append(f'"{key}" is not a valid name (letters, digits and "_", not starting with a digit)')
+            continue
+        if name.upper() in _RESERVED_SECRET_NAMES:
+            errors.append(f'"{name}" is set by the platform and cannot be set or removed')
+            continue
+        if value is not None and not isinstance(value, str):
+            errors.append(f'"{name}" must have a string value, or null to remove it')
+            continue
+        if value == '':
+            errors.append(f'"{name}" has an empty value; use null to remove it')
+            continue
+        if value == REDACTED_SECRET_VALUE:
+            errors.append(f'"{name}" has the placeholder value {REDACTED_SECRET_VALUE}; send the real value')
+            continue
+        if (other := seen.get(normalized(name))) is not None:
+            errors.append(f'"{other}" and "{name}" name the same secret')
+            continue
+        seen[normalized(name)] = name
+        changes.append((name, value))
+    if errors:
+        raise ValueError('Invalid `secrets`: ' + '; '.join(errors) + '.')
+
+    new_secrets = dict(stored)
+    for name, value in changes:
+        for stored_key in list(new_secrets):
+            if normalized(stored_key.removeprefix('#')) == normalized(name):
+                del new_secrets[stored_key]
+        if value is not None:
+            new_secrets[f'#{name}'] = value
+    names_set = [name for name, value in changes if value is not None]
+    names_removed = [name for name, value in changes if value is None]
+    return new_secrets, names_set, names_removed
+
+
+def _ensure_secrets_encrypted(secrets: Mapping[str, Any]) -> None:
+    """Fails closed when a `#` secret is still plaintext after encryption. Names only in the message."""
+    if plaintext := sorted(
+        key for key, value in secrets.items() if is_secret_key(key) and not is_encrypted_value(value)
+    ):
+        raise RuntimeError(
+            f'Encrypting the secrets {", ".join(plaintext)} failed, so nothing was saved. Try again later.'
+        )
+
+
+def _secrets_hint(names_set: Sequence[str], names_removed: Sequence[str], *, with_drafts: bool) -> str | None:
+    parts = []
+    if names_set:
+        parts.append(f'Secrets set: {", ".join(names_set)}')
+    if names_removed:
+        parts.append(f'{"removed" if parts else "Secrets removed"}: {", ".join(names_removed)}')
+    if not parts:
+        return None
+    hint = '; '.join(parts) + '. Redeploy with deploy_data_app to apply.'
+    if with_drafts:
+        hint += (
+            ' Drafts copy the prod configuration when they are created: delete and recreate a draft to give it the '
+            'new secret.'
+        )
+    return hint
 
 
 class DataAppSummary(BaseModel):
@@ -708,6 +806,13 @@ class ModifiedDataAppOutput(BaseModel):
             'Tell the user to follow `change_summary` before deploying.'
         ),
     )
+    secrets_set: list[str] | None = Field(
+        default=None, description='Names of the secrets this call set (without "#"). None when `secrets` was not given.'
+    )
+    secrets_removed: list[str] | None = Field(
+        default=None,
+        description='Names of the secrets this call removed (without "#"). None when `secrets` was not given.',
+    )
 
 
 class ModifiedPythonJsDataAppOutput(BaseModel):
@@ -743,6 +848,13 @@ class ModifiedPythonJsDataAppOutput(BaseModel):
     branch: str | None = Field(
         default=None,
         description='With `git_repository` on create: the branch of that repository the app deploys. None otherwise.',
+    )
+    secrets_set: list[str] | None = Field(
+        default=None, description='Names of the secrets this call set (without "#"). None when `secrets` was not given.'
+    )
+    secrets_removed: list[str] | None = Field(
+        default=None,
+        description='Names of the secrets this call removed (without "#"). None when `secrets` was not given.',
     )
     links: list[Link] = Field(description='Navigation links for the web interface.')
 
@@ -963,6 +1075,10 @@ async def modify_streamlit_data_app(
         str | None,
         Field(description=folder_field_description('data app', 'data apps')),
     ] = None,
+    secrets: Annotated[
+        dict[str, str | None] | None,
+        Field(description=_secrets_field_description('Streamlit app')),
+    ] = None,
     project_id: ProjectIdArg = None,
 ) -> ModifiedDataAppOutput:
     """Creates or updates a Streamlit data app.
@@ -995,6 +1111,9 @@ async def modify_streamlit_data_app(
     - **OIDC** (update only): first register the `oidc_callback_url` (returned on create) at the identity
     provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client secret in the
     Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
+    - **Secrets** (`secrets`): the app gets them on `deploy_data_app`. To change only secrets, update with
+    `name=''`, `description=''`, `source_code=''` and `packages=[]`: the script, packages, slug, name and
+    description are kept. Values are never returned.
 
     SQL & DATA TYPE RULES:
     - Use delimited identifiers for the current SQL dialect for all column names and aliases in SQL.
@@ -1004,6 +1123,11 @@ async def modify_streamlit_data_app(
     `df["date"] = pd.to_datetime(df["date"], errors="coerce")`.
     """
     _validate_oidc_args(authentication_type, oidc, is_create=not configuration_id)
+    secrets_set: list[str] | None = None
+    secrets_removed: list[str] | None = None
+    if secrets is not None:
+        _, secrets_set, secrets_removed = _apply_custom_secrets({}, secrets, app_type='streamlit')
+    secrets_hint = _secrets_hint(secrets_set or [], secrets_removed or [], with_drafts=False)
     client = KeboolaClient.from_state(ctx.session.state)
     workspace_manager = WorkspaceManager.from_state(ctx.session.state)
     links_manager = await ProjectLinksManager.from_client(client)
@@ -1013,7 +1137,7 @@ async def modify_streamlit_data_app(
     sql_dialect = await workspace_manager.get_data_app_sql_dialect()
     branch_id = await workspace_manager.get_data_app_branch_id()
 
-    secrets = _get_secrets(
+    platform_secrets = _get_secrets(
         workspace_id=str(workspace_id),
         branch_id=str(branch_id),
     )
@@ -1037,6 +1161,7 @@ async def modify_streamlit_data_app(
             oidc=oidc,
             configuration_id=configuration_id,
             change_description=change_description,
+            secrets=secrets,
         )
         update_resp = await client.storage_client.configuration_update(
             component_id=DATA_APP_COMPONENT_ID,
@@ -1086,11 +1211,13 @@ async def modify_streamlit_data_app(
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
                 response=response,
-                change_summary='\n'.join(note for note in (folder_hint, oidc_hint) if note) or None,
+                change_summary='\n'.join(note for note in (folder_hint, oidc_hint, secrets_hint) if note) or None,
                 data_app=DataAppSummary.model_validate(data_app.model_dump()),
                 links=links,
                 oidc_callback_url=_oidc_callback_url(client, data_app_pre.data_app_id, updated_config),
                 oidc_setup_required=_oidc_setup_required(written_authorization),
+                secrets_set=secrets_set,
+                secrets_removed=secrets_removed,
             )
         except Exception:
             LOG.exception(
@@ -1110,10 +1237,14 @@ async def modify_streamlit_data_app(
         # Create new data app. As with the update path, `create_data_app` is the committing write; the
         # metadata/folder/links steps after it are best-effort and must not fail the tool once the app exists,
         # so a failed retry cannot create a duplicate app (AJDA-2852).
-        config = _build_data_app_config(name, source_code, packages, authentication_type, secrets, sql_dialect)
+        config = _build_data_app_config(
+            name, source_code, packages, authentication_type, platform_secrets, sql_dialect, custom_secrets=secrets
+        )
         config = await client.encryption_client.encrypt(
             config, component_id=DATA_APP_COMPONENT_ID, project_id=project_id
         )
+        if secrets:
+            _ensure_secrets_encrypted(_data_app_block(cast(Mapping[str, Any], config)).get('secrets') or {})
         validated_config = DataAppConfig.model_validate(config)
         data_app_resp = await client.data_science_client.create_data_app(
             name, description, configuration=validated_config
@@ -1145,10 +1276,12 @@ async def modify_streamlit_data_app(
             )
             return ModifiedDataAppOutput(
                 response='created',
-                change_summary=folder_hint,
+                change_summary='\n'.join(note for note in (folder_hint, secrets_hint) if note) or None,
                 data_app=DataAppSummary.from_api_response(data_app_resp, config_version),
                 links=links,
                 oidc_callback_url=_oidc_callback_url(client, data_app_resp.id, config),
+                secrets_set=secrets_set,
+                secrets_removed=secrets_removed,
             )
         except Exception:
             LOG.exception(
@@ -1178,8 +1311,9 @@ async def modify_streamlit_data_app_internal(
     change_description: str = '',
     folder: str | None = None,
     oidc: OidcAuthConfig | None = None,
+    secrets: Mapping[str, str | None] | None = None,
 ) -> tuple[DataApp, JsonDict, dict | None]:
-    secrets = _get_secrets(
+    platform_secrets = _get_secrets(
         workspace_id=str(await workspace_manager.get_data_app_workspace_id()),
         branch_id=str(await workspace_manager.get_data_app_branch_id()),
     )
@@ -1191,9 +1325,10 @@ async def modify_streamlit_data_app_internal(
         source_code,
         packages,
         authentication_type,
-        secrets,
+        platform_secrets,
         await workspace_manager.get_data_app_sql_dialect(),
         oidc,
+        custom_secrets=secrets,
     )
     updated_config = cast(
         JsonDict,
@@ -1445,6 +1580,10 @@ async def modify_python_js_data_app(
         str | None,
         Field(description=folder_field_description('data app', 'data apps')),
     ] = None,
+    secrets: Annotated[
+        dict[str, str | None] | None,
+        Field(description=_secrets_field_description('app')),
+    ] = None,
     project_id: ProjectIdArg = None,
 ) -> ModifiedPythonJsDataAppOutput:
     """Creates or updates a python-js data app.
@@ -1472,9 +1611,16 @@ async def modify_python_js_data_app(
     - **Slug**: the slug is the app URL. A never-deployed app's slug follows its name; a deployed app keeps
       it unless you pass `slug` (with the user's approval). The new URL applies on the next deploy and the old
       one stops working; tell the user. An OIDC app's slug never follows its name; a legacy draft's never changes.
+    - **Secrets** (`secrets`): set on the prod app (`configuration_id` of prod). New drafts copy it; an
+      existing draft must be deleted and recreated; prod gets it on `deploy_data_app`. Values are never returned.
     """
     _validate_oidc_args(authentication_type, oidc, is_create=not configuration_id)
     _validate_git_repository_args(git_repository, git_auth)
+    secrets_set: list[str] | None = None
+    secrets_removed: list[str] | None = None
+    if secrets is not None:
+        _, secrets_set, secrets_removed = _apply_custom_secrets({}, secrets, app_type='python-js')
+    secrets_hint = _secrets_hint(secrets_set or [], secrets_removed or [], with_drafts=True)
     if configuration_id:
         if slug:
             _validate_explicit_slug(slug)
@@ -1544,6 +1690,7 @@ async def modify_python_js_data_app(
                 storage=validated_storage,
                 slug=new_slug,
                 image_version=image_version,
+                secrets=secrets,
             )
             return oidc_app, new_slug, config
 
@@ -1660,6 +1807,7 @@ async def modify_python_js_data_app(
                     storage_access_hint,
                     _image_version_hint(image_version),
                     oidc_hint,
+                    secrets_hint,
                 )
                 if note
             )
@@ -1686,6 +1834,8 @@ async def modify_python_js_data_app(
             links=links,
             oidc_callback_url=oidc_callback_url,
             oidc_setup_required=_oidc_setup_required(written_authorization),
+            secrets_set=secrets_set,
+            secrets_removed=secrets_removed,
         )
     else:
         # Create a new python-js prod app: a managed repo, or a customer's repository with `git_repository`.
@@ -1702,6 +1852,21 @@ async def modify_python_js_data_app(
         if git_repository:
             git_block = _organization_git_block(git_repository, branch)
 
+        encrypted_secrets: dict[str, str] | None = None
+        if secrets:
+            new_secrets, _, _ = _apply_custom_secrets({}, secrets, app_type='python-js')
+            if new_secrets:
+                # The data-science create call does not encrypt `#` values, so encrypt them before sending.
+                encrypted = await client.encryption_client.encrypt(
+                    new_secrets,
+                    component_id=DATA_APP_COMPONENT_ID,
+                    project_id=await client.storage_client.project_id(),
+                )
+                returned = encrypted if isinstance(encrypted, dict) else {}
+                checked = {key: returned.get(key) for key in new_secrets}
+                _ensure_secrets_encrypted(checked)
+                encrypted_secrets = cast(dict[str, str], checked)
+
         config = CodeDataAppConfig(
             parameters=CodeDataAppConfig.Parameters(
                 auto_suspend_after_seconds=(
@@ -1710,6 +1875,7 @@ async def modify_python_js_data_app(
                 data_app=CodeDataAppConfig.Parameters.DataApp(
                     slug=slug,
                     git=git_block,
+                    secrets=encrypted_secrets,
                 ),
             ),
             runtime=_new_code_data_app_runtime(workspace_enabled=wants_storage_access, image_version=image_version),
@@ -1781,13 +1947,17 @@ async def modify_python_js_data_app(
         organization_hint = (
             _organization_git_hint(git_block, rebound=False) if git_block is not None and git_block.auth_type else None
         )
-        change_summary = '\n'.join(note for note in (repo_hint, folder_hint, organization_hint) if note) or None
+        change_summary = (
+            '\n'.join(note for note in (repo_hint, folder_hint, organization_hint, secrets_hint) if note) or None
+        )
         return ModifiedPythonJsDataAppOutput(
             response='created',
             change_summary=change_summary,
             data_app=data_app_summary,
             repo_url=repo_url,
             branch=app_branch,
+            secrets_set=secrets_set,
+            secrets_removed=secrets_removed,
             links=links,
             oidc_callback_url=_oidc_callback_url(
                 client, data_app_resp.id, config.model_dump(by_alias=True, exclude_none=True)
@@ -2600,6 +2770,7 @@ def _update_existing_code_data_app_config(
     slug: str | None = None,
     image_version: str | None = None,
     oidc: OidcAuthConfig | None = None,
+    secrets: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Apply requested updates to the existing python-js data app storage configuration.
 
@@ -2617,6 +2788,7 @@ def _update_existing_code_data_app_config(
     one that is already there. `None` is the no-op: the stored config keeps whatever it has, so an
     update that only renames an app never grants or revokes Storage access. Any other pre-existing
     secrets are preserved verbatim by the deepcopy either way.
+    `secrets` sets or removes custom secrets after that (see `_apply_custom_secrets`); None leaves them as they are.
     `storage` replaces the entire `storage` block when provided (None preserves the existing one;
     an empty dict — or one that prunes down to nothing — is an explicit wipe that removes the
     `storage` key entirely). Whatever storage ends up in the config is normalized so empty mapping
@@ -2650,6 +2822,13 @@ def _update_existing_code_data_app_config(
             data_app['secrets'] = updated_secrets
         else:
             # Don't leave an empty `secrets` object behind when the disable emptied it.
+            data_app.pop('secrets', None)
+    if secrets is not None:
+        data_app = new_config['parameters'].setdefault('dataApp', {})
+        updated_secrets, _, _ = _apply_custom_secrets(data_app.get('secrets') or {}, secrets, app_type='python-js')
+        if updated_secrets:
+            data_app['secrets'] = updated_secrets
+        else:
             data_app.pop('secrets', None)
     if image_version is not None:
         new_config['parameters'].pop('imageVersion', None)
@@ -3402,9 +3581,14 @@ def _build_data_app_config(
     source_code: str,
     packages: list[str],
     authentication_type: AuthenticationType,
-    secrets: dict[str, Any],
+    platform_secrets: dict[str, Any],
     sql_dialect: str,
+    *,
+    custom_secrets: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
+    secrets = dict(platform_secrets)
+    if custom_secrets is not None:
+        secrets, _, _ = _apply_custom_secrets(secrets, custom_secrets, app_type='streamlit')
     packages = sorted(set(packages + _DEFAULT_PACKAGES))
     slug = _get_data_app_slug(name) or 'Data-App'
     parameters = {
@@ -3431,9 +3615,11 @@ def _update_existing_data_app_config(
     source_code: str,
     packages: list[str],
     authentication_type: AuthenticationType,
-    secrets: dict[str, Any],
+    platform_secrets: dict[str, Any],
     sql_dialect: str,
     oidc: OidcAuthConfig | None = None,
+    *,
+    custom_secrets: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     new_config = cast(dict[str, Any], copy.deepcopy(existing_config))
     if authentication_type != 'default':
@@ -3455,9 +3641,11 @@ def _update_existing_data_app_config(
 
     updated_secrets = existing_config['parameters']['dataApp'].get('secrets', {}).copy()
     # Add new secrets, do not overwrite existing secrets
-    for key, value in secrets.items():
+    for key, value in platform_secrets.items():
         if key not in updated_secrets:
             updated_secrets[key] = value
+    if custom_secrets is not None:
+        updated_secrets, _, _ = _apply_custom_secrets(updated_secrets, custom_secrets, app_type='streamlit')
 
     new_config['parameters']['dataApp']['secrets'] = updated_secrets
 

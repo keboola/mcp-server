@@ -3032,6 +3032,14 @@ class TestDirectoryToolProfile:
         assert storage_access_answer is (
             directory_profile and component_id == DATA_APP_COMPONENT_ID and runtime is not None
         )
+        secrets_answer = "To set a data app's secrets, use the `secrets` argument of " + (
+            '`modify_streamlit_data_app`.'
+            if directory_profile
+            else '`modify_python_js_data_app` / `modify_streamlit_data_app`.'
+        )
+        assert (secrets_answer in str(error.value)) is (
+            component_id == DATA_APP_COMPONENT_ID and not storage_access_answer
+        )
 
     @pytest.mark.parametrize('sql_dialect', ['', 'Snowflake', 'BigQuery'])
     def test_the_directory_instructions_name_only_directory_tools(self, sql_dialect: str) -> None:
