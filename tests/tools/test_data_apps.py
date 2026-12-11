@@ -6331,6 +6331,9 @@ async def test_check_data_app_git_repository_blocked_result_carries_only_the_blo
         pytest.param(
             RuntimeError('boom'), ['main'], None, True, ['Copy the code'], ['no code'], id='source_unreadable'
         ),
+        pytest.param(
+            RuntimeError('boom'), [], None, True, ['Copy the code'], ['no code'], id='source_unreadable_target_empty'
+        ),
     ],
 )
 @pytest.mark.asyncio
