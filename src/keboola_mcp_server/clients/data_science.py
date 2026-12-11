@@ -848,9 +848,14 @@ class DataScienceClient(KeboolaServiceClient):
 
         :param data_app_id: The ID of the data app
         :return: The branch names; empty for a repository with no commits.
+        :raises ValueError: When the response has no branch list: it must not read as an empty repository.
         """
         response = await self.get(endpoint=f'v2/apps/{data_app_id}/git-repo/branches')
-        branches = response.get('branches', []) if isinstance(response, dict) else []
+        branches = response.get('branches') if isinstance(response, dict) else None
+        if not isinstance(branches, list):
+            raise ValueError(  # noqa: TRY004
+                f'Unexpected response from the data-science API branches endpoint of app {data_app_id}.'
+            )
         return [b['name'] for b in branches if isinstance(b, dict) and isinstance(b.get('name'), str)]
 
     async def check_git_repository(

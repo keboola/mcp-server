@@ -731,3 +731,14 @@ async def test_list_app_git_branches_reads_the_branch_names(response: dict, expe
 
     assert result == expected
     client.get.assert_awaited_once_with(endpoint='v2/apps/app-1/git-repo/branches')
+
+
+@pytest.mark.parametrize('response', [{}, {'defaultBranch': 'main'}, {'branches': None}, {'branches': {}}, [], 'oops'])
+@pytest.mark.asyncio
+async def test_list_app_git_branches_refuses_an_unexpected_response(response: object) -> None:
+    """A response without a branch list must not read as an empty repository."""
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.get = AsyncMock(return_value=response)  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match='branches'):
+        await client.list_app_git_branches('app-1')
