@@ -269,20 +269,23 @@ async def test_get_app_git_repo_returns_urls() -> None:
     client.get.assert_awaited_once_with(endpoint='v2/apps/app-123/git-repo')
 
 
+@pytest.mark.parametrize(('kwargs', 'permissions'), [({}, 'readWrite'), ({'permissions': 'readOnly'}, 'readOnly')])
 @pytest.mark.asyncio
-async def test_create_app_git_access_token_posts_read_write_and_parses_the_token() -> None:
+async def test_create_app_git_access_token_posts_the_permissions_and_parses_the_token(
+    kwargs: dict, permissions: str
+) -> None:
     client = DataScienceClient.create('https://api.example.com', token=None)
     client.post = AsyncMock(  # type: ignore[assignment]
         return_value={'username': 'x-access-token', 'token': 'ghs_abc', 'expiresAt': '2026-11-16T10:00:00+00:00'}
     )
 
-    result = await client.create_app_git_access_token('app-123')
+    result = await client.create_app_git_access_token('app-123', **kwargs)
 
     assert result == AppGitAccessTokenResponse(
         username='x-access-token', token='ghs_abc', expires_at='2026-11-16T10:00:00+00:00'
     )
     client.post.assert_awaited_once_with(
-        endpoint='v2/apps/app-123/git-repo/access-token', data={'permissions': 'readWrite'}
+        endpoint='v2/apps/app-123/git-repo/access-token', data={'permissions': permissions}
     )
 
 
@@ -710,3 +713,32 @@ async def test_check_git_repository_posts_the_probe_and_lists_branch_names(
 
     assert result == ['main']
     client.post.assert_awaited_once_with(endpoint='git/repository', data=expected_body)
+
+
+@pytest.mark.parametrize(
+    ('response', 'expected'),
+    [
+        ({'defaultBranch': 'main', 'branches': [{'name': 'main'}, {'name': 'dev'}]}, ['main', 'dev']),
+        ({'defaultBranch': 'main', 'branches': []}, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_list_app_git_branches_reads_the_branch_names(response: dict, expected: list[str]) -> None:
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.get = AsyncMock(return_value=response)  # type: ignore[assignment]
+
+    result = await client.list_app_git_branches('app-1')
+
+    assert result == expected
+    client.get.assert_awaited_once_with(endpoint='v2/apps/app-1/git-repo/branches')
+
+
+@pytest.mark.parametrize('response', [{}, {'defaultBranch': 'main'}, {'branches': None}, {'branches': {}}, [], 'oops'])
+@pytest.mark.asyncio
+async def test_list_app_git_branches_refuses_an_unexpected_response(response: object) -> None:
+    """A response without a branch list must not read as an empty repository."""
+    client = DataScienceClient.create('https://api.example.com', token=None)
+    client.get = AsyncMock(return_value=response)  # type: ignore[assignment]
+
+    with pytest.raises(ValueError, match='branches'):
+        await client.list_app_git_branches('app-1')

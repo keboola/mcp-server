@@ -3553,10 +3553,12 @@ async def test_modify_python_js_data_app_create_prod_calls_get_app_git_repo_for_
 # ===== Tests for create_python_js_data_app_git_credential =====
 
 
+@pytest.mark.parametrize('permissions', ['readWrite', 'readOnly'])
 @pytest.mark.asyncio
 async def test_create_python_js_data_app_git_credential_happy_path(
     mocker,
     mcp_context_client: Context,
+    permissions: str,
 ) -> None:
     """Resolves configuration_id → data_app_id, mints an http_token credential, and embeds the
     one-time secret into a ready-to-use HTTPS clone URL."""
@@ -3588,7 +3590,7 @@ async def test_create_python_js_data_app_git_credential_happy_path(
             id='cred-99',
             type='http_token',
             name='',
-            permissions='readWrite',
+            permissions=permissions,
             secret='token-xyz',
         )
     )
@@ -3596,6 +3598,7 @@ async def test_create_python_js_data_app_git_credential_happy_path(
     result = await create_python_js_data_app_git_credential(
         ctx=mcp_context_client,
         configuration_id='cfg-pyjs-1',
+        permissions=permissions,
     )
 
     assert isinstance(result, CreatedGitCredentialOutput)
@@ -3605,10 +3608,10 @@ async def test_create_python_js_data_app_git_credential_happy_path(
     assert result.credential_id == 'cred-99'
     assert result.secret == 'token-xyz'
     assert result.git_clone_url == 'https://kai:token-xyz@managed.repo/org/app.git'
-    assert result.permissions == 'readWrite'
+    assert result.permissions == permissions
 
     keboola_client.data_science_client.create_app_git_credential.assert_awaited_once_with(
-        data_app_id='app-pyjs-1',
+        data_app_id='app-pyjs-1', permissions=permissions
     )
 
 
@@ -5108,9 +5111,10 @@ def _mock_customer_repo(
     return keboola_client.data_science_client
 
 
+@pytest.mark.parametrize('permissions', ['readWrite', 'readOnly'])
 @pytest.mark.asyncio
 async def test_create_python_js_data_app_git_credential_on_organization_repo(
-    mocker, mcp_context_client: Context
+    mocker, mcp_context_client: Context, permissions: str
 ) -> None:
     """An app on the organization connection gets a short-lived token embedded in a clone URL for its host."""
     ds_client = _mock_customer_repo(mocker, mcp_context_client)
@@ -5120,13 +5124,16 @@ async def test_create_python_js_data_app_git_credential_on_organization_repo(
         )
     )
 
-    result = await create_python_js_data_app_git_credential(ctx=mcp_context_client, configuration_id='cfg-org-1')
+    result = await create_python_js_data_app_git_credential(
+        ctx=mcp_context_client, configuration_id='cfg-org-1', permissions=permissions
+    )
 
+    assert result.permissions == permissions
     assert result.git_clone_url == 'https://x-access-token:ghs_a%2Fb@github.com/acme/sales-app.git'
     assert result.secret == 'ghs_a/b'
     assert result.credential_id is None
     assert result.expires_at == '2026-11-12T12:00:00Z'
-    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1')
+    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1', permissions=permissions)
     ds_client.create_app_git_credential.assert_not_called()
 
 
@@ -5197,6 +5204,36 @@ async def test_create_python_js_data_app_git_credential_refuses_customer_repo(
     if not error:
         ds_client.create_app_git_access_token.assert_not_called()
         ds_client.create_app_git_credential.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'match'),
+    [
+        ((400, 'Write permissions not approved yet.'), 'access is waiting for approval.*owner of the GitHub'),
+        ((400, 'Your role does not allow this action.'), 'may lack the permission to read'),
+        ((502, 'OAuth service did not confirm access'), 'support reading customer GitHub repositories.*do not retry'),
+    ],
+    ids=['not_approved', 'role', 'bad_gateway'],
+)
+async def test_create_python_js_data_app_git_credential_read_only_errors_do_not_talk_about_pushing(
+    mocker, mcp_context_client: Context, error: tuple[int, str], match: str
+) -> None:
+    """A caller that only reads the code gets no push or write-access remedy."""
+    ds_client = _mock_customer_repo(mocker, mcp_context_client)
+    ds_client.create_app_git_access_token = mocker.AsyncMock(
+        side_effect=_http_error(error[0], _sandboxes_error(*error))
+    )
+
+    with pytest.raises(ValueError, match=match) as exc_info:
+        await create_python_js_data_app_git_credential(
+            ctx=mcp_context_client, configuration_id='cfg-org-1', permissions='readOnly'
+        )
+
+    message = str(exc_info.value).split('API error:')[0].lower()
+    assert 'push' not in message
+    assert 'write' not in message
+    assert 'read-only role' not in message
 
 
 def _draft(url: str | None, run_state: str = 'neverRun', git_branch: str = 'feat') -> DraftResponse:
@@ -6061,6 +6098,7 @@ def git_check_setup(mocker, mcp_context_client: Context):
     keboola_client.data_science_client = mocker.AsyncMock()
     keboola_client.data_science_client.check_git_repository.return_value = ['main']
     keboola_client.data_science_client.list_drafts.return_value = []
+    keboola_client.data_science_client.list_app_git_branches.return_value = ['main']
     mocker.patch(
         'keboola_mcp_server.tools.data_apps._fetch_data_app',
         mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=True)),
@@ -6215,6 +6253,121 @@ async def test_check_data_app_git_repository_blocked_result_carries_only_the_blo
     assert 'deleted' not in message
     assert 'message_for_user' in (result.hint or '')
     assert 'stop' in (result.hint or '')
+
+
+@pytest.mark.parametrize(
+    ('source_branches', 'target_branches', 'expected_empty', 'can_change', 'expected', 'absent'),
+    [
+        pytest.param(
+            [],
+            ['main'],
+            True,
+            True,
+            [
+                'no code on any branch',
+                'nothing to copy',
+                'current deployment, if any',
+                'next deploy builds from the new',
+            ],
+            ['older build', 'Copy the code'],
+            id='source_empty',
+        ),
+        pytest.param(
+            [],
+            [],
+            True,
+            False,
+            ['no code on any branch', 'no branch either', 'Push a first commit', 'Nothing has changed'],
+            ['next deploy will fail', 'Copy the code'],
+            id='both_empty',
+        ),
+        pytest.param(
+            ['main'],
+            [],
+            False,
+            True,
+            ['Copy the code', 'tokens stop working at once'],
+            ['no code'],
+            id='source_has_code',
+        ),
+        pytest.param(
+            RuntimeError('boom'), ['main'], None, True, ['Copy the code'], ['no code'], id='source_unreadable'
+        ),
+        pytest.param(
+            RuntimeError('boom'), [], None, True, ['Copy the code'], ['no code'], id='source_unreadable_target_empty'
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_reports_an_empty_managed_source(
+    git_check_setup,
+    mcp_context_client: Context,
+    source_branches,
+    target_branches: list[str],
+    expected_empty: bool | None,
+    can_change: bool,
+    expected: list[str],
+    absent: list[str],
+) -> None:
+    if isinstance(source_branches, Exception):
+        git_check_setup.list_app_git_branches.side_effect = source_branches
+    else:
+        git_check_setup.list_app_git_branches.return_value = source_branches
+    git_check_setup.check_git_repository.return_value = target_branches
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client, target='external', repository=_ORG_REPO, configuration_id='cfg-1'
+    )
+
+    assert result.can_change is can_change
+    assert result.source_repository_empty is expected_empty
+    for part in expected:
+        assert part in (result.message_for_user or '')
+    for part in absent:
+        assert part not in (result.message_for_user or '')
+    if source_branches == [] and target_branches == []:
+        assert _reasons(result) == ['branchNotFound']
+        assert 'after the code is copied' not in (result.hint or '')
+    git_check_setup.list_app_git_branches.assert_awaited_once_with('app-1')
+
+
+@pytest.mark.parametrize(
+    ('app_is_managed', 'with_configuration_id'),
+    [
+        pytest.param(False, True, id='source_not_managed'),
+        pytest.param(None, True, id='managed_unknown'),
+        pytest.param(True, False, id='no_configuration_id'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_reads_the_source_only_for_a_known_managed_app(
+    git_check_setup, mocker, mcp_context_client: Context, app_is_managed: bool | None, with_configuration_id: bool
+) -> None:
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps._fetch_data_app',
+        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=app_is_managed)),
+    )
+    git_check_setup.list_app_git_branches.return_value = []
+
+    result = await check_data_app_git_repository(
+        ctx=mcp_context_client,
+        target='external',
+        repository=_ORG_REPO,
+        configuration_id='cfg-1' if with_configuration_id else None,
+    )
+
+    assert result.source_repository_empty is None
+    git_check_setup.list_app_git_branches.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_data_app_git_repository_does_not_read_the_source_for_a_managed_target(
+    git_check_setup, mcp_context_client: Context
+) -> None:
+    result = await check_data_app_git_repository(ctx=mcp_context_client, target='managed', configuration_id='cfg-1')
+
+    assert result.source_repository_empty is None
+    git_check_setup.list_app_git_branches.assert_not_called()
 
 
 @pytest.mark.parametrize(

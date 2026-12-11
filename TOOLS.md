@@ -2379,11 +2379,16 @@ Checks, without changing anything, whether `change_data_app_git_repository` woul
   read), a user who is not a project
   admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
   host without a GitHub App, a repository that cannot be read, a missing branch.
-- An empty repository is not a blocker: it is the normal state before the code is copied. The branch is then
-  checked when you call `change_data_app_git_repository`.
+- An empty target repository is not a blocker when there is code to copy: it is the normal state before the
+  copy. The branch is then checked when you call `change_data_app_git_repository`. It is a blocker when the
+  app's own managed repository is empty too: the change is refused until the target has a branch.
 - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
   stop there and do not describe the later steps; with `can_change` true it is what to say before the change
   (to a managed repository, or when leaving one).
+- With target "external" on a python-js app in a Keboola-managed repository, `source_repository_empty` is true
+  when that repository has no branch: there is no code to copy, so do not ask the user to copy anything. It is
+  never set for a Streamlit app: the tool cannot tell whether a Streamlit app is on a managed repository. The
+  `message_for_user` says what happens instead.
 - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
 - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
 
@@ -2576,11 +2581,14 @@ Errors:
 Mints an HTTPS token for the git repo of a python-js **prod** data app.
 
 - Returns `git_clone_url` (token embedded) and the raw `secret`.
+- To **copy** the code to another repository, pass `permissions="readOnly"`: copying needs no write access.
+  Pass `readWrite` (the default) only to push to the app's repository.
 
 - Call it after creating a prod app, or when the token you had is gone. Always pass the prod app's
   `configuration_id`: drafts use branches of the prod app's repo.
-- Keboola-managed repo: the secret is shown only once. Each call mints another `readWrite` token; existing
-  ones stay valid.
+- Keboola-managed repo: the secret is shown only once. Each call mints another token of the requested
+  `permissions`; existing ones stay valid. The token does not expire. It stops working when the app leaves
+  the managed repository.
 - Customer GitHub repo (organization auth): the token expires at `expires_at`, in about an hour. On a push
   that fails with 401 or 403, call this tool again and `git remote set-url origin <new git_clone_url>`.
   Never ask the user for a GitHub token.
@@ -2594,6 +2602,15 @@ Mints an HTTPS token for the git repo of a python-js **prod** data app.
   "properties": {
     "configuration_id": {
       "description": "Storage configuration ID of the python-js data app.",
+      "type": "string"
+    },
+    "permissions": {
+      "default": "readWrite",
+      "description": "\"readWrite\" (the default) to push code. \"readOnly\" to only read the repository, e.g. to copy its code elsewhere.",
+      "enum": [
+        "readOnly",
+        "readWrite"
+      ],
       "type": "string"
     },
     "project_id": {

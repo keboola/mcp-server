@@ -788,16 +788,19 @@ class DataScienceClient(KeboolaServiceClient):
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/credentials', data=data)
         return CreatedGitCredentialResponse.model_validate(response)
 
-    async def create_app_git_access_token(self, data_app_id: str) -> AppGitAccessTokenResponse:
+    async def create_app_git_access_token(
+        self, data_app_id: str, *, permissions: str = 'readWrite'
+    ) -> AppGitAccessTokenResponse:
         """
-        Issue a short-lived `readWrite` HTTP token for the repository of an app cloned through the organization's
+        Issue a short-lived HTTP token for the repository of an app cloned through the organization's
         GitHub connection (`supports_access_token` in `get_app_git_repo`).
 
         :param data_app_id: The ID of the data app
+        :param permissions: 'readWrite' (default) or 'readOnly'.
         :return: The token with its username and expiry.
         """
         response = await self.post(
-            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': 'readWrite'}
+            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': permissions}
         )
         return AppGitAccessTokenResponse.model_validate(response)
 
@@ -836,6 +839,24 @@ class DataScienceClient(KeboolaServiceClient):
             data['auth'] = auth
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)
         return GitRepositoryChangeResponse.model_validate(response) if response else None
+
+    async def list_app_git_branches(self, data_app_id: str) -> list[str]:
+        """
+        List the branches of the app's configured Git repository (`GET /apps/{appId}/git-repo/branches`).
+
+        The platform reads the repository with the credentials it stores, so no credential is needed here.
+
+        :param data_app_id: The ID of the data app
+        :return: The branch names; empty for a repository with no commits.
+        :raises ValueError: When the response has no branch list: it must not read as an empty repository.
+        """
+        response = await self.get(endpoint=f'v2/apps/{data_app_id}/git-repo/branches')
+        branches = response.get('branches') if isinstance(response, dict) else None
+        if not isinstance(branches, list):
+            raise ValueError(  # noqa: TRY004
+                f'Unexpected response from the data-science API branches endpoint of app {data_app_id}.'
+            )
+        return [b['name'] for b in branches if isinstance(b, dict) and isinstance(b.get('name'), str)]
 
     async def check_git_repository(
         self, repository: str, *, branch: str | None = None, auth: dict[str, str]
