@@ -2385,8 +2385,9 @@ Checks, without changing anything, whether `change_data_app_git_repository` woul
 - **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
   stop there and do not describe the later steps; with `can_change` true it is what to say before the change
   (to a managed repository, or when leaving one).
-- With target "external" on an app in a Keboola-managed repository, `source_repository_empty` is true when that
-  repository has no branch: there is no code to copy, so do not ask the user to copy anything. The
+- With target "external" on a python-js app in a Keboola-managed repository, `source_repository_empty` is true
+  when that repository has no branch: there is no code to copy, so do not ask the user to copy anything. It is
+  never set for a Streamlit app: the tool cannot tell whether a Streamlit app is on a managed repository. The
   `message_for_user` says what happens instead.
 - It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
 - Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
