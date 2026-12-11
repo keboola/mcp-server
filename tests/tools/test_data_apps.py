@@ -3552,10 +3552,12 @@ async def test_modify_python_js_data_app_create_prod_calls_get_app_git_repo_for_
 # ===== Tests for create_python_js_data_app_git_credential =====
 
 
+@pytest.mark.parametrize('permissions', ['readWrite', 'readOnly'])
 @pytest.mark.asyncio
 async def test_create_python_js_data_app_git_credential_happy_path(
     mocker,
     mcp_context_client: Context,
+    permissions: str,
 ) -> None:
     """Resolves configuration_id → data_app_id, mints an http_token credential, and embeds the
     one-time secret into a ready-to-use HTTPS clone URL."""
@@ -3587,7 +3589,7 @@ async def test_create_python_js_data_app_git_credential_happy_path(
             id='cred-99',
             type='http_token',
             name='',
-            permissions='readWrite',
+            permissions=permissions,
             secret='token-xyz',
         )
     )
@@ -3595,6 +3597,7 @@ async def test_create_python_js_data_app_git_credential_happy_path(
     result = await create_python_js_data_app_git_credential(
         ctx=mcp_context_client,
         configuration_id='cfg-pyjs-1',
+        permissions=permissions,
     )
 
     assert isinstance(result, CreatedGitCredentialOutput)
@@ -3604,37 +3607,11 @@ async def test_create_python_js_data_app_git_credential_happy_path(
     assert result.credential_id == 'cred-99'
     assert result.secret == 'token-xyz'
     assert result.git_clone_url == 'https://kai:token-xyz@managed.repo/org/app.git'
-    assert result.permissions == 'readWrite'
+    assert result.permissions == permissions
 
     keboola_client.data_science_client.create_app_git_credential.assert_awaited_once_with(
-        data_app_id='app-pyjs-1', permissions='readWrite'
+        data_app_id='app-pyjs-1', permissions=permissions
     )
-
-
-@pytest.mark.parametrize('permissions', ['readOnly', 'readWrite'])
-@pytest.mark.asyncio
-async def test_create_python_js_data_app_git_credential_passes_the_permissions_for_a_managed_repo(
-    mocker, mcp_context_client: Context, permissions: str
-) -> None:
-    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-    ds_client = keboola_client.data_science_client = mocker.AsyncMock()
-    mocker.patch(
-        'keboola_mcp_server.tools.data_apps._fetch_data_app',
-        mocker.AsyncMock(return_value=_make_external_git_data_app(is_managed_git_repo=True)),
-    )
-    ds_client.get_app_git_repo.return_value = AppGitRepoResponse(
-        https_url='https://managed.repo/org/app.git', is_managed_git_repo=True
-    )
-    ds_client.create_app_git_credential.return_value = CreatedGitCredentialResponse(
-        id='cred-1', type='http_token', name='', permissions=permissions, secret='tok'
-    )
-
-    result = await create_python_js_data_app_git_credential(
-        ctx=mcp_context_client, configuration_id='cfg-1', permissions=permissions
-    )
-
-    assert result.permissions == permissions
-    ds_client.create_app_git_credential.assert_awaited_once_with(data_app_id='app-1', permissions=permissions)
 
 
 @pytest.mark.asyncio
@@ -5133,9 +5110,10 @@ def _mock_customer_repo(
     return keboola_client.data_science_client
 
 
+@pytest.mark.parametrize('permissions', ['readWrite', 'readOnly'])
 @pytest.mark.asyncio
 async def test_create_python_js_data_app_git_credential_on_organization_repo(
-    mocker, mcp_context_client: Context
+    mocker, mcp_context_client: Context, permissions: str
 ) -> None:
     """An app on the organization connection gets a short-lived token embedded in a clone URL for its host."""
     ds_client = _mock_customer_repo(mocker, mcp_context_client)
@@ -5145,34 +5123,17 @@ async def test_create_python_js_data_app_git_credential_on_organization_repo(
         )
     )
 
-    result = await create_python_js_data_app_git_credential(ctx=mcp_context_client, configuration_id='cfg-org-1')
-
-    assert result.git_clone_url == 'https://x-access-token:ghs_a%2Fb@github.com/acme/sales-app.git'
-    assert result.secret == 'ghs_a/b'
-    assert result.credential_id is None
-    assert result.expires_at == '2026-11-12T12:00:00Z'
-    ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1', permissions='readWrite')
-    ds_client.create_app_git_credential.assert_not_called()
-
-
-@pytest.mark.parametrize('permissions', ['readOnly', 'readWrite'])
-@pytest.mark.asyncio
-async def test_create_python_js_data_app_git_credential_passes_the_permissions_to_the_organization_token(
-    mocker, mcp_context_client: Context, permissions: str
-) -> None:
-    ds_client = _mock_customer_repo(mocker, mcp_context_client)
-    ds_client.create_app_git_access_token = mocker.AsyncMock(
-        return_value=AppGitAccessTokenResponse(
-            username='x-access-token', token='ghs_a', expires_at='2026-11-12T12:00:00Z'
-        )
-    )
-
     result = await create_python_js_data_app_git_credential(
         ctx=mcp_context_client, configuration_id='cfg-org-1', permissions=permissions
     )
 
     assert result.permissions == permissions
+    assert result.git_clone_url == 'https://x-access-token:ghs_a%2Fb@github.com/acme/sales-app.git'
+    assert result.secret == 'ghs_a/b'
+    assert result.credential_id is None
+    assert result.expires_at == '2026-11-12T12:00:00Z'
     ds_client.create_app_git_access_token.assert_awaited_once_with('app-org-1', permissions=permissions)
+    ds_client.create_app_git_credential.assert_not_called()
 
 
 @pytest.mark.asyncio
