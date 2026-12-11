@@ -5244,6 +5244,36 @@ async def test_create_python_js_data_app_git_credential_refuses_customer_repo(
         ds_client.create_app_git_credential.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'match'),
+    [
+        ((400, 'Write permissions not approved yet.'), 'access is waiting for approval.*owner of the GitHub'),
+        ((400, 'Your role does not allow this action.'), 'may lack the permission to read'),
+        ((502, 'OAuth service did not confirm access'), 'support reading customer GitHub repositories.*do not retry'),
+    ],
+    ids=['not_approved', 'role', 'bad_gateway'],
+)
+async def test_create_python_js_data_app_git_credential_read_only_errors_do_not_talk_about_pushing(
+    mocker, mcp_context_client: Context, error: tuple[int, str], match: str
+) -> None:
+    """A caller that only reads the code gets no push or write-access remedy."""
+    ds_client = _mock_customer_repo(mocker, mcp_context_client)
+    ds_client.create_app_git_access_token = mocker.AsyncMock(
+        side_effect=_http_error(error[0], _sandboxes_error(*error))
+    )
+
+    with pytest.raises(ValueError, match=match) as exc_info:
+        await create_python_js_data_app_git_credential(
+            ctx=mcp_context_client, configuration_id='cfg-org-1', permissions='readOnly'
+        )
+
+    message = str(exc_info.value).split('API error:')[0].lower()
+    assert 'push' not in message
+    assert 'write' not in message
+    assert 'read-only role' not in message
+
+
 def _draft(url: str | None, run_state: str = 'neverRun', git_branch: str = 'feat') -> DraftResponse:
     return DraftResponse(id='d-1', url=url, git_branch=git_branch, run_state=run_state, created_at='t')
 

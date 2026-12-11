@@ -2505,10 +2505,13 @@ async def _create_access_token(
 ) -> AppGitAccessTokenResponse:
     """A token with the given permissions for an app cloned through the organization's GitHub connection.
 
-    - 400 about unapproved permissions: the GitHub organization owner must approve the GitHub App's write access.
-    - 400 otherwise: the caller cannot push (read-only role) or the organization connection is broken.
-    - 502/503: the stack cannot issue write tokens, or GitHub did not confirm write access.
+    - 400 about unapproved permissions: the GitHub organization owner must approve the GitHub App's access.
+    - 400 otherwise: the caller lacks the permission (a read-only role cannot push) or the organization connection
+      is broken.
+    - 502/503: the stack cannot issue the token, or GitHub did not confirm the access.
     """
+    write = permissions == 'readWrite'
+    kind = 'push' if write else 'read'
     try:
         return await client.data_science_client.create_app_git_access_token(
             data_app.data_app_id, permissions=permissions
@@ -2520,22 +2523,25 @@ async def _create_access_token(
         if status == HTTPStatus.BAD_REQUEST:
             if _WRITE_NOT_APPROVED in api_error.lower():
                 hint = (
-                    "Kai cannot push to it yet: the Keboola GitHub App's write access is waiting for approval. An "
-                    'owner of the GitHub organization approves it in the GitHub organization settings under GitHub Apps.'
+                    f"Kai cannot {'push to' if write else 'read'} it yet: the Keboola GitHub App's "
+                    f"{'write ' if write else ''}access is waiting for approval. An owner of the GitHub organization "
+                    'approves it in the GitHub organization settings under GitHub Apps.'
                 )
             else:
                 hint = _organization_git_error_hint(api_error) or (
                     'The user may lack the permission to change this app: a read-only role cannot push.'
+                    if write
+                    else 'The user may lack the permission to read the repository of this app.'
                 )
             raise InvalidArgumentError(
-                f'Could not get a push token for data app "{cfg}". {hint} Tell the user. API error: {api_error}'
+                f'Could not get a {kind} token for data app "{cfg}". {hint} Tell the user. API error: {api_error}'
             ) from e
         if status >= HTTPStatus.INTERNAL_SERVER_ERROR:
             hint = _organization_git_error_hint(api_error) or (
-                'This stack may not support pushing to customer GitHub repositories yet. Tell the user to contact '
-                'Keboola support; do not retry in a loop.'
+                f"This stack may not support {'pushing to' if write else 'reading'} customer GitHub repositories yet. "
+                'Tell the user to contact Keboola support; do not retry in a loop.'
             )
-            raise ValueError(f'Could not get a push token for data app "{cfg}". {hint} API error: {api_error}') from e
+            raise ValueError(f'Could not get a {kind} token for data app "{cfg}". {hint} API error: {api_error}') from e
         raise
 
 
