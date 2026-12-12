@@ -849,6 +849,26 @@ def test_inject_query_to_source_code_removes_every_detected_legacy_block(source_
     assert result.count('def query_data') == 1
     assert result.count('# ### INJECTED_CODE ####') == 1
     assert _uses_deprecated_query_endpoint({'parameters': {'script': [result]}}) is False
+
+
+def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder():
+    """`{QUERY_DATA_FUNCTION}` plus the legacy snippet: stripping the legacy snippet is what keeps a
+    single query_data definition here (the marker-block replacement alone would not cover this input)."""
+    source_code = (
+        'header\n{QUERY_DATA_FUNCTION}\n'
+        f'{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\n'
+        'footer\n'
+    )
+
+    result = _inject_query_to_source_code(source_code, 'snowflake')
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE not in result
+    assert '{QUERY_DATA_FUNCTION}' not in result
+    assert result.count('def query_data') == 1
+    assert _uses_deprecated_query_endpoint({'parameters': {'script': [result]}}) is False
+
+
 @pytest.mark.parametrize(
     ('configuration', 'expected'),
     [
