@@ -268,8 +268,9 @@ def _strip_legacy_injected_blocks(source_code: str) -> str:
 DEPRECATED_QUERY_ENDPOINT_NOTICE = (
     'This data app still uses the deprecated Storage API workspace query endpoint '
     '(`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) in its injected `query_data` function. '
-    'Call `modify_streamlit_data_app` with the app source code (without changing it) to replace that function '
-    'with the Query Service version.'
+    'Call `modify_streamlit_data_app` with the app source code to replace the injected function with the '
+    'Query Service version: the whole injected block is replaced, so any edits made inside `query_data` '
+    'are lost, and the app must be redeployed (`deploy_data_app`) for the change to take effect.'
 )
 
 # Type of the authentication used in the data app
