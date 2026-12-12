@@ -270,7 +270,9 @@ DEPRECATED_QUERY_ENDPOINT_NOTICE = (
     '(`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) in its injected `query_data` function. '
     'Call `modify_streamlit_data_app` with the app source code to replace the injected function with the '
     'Query Service version: the whole injected block is replaced, so any edits made inside `query_data` '
-    'are lost, and the app must be redeployed (`deploy_data_app`) for the change to take effect.'
+    'are lost, and the app must be redeployed (`deploy_data_app`) for the change to take effect. '
+    'Note that the Query Service returns SQL NULL as null (None in Python), where the legacy endpoint '
+    'returned an empty string.'
 )
 
 # Type of the authentication used in the data app
