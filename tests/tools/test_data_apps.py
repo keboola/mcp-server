@@ -1357,6 +1357,84 @@ async def test_modify_streamlit_data_app_folder(
         assert result.change_summary is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('updated_script', 'source_code', 'expect_hint'),
+    [
+        # an update without `source_code` keeps the legacy block: the hint must be present
+        pytest.param([_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE], None, True, id='update_without_source_keeps_legacy'),
+        # an update with `source_code` migrates the app: the hint must be absent
+        pytest.param(
+            [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE],
+            'import streamlit as st\n{QUERY_DATA_FUNCTION}\nst.write("hello")',
+            False,
+            id='update_with_source_migrates',
+        ),
+    ],
+)
+async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+    updated_script: list,
+    source_code: str | None,
+    expect_hint: bool,
+) -> None:
+    """The user-visible half of the deprecation feature: the change_summary hint is present when an
+    update keeps the legacy injected query_data and absent once an update with source_code migrated it."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='default')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    updated_config = {
+        'parameters': {'script': updated_script},
+        'storage': {},
+        'authorization': {'app_proxy': {'auth_providers': [], 'auth_rules': []}},
+    }
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(return_value=updated_config)
+
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='default',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={'parameters': {'script': [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE]}},
+        state='stopped',
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    mocker.patch(
+        'keboola_mcp_server.tools.data_apps.modify_streamlit_data_app_internal',
+        mocker.AsyncMock(return_value=(existing_data_app, updated_config, None)),
+    )
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=source_code,
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    if expect_hint:
+        assert result.change_summary is not None
+        assert DEPRECATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+    else:
+        assert DEPRECATED_QUERY_ENDPOINT_NOTICE not in (result.change_summary or '')
+
+
 @pytest.mark.parametrize(
     ('configuration_id', 'fail_at', 'state', 'expected_response'),
     [
