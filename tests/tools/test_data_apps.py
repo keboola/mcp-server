@@ -32,6 +32,7 @@ from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.links import Link
 from keboola_mcp_server.mcp import toon_serializer_compact
 from keboola_mcp_server.tools.data_apps import (
+    DEPRECATED_QUERY_ENDPOINT_NOTICE,
     _APP_RUN_LOG_LINES,
     _APP_RUN_MESSAGE_LIMIT,
     _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
@@ -3623,6 +3624,32 @@ def test_data_app_from_api_responses_reads_git_branch(
 
     assert data_app.git_branch == expected_branch
     assert data_app.git_auth_type == expected_auth_type
+
+
+@pytest.mark.parametrize(
+    ('script', 'expect_notice'),
+    [
+        ([_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE, 'import streamlit'], True),
+        ([_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE], False),
+        (['print(1)'], False),
+        ([], False),
+    ],
+    ids=['legacy-snippet', 'query-service-snippet', 'plain-script', 'empty-script'],
+)
+def test_data_app_from_api_responses_sets_deprecation_notice(script: list, expect_notice: bool) -> None:
+    """The deprecation_notice wiring: set exactly when the stored script still has the legacy injected
+    query_data calling the deprecated Storage API workspace query endpoint."""
+    api_configuration = ConfigurationAPIResponse.model_validate(
+        {'componentId': DATA_APP_COMPONENT_ID, 'id': 'cfg-123', 'name': 'app', 'version': 5}
+        | {'configuration': {'parameters': {'script': script}}}
+    )
+
+    data_app = DataApp.from_api_responses(_make_data_app_response(), api_configuration)
+
+    if expect_notice:
+        assert data_app.deprecation_notice == DEPRECATED_QUERY_ENDPOINT_NOTICE
+    else:
+        assert data_app.deprecation_notice is None
 
 
 # ===== Tests for modify_python_js_data_app draft create path =====
