@@ -506,6 +506,40 @@ def test_query_service_query_data_stops_on_short_page_without_total_count(mocker
     assert len(result_calls) == 1
 
 
+def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeypatch) -> None:
+    """BigQuery TIMESTAMP values arrive via the Query Service as Go-formatted strings
+    ("2024-01-02 03:04:05 +0000 UTC"), which pd.to_datetime turns into NaT. The snippet rewrites them
+    to ISO 8601; other values (including NULL -> None) pass through unchanged."""
+    query_data, calls = _load_query_data_function(
+        _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        [
+            {
+                'status': 'completed',
+                'columns': [{'name': 'ts'}, {'name': 'note'}],
+                'numberOfRows': 3,
+                'data': [
+                    ['2024-01-02 03:04:05 +0000 UTC', 'x'],
+                    ['2024-01-02 03:04:05.123456 -0500 EST', None],
+                    ['not a timestamp', '2024-01-02'],
+                ],
+            }
+        ],
+        mocker,
+    )
+    monkeypatch.setenv('BRANCH_ID', '123')
+    monkeypatch.setenv('WORKSPACE_ID', '456')
+    monkeypatch.setenv('KBC_TOKEN', 'test-token')
+    monkeypatch.setenv('KBC_URL', 'https://connection.keboola.com')
+
+    result = query_data('SELECT * FROM test')
+
+    assert result == [
+        {'ts': '2024-01-02T03:04:05+00:00', 'note': 'x'},
+        {'ts': '2024-01-02T03:04:05.123456-05:00', 'note': None},
+        {'ts': 'not a timestamp', 'note': '2024-01-02'},
+    ]
+
+
 def test_build_data_app_config_merges_defaults_and_secrets():
     name = 'My App'
     src = "print('hello')"

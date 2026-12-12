@@ -1,12 +1,29 @@
 # ### INJECTED_CODE ####
 # ### QUERY DATA FUNCTION ####
 import os
+import re
 import time
 
 import httpx
 import pandas as pd
 
 _RESULTS_PAGE_SIZE = 500
+
+# The Query Service renders BigQuery TIMESTAMP values through Go's default formatting, e.g.
+# "2024-01-02 03:04:05 +0000 UTC", which pd.to_datetime cannot parse (NaT with errors='coerce',
+# an error without). Rewrite it to ISO 8601 so the usual pd.to_datetime conversions work.
+_GO_TIMESTAMP_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?) ([+-])(\d{2})(\d{2}) [A-Za-z][A-Za-z0-9_/]*$'
+)
+
+
+def _normalize_timestamp_value(value):
+    if isinstance(value, str):
+        match = _GO_TIMESTAMP_RE.match(value)
+        if match:
+            date, time_part, sign, hours, minutes = match.groups()
+            return f'{date}T{time_part}{sign}{hours}:{minutes}'
+    return value
 
 
 def query_data(query: str) -> pd.DataFrame:
@@ -100,7 +117,9 @@ def query_data(query: str) -> pd.DataFrame:
             elif len(page_rows) < _RESULTS_PAGE_SIZE:
                 break
 
-        data_rows = [dict(zip(columns, row)) for row in all_rows]
+        data_rows = [
+            {key: _normalize_timestamp_value(value) for key, value in zip(columns, row)} for row in all_rows
+        ]
         return pd.DataFrame(data_rows)
 
 
