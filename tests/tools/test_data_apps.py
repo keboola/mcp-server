@@ -32,11 +32,11 @@ from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.links import Link
 from keboola_mcp_server.mcp import toon_serializer_compact
 from keboola_mcp_server.tools.data_apps import (
-    DEPRECATED_QUERY_ENDPOINT_NOTICE,
     _APP_RUN_LOG_LINES,
     _APP_RUN_MESSAGE_LIMIT,
     _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
     _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+    DEPRECATED_QUERY_ENDPOINT_NOTICE,
     MAX_DNS_LABEL_LENGTH,
     AppRunInfo,
     ChangedGitRepositoryOutput,
@@ -510,7 +510,7 @@ def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeyp
     """BigQuery TIMESTAMP values arrive via the Query Service as Go-formatted strings
     ("2024-01-02 03:04:05 +0000 UTC"), which pd.to_datetime turns into NaT. The snippet rewrites them
     to ISO 8601; other values (including NULL -> None) pass through unchanged."""
-    query_data, calls = _load_query_data_function(
+    query_data, _calls = _load_query_data_function(
         _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
         [
             {
@@ -889,11 +889,7 @@ def test_inject_query_to_source_code_removes_every_detected_legacy_block(source_
 def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder():
     """`{QUERY_DATA_FUNCTION}` plus the legacy snippet: stripping the legacy snippet is what keeps a
     single query_data definition here (the marker-block replacement alone would not cover this input)."""
-    source_code = (
-        'header\n{QUERY_DATA_FUNCTION}\n'
-        f'{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\n'
-        'footer\n'
-    )
+    source_code = f'header\n{{QUERY_DATA_FUNCTION}}\n{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\nfooter\n'
 
     result = _inject_query_to_source_code(source_code, 'snowflake')
 
@@ -992,9 +988,7 @@ def test_uses_deprecated_query_endpoint_scans_many_unterminated_markers_block_by
     not by one pattern backtracking over the whole text (review hardening: 54 KB used to take ~4 s)."""
     markers = '# ### INJECTED_CODE ####\n' * 4000
     assert _uses_deprecated_query_endpoint({'parameters': {'script': [markers]}}) is False
-    assert (
-        _uses_deprecated_query_endpoint({'parameters': {'script': [markers + '/workspaces/123/query']}}) is True
-    )
+    assert _uses_deprecated_query_endpoint({'parameters': {'script': [markers + '/workspaces/123/query']}}) is True
 
 
 def test_get_query_function_code_selects_snippets():

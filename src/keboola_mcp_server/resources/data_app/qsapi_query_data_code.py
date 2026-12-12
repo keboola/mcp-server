@@ -117,9 +117,7 @@ def query_data(query: str) -> pd.DataFrame:
             elif len(page_rows) < _RESULTS_PAGE_SIZE:
                 break
 
-        data_rows = [
-            {key: _normalize_timestamp_value(value) for key, value in zip(columns, row)} for row in all_rows
-        ]
+        data_rows = [{key: _normalize_timestamp_value(value) for key, value in zip(columns, row)} for row in all_rows]
         return pd.DataFrame(data_rows)
 
 

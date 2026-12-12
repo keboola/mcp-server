@@ -1,9 +1,9 @@
 import asyncio
 import copy
-from bisect import bisect_left
 import logging
 import re
 import uuid
+from bisect import bisect_left
 from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
