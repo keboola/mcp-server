@@ -1,9 +1,10 @@
 import asyncio
 import copy
+from bisect import bisect_left
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from importlib import resources
@@ -195,14 +196,79 @@ INJECTED_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 
-# The injected block of an app generated before the Query Service snippet: it posts to the Storage API workspace
-# `.../workspaces/<id>/query` endpoint (the Query Service one ends with `/queries`). Matching the marker block and the
-# path, not the exact text, keeps it detected after the customer edited the function body.
-_LEGACY_INJECTED_QUERY_RE = re.compile(
-    r'#\s###\sINJECTED_CODE\s####(?:(?!#\s###\sEND_OF_INJECTED_CODE\s####).)*?'
-    r'/workspaces/[^\s\'"]*/query(?!\w)',
-    re.DOTALL,
-)
+_INJECTED_CODE_START_RE = re.compile(r'#\s*###\s*INJECTED_CODE\s*####')
+_INJECTED_CODE_END_RE = re.compile(r'#\s*###\s*END_OF_INJECTED_CODE\s*####')
+# The deprecated workspace query endpoint path inside an injected block (the Query Service one ends with
+# `/queries`). The workspace id segment excludes `/`, so only a real `/workspaces/<id>/query` path matches.
+_LEGACY_QUERY_PATH_RE = re.compile(r"/workspaces/[^\s/'\"/]*/query(?!\w)")
+
+
+def _iter_injected_blocks(text: str) -> Iterator[tuple[int, int, int, int]]:
+    """Yield `(start, stop, content_start, content_stop)` of every `INJECTED_CODE` block: from the start
+    marker to the next `END_OF_INJECTED_CODE` marker, or to the end of the text when the end marker is
+    missing. The block content is the `text[content_start:content_stop]` slice, searched in place.
+
+    Scanning block by block keeps a crafted stored script with many unterminated start markers or
+    `/workspaces/` repeats linear, instead of letting one big pattern backtrack quadratically over the
+    whole text (this runs synchronously in `DataApp.from_api_responses`).
+    """
+    pos = 0
+    cached_end: tuple[int, re.Match[str] | None] | None = None
+    while True:
+        start = _INJECTED_CODE_START_RE.search(text, pos)
+        if start is None:
+            return
+        if cached_end is not None and cached_end[0] <= start.end():
+            end = cached_end[1]
+        else:
+            end = _INJECTED_CODE_END_RE.search(text, start.end())
+            cached_end = (start.end(), end)
+        content_start = start.end()
+        content_stop = end.start() if end is not None else len(text)
+        yield start.start(), (end.end() if end is not None else len(text)), content_start, content_stop
+        pos = start.end()
+
+
+def _legacy_query_path_positions(text: str) -> list[int]:
+    """Positions of every deprecated `/workspaces/<id>/query` path in the text, found in one linear pass."""
+    return [match.start() for match in _LEGACY_QUERY_PATH_RE.finditer(text)]
+
+
+def _block_has_legacy_query_path(content_start: int, content_stop: int, path_positions: list[int]) -> bool:
+    """Whether any precomputed deprecated-path position falls into the block's content range."""
+    i = bisect_left(path_positions, content_start)
+    return i < len(path_positions) and path_positions[i] < content_stop
+
+
+def _has_legacy_query_path_in_injected_blocks(text: str) -> bool:
+    """Whether any `INJECTED_CODE` block contains the deprecated workspace query endpoint path."""
+    path_positions = _legacy_query_path_positions(text)
+    if not path_positions:
+        return False
+    return any(
+        _block_has_legacy_query_path(content_start, content_stop, path_positions)
+        for _, _, content_start, content_stop in _iter_injected_blocks(text)
+    )
+
+
+def _strip_legacy_injected_blocks(source_code: str) -> str:
+    """Remove every `INJECTED_CODE` block that contains the deprecated workspace query endpoint path
+    (including blocks whose `END_OF_INJECTED_CODE` marker is missing), so reinjecting the current
+    snippet actually migrates the app instead of leaving a legacy `query_data` behind."""
+    path_positions = _legacy_query_path_positions(source_code)
+    if not path_positions:
+        return source_code
+    parts: list[str] = []
+    last = 0
+    for start, stop, content_start, content_stop in _iter_injected_blocks(source_code):
+        if start < last:
+            continue  # inside an already removed block
+        if _block_has_legacy_query_path(content_start, content_stop, path_positions):
+            parts.append(source_code[last:start])
+            last = stop
+    parts.append(source_code[last:])
+    return ''.join(parts)
+
 
 DEPRECATED_QUERY_ENDPOINT_NOTICE = (
     'This data app still uses the deprecated Storage API workspace query endpoint '
@@ -4468,7 +4534,8 @@ def _uses_deprecated_query_endpoint(configuration: Mapping[str, Any]) -> bool:
     script = parameters.get('script') if isinstance(parameters, Mapping) else None
     if not isinstance(script, list):
         return False
-    return _LEGACY_INJECTED_QUERY_RE.search('\n'.join(line for line in script if isinstance(line, str))) is not None
+    text = '\n'.join(line for line in script if isinstance(line, str))
+    return _has_legacy_query_path_in_injected_blocks(text)
 
 
 def _strip_injected_query_code(source_code: str) -> str:

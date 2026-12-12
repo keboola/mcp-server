@@ -835,6 +835,36 @@ def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
             },
             True,
         ),
+        # a legacy block whose END marker was lost is still detected (its content runs to the end of the script)
+        (
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            'def query_data(q):\n'
+                            "        url = f'{kbc_url}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+                        )
+                    ]
+                }
+            },
+            True,
+        ),
+        # the workspace id segment excludes `/`, so a nested path does not match
+        (
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            "        url = f'{kbc_url}/v2/storage/branch/{b}/workspaces/{w}/sub/query'\n"
+                            '# ### END_OF_INJECTED_CODE ####\n'
+                        )
+                    ]
+                }
+            },
+            False,
+        ),
         ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, False),
         # the path outside of the marker block is the app's own code
         (
@@ -854,6 +884,8 @@ def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
     ids=[
         'legacy',
         'legacy-edited',
+        'legacy-unterminated',
+        'legacy-slash-in-id',
         'query-service',
         'path-outside-block',
         'empty-script',
@@ -863,6 +895,16 @@ def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
 )
 def test_uses_deprecated_query_endpoint(configuration: dict, expected: bool):
     assert _uses_deprecated_query_endpoint(configuration) is expected
+
+
+def test_uses_deprecated_query_endpoint_scans_many_unterminated_markers_block_by_block():
+    """A crafted script with many unterminated start markers must be scanned block by block (linear),
+    not by one pattern backtracking over the whole text (review hardening: 54 KB used to take ~4 s)."""
+    markers = '# ### INJECTED_CODE ####\n' * 4000
+    assert _uses_deprecated_query_endpoint({'parameters': {'script': [markers]}}) is False
+    assert (
+        _uses_deprecated_query_endpoint({'parameters': {'script': [markers + '/workspaces/123/query']}}) is True
+    )
 
 
 def test_get_query_function_code_selects_snippets():
