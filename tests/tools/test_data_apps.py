@@ -814,6 +814,41 @@ def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
     assert result.endswith('df = query_data("SELECT 1")\n')
 
 
+def _edited_legacy_snippet() -> str:
+    # the customer changed the URL building, the marker block and the path remain
+    return _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE.replace(
+        "f'{kbc_url}/v2/storage/branch/{branch_id}/workspaces/{workspace_id}/query'",
+        "f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'",
+    )
+
+
+@pytest.mark.parametrize(
+    ('source_template', 'dialect'),
+    [
+        # Query Service snippet already present plus a leftover legacy block: the early return must
+        # still remove the legacy block, otherwise it shadows the new query_data and the notice loops.
+        ('{qs}\n{legacy}\ndf = query_data("SELECT 1")\n', 'bigquery'),
+        # two edited legacy blocks: both must go, not just the first complete marker block
+        ('{edited}\n{edited}\nprint(1)\n', 'snowflake'),
+        # a legacy block whose END marker was lost: its content runs to the end of the script
+        ('{no_end}\nprint(1)\n', 'bigquery'),
+    ],
+    ids=['qs-plus-legacy', 'two-edited-legacy', 'legacy-without-end-marker'],
+)
+def test_inject_query_to_source_code_removes_every_detected_legacy_block(source_template: str, dialect: str):
+    source_code = source_template.format(
+        qs=_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        legacy=_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
+        edited=_edited_legacy_snippet(),
+        no_end=_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE.replace('# ### END_OF_INJECTED_CODE ####', ''),
+    )
+
+    result = _inject_query_to_source_code(source_code, dialect)
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert result.count('def query_data') == 1
+    assert result.count('# ### INJECTED_CODE ####') == 1
+    assert _uses_deprecated_query_endpoint({'parameters': {'script': [result]}}) is False
 @pytest.mark.parametrize(
     ('configuration', 'expected'),
     [

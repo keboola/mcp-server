@@ -212,21 +212,16 @@ def _iter_injected_blocks(text: str) -> Iterator[tuple[int, int, int, int]]:
     `/workspaces/` repeats linear, instead of letting one big pattern backtrack quadratically over the
     whole text (this runs synchronously in `DataApp.from_api_responses`).
     """
-    pos = 0
-    cached_end: tuple[int, re.Match[str] | None] | None = None
-    while True:
-        start = _INJECTED_CODE_START_RE.search(text, pos)
-        if start is None:
-            return
-        if cached_end is not None and cached_end[0] <= start.end():
-            end = cached_end[1]
-        else:
-            end = _INJECTED_CODE_END_RE.search(text, start.end())
-            cached_end = (start.end(), end)
+    starts = list(_INJECTED_CODE_START_RE.finditer(text))
+    ends = list(_INJECTED_CODE_END_RE.finditer(text))
+    ei = 0
+    for start in starts:
+        while ei < len(ends) and ends[ei].start() < start.end():
+            ei += 1
+        end = ends[ei] if ei < len(ends) else None
         content_start = start.end()
         content_stop = end.start() if end is not None else len(text)
         yield start.start(), (end.end() if end is not None else len(text)), content_start, content_stop
-        pos = start.end()
 
 
 def _legacy_query_path_positions(text: str) -> list[int]:
@@ -4542,12 +4537,16 @@ def _strip_injected_query_code(source_code: str) -> str:
     """
     Removes injected query_data function code to keep the generated source consistent when reinjecting the code.
 
+    Besides the exact current snippets, this removes every INJECTED_CODE block that still contains the
+    deprecated workspace query path (including edited blocks and blocks whose END marker is missing), so
+    the migration actually removes what the deprecation detection flags.
+
     :param source_code: The source code of the data app
     :return: The source code with the injected query_data function code removed
     """
     for snippet in (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE):
         source_code = source_code.replace(snippet, '')
-    return source_code
+    return _strip_legacy_injected_blocks(source_code)
 
 
 def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
@@ -4564,7 +4563,9 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
 
     query_function_code = _get_query_function_code(sql_dialect)
     if query_function_code in source_code and '{QUERY_DATA_FUNCTION}' not in source_code:
-        return source_code
+        # Keep the current Query Service function, but still drop any legacy injected block the
+        # deprecation detection flags, so an update migrates instead of looping on the notice.
+        return _strip_legacy_injected_blocks(source_code)
 
     # remove existing injected code to keep the code in sync with the current SQL dialect
     source_code = _strip_injected_query_code(source_code)
