@@ -6,7 +6,9 @@ those legacy blocks in a stored script, strips the terminated ones when the snip
 provides the deprecation notices surfaced with the app.
 """
 
+import io
 import re
+import tokenize
 from collections.abc import Iterator, Mapping
 from typing import Any
 
@@ -143,6 +145,82 @@ def script_text(configuration: Mapping[str, Any]) -> str:
     if not isinstance(script, list):
         return ''
     return '\n'.join(line for line in script if isinstance(line, str))
+
+
+_FUTURE_IMPORT_LINE_RE = re.compile(r'^\s*from\s+__future__\s+import\b')
+
+
+def snippet_insertion_offset(source_code: str) -> int:
+    """The offset just past the leading blank lines, comments, the module docstring and every
+    `from __future__ import ...` statement of `source_code`, so a snippet prepended at that offset
+    keeps a `from __future__ import` at the top of the file and the resulting script still compiles.
+
+    The scan stops at an `INJECTED_CODE` start marker comment: a stored script that begins with an
+    (unterminated) injected block must keep that block intact at the top, so the snippet goes before it.
+    """
+    lines = source_code.splitlines(keepends=True)
+    try:
+        tokens = [
+            token
+            for token in tokenize.generate_tokens(io.StringIO(source_code).readline)
+            if token.type not in (tokenize.ENCODING, tokenize.INDENT, tokenize.DEDENT)
+        ]
+    except (tokenize.TokenError, SyntaxError):
+        # not tokenizable (e.g. an unterminated string in a broken stored script): fall back to a
+        # line scan that still keeps single-line `from __future__ import` statements on top
+        offset = 0
+        for line in lines:
+            stripped = line.strip()
+            if (
+                not stripped or stripped.startswith('#') or _FUTURE_IMPORT_LINE_RE.match(line)
+            ) and _INJECTED_CODE_START_RE.match(stripped) is None:
+                offset += len(line)
+            else:
+                break
+        return offset
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.type in (tokenize.COMMENT, tokenize.NL):
+            if token.type == tokenize.COMMENT and _INJECTED_CODE_START_RE.match(token.string) is not None:
+                # an injected-block start marker: the snippet must go before the whole block
+                row, col = token.start
+                return sum(len(line) for line in lines[: row - 1]) + col
+            index += 1
+            continue
+        if token.type == tokenize.NEWLINE:
+            index += 1
+            continue
+        if token.type == tokenize.STRING:
+            # the module docstring (or a leading string expression) stays ahead of the snippet
+            index += 1
+            continue
+        if (
+            token.type == tokenize.NAME
+            and token.string == 'from'
+            and index + 2 < len(tokens)
+            and tokens[index + 1].string == '__future__'
+            and tokens[index + 2].string == 'import'
+        ):
+            # a `from __future__ import ...` statement, possibly parenthesized over several lines
+            index += 3
+            while index < len(tokens) and tokens[index].type != tokenize.NEWLINE:
+                index += 1
+            continue
+        row, col = token.start
+        return sum(len(line) for line in lines[: row - 1]) + col
+    return len(source_code)
+
+
+def query_service_function_overrides_legacy_block(configuration: Mapping[str, Any], query_service_code: str) -> bool:
+    """True when the stored script still contains an unterminated legacy block, but the Query Service
+    `query_data` snippet sits below it (e.g. injected through a `{QUERY_DATA_FUNCTION}` placeholder), so
+    the later snippet definition overrides the legacy one and the app runs against the Query Service."""
+    text = script_text(configuration)
+    snippet_at = text.find(query_service_code)
+    if snippet_at < 0:
+        return False
+    return any(not terminated and start < snippet_at for start, _stop, terminated in _legacy_blocks(text))
 
 
 def deprecated_query_endpoint_notice(configuration: Mapping[str, Any]) -> str | None:

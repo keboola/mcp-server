@@ -568,20 +568,22 @@ def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeyp
     """BigQuery TIMESTAMP values arrive via the Query Service as Go-formatted strings
     ("2024-01-02 03:04:05 +0000 UTC"), which pd.to_datetime turns into NaT. The snippet rewrites them
     to ISO 8601 with always exactly six fraction digits -- Go trims trailing zeros, so one column can mix
-    "03:04:05", "03:04:05.5" and "03:04:05.123456", and pd.to_datetime infers the format from the first
-    value, turning the differently shaped ones into NaT. Other values (including NULL -> None) pass
-    through unchanged."""
+    "03:04:05", "03:04:05.5", "03:04:05.123456" and 9-digit nanoseconds "03:04:05.123456789", and
+    pd.to_datetime infers the format from the first value, turning the differently shaped ones into
+    NaT. The nanosecond value locks in that the fraction is truncated to six digits. Other values
+    (including NULL -> None) pass through unchanged."""
     query_data, _calls = _load_query_data_function(
         _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
         [
             {
                 'status': 'completed',
                 'columns': [{'name': 'ts'}, {'name': 'note'}],
-                'numberOfRows': 4,
+                'numberOfRows': 5,
                 'data': [
                     ['2024-01-02 03:04:05 +0000 UTC', 'x'],
                     ['2024-01-02 03:04:05.5 +0000 UTC', None],
                     ['2024-01-02 03:04:05.123456 -0500 EST', 'y'],
+                    ['2024-01-02 03:04:05.123456789 +0000 UTC', 'z'],
                     ['not a timestamp', '2024-01-02'],
                 ],
             }
@@ -599,6 +601,7 @@ def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeyp
         {'ts': '2024-01-02T03:04:05.000000+00:00', 'note': 'x'},
         {'ts': '2024-01-02T03:04:05.500000+00:00', 'note': None},
         {'ts': '2024-01-02T03:04:05.123456-05:00', 'note': 'y'},
+        {'ts': '2024-01-02T03:04:05.123456+00:00', 'note': 'z'},
         {'ts': 'not a timestamp', 'note': '2024-01-02'},
     ]
 
@@ -1078,6 +1081,51 @@ def test_inject_query_to_source_code_inserts_snippet_where_first_removed_block_w
     assert 'print("app")' in result
     assert result.count('def query_data') == 1
     compile(result, '<data-app>', 'exec')  # the future import must stay ahead of the snippet
+
+
+_UNTERMINATED_LEGACY_SCRIPT = (
+    '# ### INJECTED_CODE ####\n'
+    'import os\n'
+    '\n'
+    '\n'
+    'def query_data(query: str):\n'
+    "    url = f\"{os.environ['KBC_URL']}/v2/storage/branch/{b}/workspaces/{w}/query\"\n"
+    '    return url\n'
+)
+
+
+@pytest.mark.parametrize(
+    ('source_template',),
+    [
+        # a plain script with a leading `from __future__ import`
+        pytest.param('from __future__ import annotations\n\nprint("app")\n', id='plain-script'),
+        # an unterminated legacy script passed back as source_code, with a leading `from __future__ import`
+        pytest.param(
+            'from __future__ import annotations\n\n{no_end}\nprint("app")\n',
+            id='unterminated-legacy-script',
+        ),
+        # module docstring, comments and a future import all stay ahead of the prepended snippet
+        pytest.param(
+            '"""My app."""\n# a comment\nfrom __future__ import annotations\n\nimport streamlit\n',
+            id='docstring-comments-future-import',
+        ),
+    ],
+)
+def test_inject_query_to_source_code_prepend_keeps_future_import_first(source_template: str):
+    """When no terminated block was removed and no placeholder exists, the snippet is prepended -- but
+    after any leading module docstring / comments / `from __future__ import ...` statements, so the
+    future import stays the first statement of the file and the saved script does not raise a
+    SyntaxError."""
+    source_code = source_template.format(no_end=_UNTERMINATED_LEGACY_SCRIPT)
+
+    result = _inject_query_to_source_code(source_code, 'snowflake')
+
+    if 'from __future__' in result:
+        # the future import stays ahead of the snippet's imports, i.e. at the top of the file
+        assert result.index('from __future__ import annotations') < result.index(
+            _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
+        )
+    compile(result, '<data-app>', 'exec')  # no SyntaxError: the future import stays at the top
 
 
 def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder():
@@ -1668,6 +1716,69 @@ async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
         assert result.change_summary is not None
         assert DEPRECATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
         assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+
+
+@pytest.mark.asyncio
+async def test_modify_streamlit_data_app_change_summary_reports_migration_below_unterminated_legacy_block(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+) -> None:
+    """An app whose legacy injected block lost its END marker cannot be migrated by stripping, so the
+    unterminated warning stays. But when the update injects the Query Service `query_data` through a
+    `{QUERY_DATA_FUNCTION}` placeholder below that unterminated legacy block, the later Query Service
+    definition is the one that runs -- `change_summary` must then report the migration notice (NULL,
+    boolean and BYTES value changes + redeploy hint) alongside the unterminated warning."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='123')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    # encryption is a passthrough, so the config the tool inspects is the real updated one
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=lambda config, **kwargs: config)
+
+    unterminated_legacy = _LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='123',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={
+            'parameters': {
+                'script': [unterminated_legacy],
+                'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
+            },
+        },
+        state='stopped',
+        deprecation_notice=UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    # the placeholder sits below the unterminated legacy `def query_data`, so the injected Query
+    # Service function is defined later and overrides the legacy one at runtime
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=f'{unterminated_legacy}\n{{QUERY_DATA_FUNCTION}}\n',
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    assert result.change_summary is not None
+    assert UNTERMINATED_LEGACY_BLOCK_NOTICE in result.change_summary
+    assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
 
 
 @pytest.mark.parametrize(

@@ -48,7 +48,10 @@ from keboola_mcp_server.tools.components.utils import (
 from keboola_mcp_server.tools.constants import CONFIG_DIFF_PREVIEW_TAG
 from keboola_mcp_server.tools.data_app_injected_code import (
     MIGRATED_QUERY_ENDPOINT_NOTICE,
+    UNTERMINATED_LEGACY_BLOCK_NOTICE,
     deprecated_query_endpoint_notice,
+    query_service_function_overrides_legacy_block,
+    snippet_insertion_offset,
     strip_terminated_injected_blocks,
 )
 from keboola_mcp_server.tools.validation import ValidationContext, validate_storage_configuration_against_schema
@@ -1231,6 +1234,17 @@ async def modify_streamlit_data_app(
                 # unrelated `source_code` edit must not silently change how NULL, boolean and BYTES values
                 # arrive -- report the migration and those value changes in the change summary.
                 deprecation_hint = MIGRATED_QUERY_ENDPOINT_NOTICE
+            elif (
+                data_app_pre.deprecation_notice
+                and new_deprecation_notice == UNTERMINATED_LEGACY_BLOCK_NOTICE
+                and query_service_function_overrides_legacy_block(
+                    updated_config, _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
+                )
+            ):
+                # The snippet was injected below the unterminated legacy block (via a
+                # `{QUERY_DATA_FUNCTION}` placeholder), so the later Query Service definition is the one
+                # that runs: report the NULL/boolean/BYTES value changes next to the manual-fix warning.
+                deprecation_hint = f'{new_deprecation_notice}\n{MIGRATED_QUERY_ENDPOINT_NOTICE}'
             else:
                 deprecation_hint = new_deprecation_notice
             if _oidc_setup_required(written_authorization):
@@ -4488,7 +4502,13 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
         # `from __future__ import`) stays at the top of the file instead of ending up behind the snippet.
         return source_code[:removed_at] + query_function_code + source_code[removed_at:]
 
-    return f'{query_function_code}\n\n{source_code.lstrip()}'
+    # Prepend the snippet, but after any leading module docstring / comments / `from __future__ import`
+    # statements, so a future import stays the first statement of the file and the saved script compiles.
+    insert_at = snippet_insertion_offset(source_code)
+    head, tail = source_code[:insert_at], source_code[insert_at:].lstrip()
+    if not tail:
+        return f'{head}{query_function_code}'
+    return f'{head}{query_function_code}\n\n{tail}'
 
 
 def _get_secrets(workspace_id: str, branch_id: str) -> dict[str, Any]:
