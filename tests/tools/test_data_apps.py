@@ -34,6 +34,7 @@ from keboola_mcp_server.links import Link
 from keboola_mcp_server.mcp import toon_serializer_compact
 from keboola_mcp_server.tools.data_app_injected_code import (
     DEPRECATED_QUERY_ENDPOINT_NOTICE,
+    MIGRATED_QUERY_ENDPOINT_NOTICE,
     UNTERMINATED_LEGACY_BLOCK_NOTICE,
     deprecated_query_endpoint_notice,
 )
@@ -424,6 +425,10 @@ def test_inject_query_to_source_code_with_markers():
     assert result.startswith('import pandas as pd')
     assert query_code in result
     assert result.endswith("print('hello')\n")
+    # the old block must be gone: only one INJECTED_CODE block and one query_data definition remain
+    assert '# will be replaced' not in result
+    assert result.count('# ### INJECTED_CODE ####') == 1
+    assert result.count('def query_data') == 1
 
 
 def test_inject_query_to_source_code_with_placeholder():
@@ -595,6 +600,43 @@ def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeyp
         {'ts': '2024-01-02T03:04:05.500000+00:00', 'note': None},
         {'ts': '2024-01-02T03:04:05.123456-05:00', 'note': 'y'},
         {'ts': 'not a timestamp', 'note': '2024-01-02'},
+    ]
+
+
+def test_query_service_query_data_normalizes_bigquery_datetimes(mocker, monkeypatch) -> None:
+    """BigQuery DATETIME values arrive via the Query Service as civil.DateTime.String() output
+    ("2024-01-02T03:04:05" for whole seconds, "2024-01-02T03:04:05.123456789" otherwise), which also loses
+    values as NaT under pd.to_datetime when a column mixes the shapes. The snippet rewrites them to a
+    fixed six fraction digits. Other values pass through unchanged."""
+    query_data, _calls = _load_query_data_function(
+        _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        [
+            {
+                'status': 'completed',
+                'columns': [{'name': 'dt'}, {'name': 'note'}],
+                'numberOfRows': 4,
+                'data': [
+                    ['2024-01-02T03:04:05', 'x'],
+                    ['2024-01-02T03:04:05.5', None],
+                    ['2024-01-02T03:04:05.123456789', 'y'],
+                    ['not a datetime', 'plain'],
+                ],
+            }
+        ],
+        mocker,
+    )
+    monkeypatch.setenv('BRANCH_ID', '123')
+    monkeypatch.setenv('WORKSPACE_ID', '456')
+    monkeypatch.setenv('KBC_TOKEN', 'test-token')
+    monkeypatch.setenv('KBC_URL', 'https://connection.keboola.com')
+
+    result = query_data('SELECT * FROM test')
+
+    assert result == [
+        {'dt': '2024-01-02T03:04:05.000000', 'note': 'x'},
+        {'dt': '2024-01-02T03:04:05.500000', 'note': None},
+        {'dt': '2024-01-02T03:04:05.123456', 'note': 'y'},
+        {'dt': 'not a datetime', 'note': 'plain'},
     ]
 
 
@@ -1569,7 +1611,8 @@ async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
     expect_hint: bool,
 ) -> None:
     """The user-visible half of the deprecation feature: the change_summary hint is present when an
-    update keeps the legacy injected query_data and absent once an update with source_code migrated it.
+    update keeps the legacy injected query_data, and once an update with source_code migrated it the
+    summary reports the migration (and the NULL/boolean/BYTES value changes) instead of saying nothing.
     Drives the real `modify_streamlit_data_app_internal` (encryption is a passthrough), so the given
     `source_code` actually decides the outcome instead of a mocked-away return value."""
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
@@ -1599,6 +1642,7 @@ async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
             },
         },
         state='stopped',
+        deprecation_notice=DEPRECATED_QUERY_ENDPOINT_NOTICE,
     )
     mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
     keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
@@ -1618,8 +1662,12 @@ async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
     if expect_hint:
         assert result.change_summary is not None
         assert DEPRECATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+        assert MIGRATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
     else:
-        assert DEPRECATED_QUERY_ENDPOINT_NOTICE not in (result.change_summary or '')
+        # the update migrated the app: the summary reports the migration and the value changes
+        assert result.change_summary is not None
+        assert DEPRECATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
+        assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
 
 
 @pytest.mark.parametrize(

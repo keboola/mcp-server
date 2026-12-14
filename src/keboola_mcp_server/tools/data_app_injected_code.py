@@ -37,6 +37,14 @@ UNTERMINATED_LEGACY_BLOCK_NOTICE = (
     'it with the Query Service version, and redeploy (`deploy_data_app`) for the change to take effect.'
 )
 
+MIGRATED_QUERY_ENDPOINT_NOTICE = (
+    'The injected `query_data` function was migrated from the deprecated Storage API workspace query '
+    'endpoint (`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) to the Query Service, so values '
+    'now arrive differently: SQL NULL is null (None in Python) where the legacy endpoint returned an empty '
+    'string, booleans arrive as "true"/"false" instead of "1"/"", and BYTES columns arrive as a Go byte '
+    'list like "[104 105]". Redeploy the app (`deploy_data_app`) for the change to take effect.'
+)
+
 
 def iter_injected_blocks(text: str) -> Iterator[tuple[int, int, int, int, bool]]:
     """Yield `(start, stop, content_start, content_stop, terminated)` of every `INJECTED_CODE` block.
@@ -86,17 +94,45 @@ def strip_legacy_injected_blocks(source_code: str) -> tuple[str, int | None]:
     :return: the stripped source and the offset where the first block was removed (None when nothing was
         removed), so the new snippet can be inserted in place of the first removed block.
     """
+    return _strip_blocks(source_code, _legacy_blocks(source_code))
+
+
+def strip_terminated_injected_blocks(source_code: str) -> tuple[str, int | None]:
+    """Remove every terminated `INJECTED_CODE` block -- the exact current snippet included, plus edited,
+    legacy or leftover blocks an exact-text match would miss -- so reinjecting the snippet cannot leave
+    two `query_data` definitions behind where the lower one wins.
+
+    A block whose END marker is missing is never stripped: its content runs to the end of the file (or to
+    the next start marker), so removing it would silently delete the user's code. It is only detected, so
+    the deprecation notice can ask for a manual fix instead.
+
+    :return: the stripped source and the offset where the first block was removed (None when nothing was
+        removed), so the new snippet can be inserted in place of the first removed block.
+    """
+    return _strip_blocks(
+        source_code,
+        ((start, stop, terminated) for start, stop, _cs, _ct, terminated in iter_injected_blocks(source_code)),
+    )
+
+
+def _strip_blocks(text: str, blocks: Iterator[tuple[int, int, bool]]) -> tuple[str, int | None]:
+    """Remove every terminated block from `blocks` (yielded as `(start, stop, terminated)`); unterminated
+    blocks are kept. Returns the stripped text and the offset where the first block was removed (None when
+    nothing was removed), so a new snippet can be inserted in place of the first removed block."""
     parts: list[str] = []
     last = 0
     removed_at: int | None = None
-    for start, stop, terminated in _legacy_blocks(source_code):
+    for start, stop, terminated in blocks:
         if not terminated:
             continue
         if removed_at is None:
             removed_at = start
-        parts.append(source_code[last:start])
+        if text[stop : stop + 1] == '\n':
+            # the END marker match stops at '####', so also drop the newline right after it
+            stop += 1
+        parts.append(text[last:start])
         last = stop
-    parts.append(source_code[last:])
+    parts.append(text[last:])
     return ''.join(parts), removed_at
 
 

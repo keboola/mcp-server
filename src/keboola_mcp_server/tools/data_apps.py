@@ -47,9 +47,9 @@ from keboola_mcp_server.tools.components.utils import (
 )
 from keboola_mcp_server.tools.constants import CONFIG_DIFF_PREVIEW_TAG
 from keboola_mcp_server.tools.data_app_injected_code import (
+    MIGRATED_QUERY_ENDPOINT_NOTICE,
     deprecated_query_endpoint_notice,
-    iter_injected_blocks,
-    strip_legacy_injected_blocks,
+    strip_terminated_injected_blocks,
 )
 from keboola_mcp_server.tools.validation import ValidationContext, validate_storage_configuration_against_schema
 from keboola_mcp_server.workspace import WorkspaceManager
@@ -1225,7 +1225,14 @@ async def modify_streamlit_data_app(
             config_link = links_manager.get_data_app_config_link(configuration_id, name, False).url
             oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
             # The script was rewritten only when `source_code` was given; otherwise the stored one is unchanged.
-            deprecation_hint = deprecated_query_endpoint_notice(updated_config)
+            new_deprecation_notice = deprecated_query_endpoint_notice(updated_config)
+            if data_app_pre.deprecation_notice and new_deprecation_notice is None:
+                # The stored script still used the deprecated endpoint and this update migrated it, so an
+                # unrelated `source_code` edit must not silently change how NULL, boolean and BYTES values
+                # arrive -- report the migration and those value changes in the change summary.
+                deprecation_hint = MIGRATED_QUERY_ENDPOINT_NOTICE
+            else:
+                deprecation_hint = new_deprecation_notice
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
@@ -4443,23 +4450,16 @@ def _get_query_function_code(sql_dialect: str) -> str:
 
 def _strip_injected_query_code(source_code: str) -> tuple[str, int | None]:
     """
-    Removes injected query_data function code to keep the generated source consistent when reinjecting the code.
-
-    Besides the exact current snippet, this removes every terminated INJECTED_CODE block that still
-    contains the deprecated workspace query path (edited legacy blocks included), so the migration
-    actually removes what the deprecation detection flags. Unterminated blocks are never removed (see
-    `strip_legacy_injected_blocks`).
+    Removes every terminated injected `query_data` block to keep the generated source consistent when
+    reinjecting the code -- the exact current snippet included, plus edited, legacy or leftover blocks an
+    exact-text match would miss, so no leftover block can define a second `query_data` whose lower
+    definition wins. Unterminated blocks are never removed (see `strip_terminated_injected_blocks`).
 
     :param source_code: The source code of the data app
     :return: The source code with the injected query_data function code removed, and the offset where
         the first block was removed (None when nothing was removed)
     """
-    source_code, removed_at = strip_legacy_injected_blocks(source_code)
-    if _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in source_code:
-        if removed_at is None:
-            removed_at = source_code.index(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE)
-        source_code = source_code.replace(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, '')
-    return source_code, removed_at
+    return strip_terminated_injected_blocks(source_code)
 
 
 def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
@@ -4475,30 +4475,18 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
         return ''
 
     query_function_code = _get_query_function_code(sql_dialect)
-    if query_function_code in source_code and '{QUERY_DATA_FUNCTION}' not in source_code:
-        # Keep the current Query Service function, but still drop any terminated legacy injected block the
-        # deprecation detection flags, so an update migrates instead of looping on the notice.
-        stripped, _removed_at = strip_legacy_injected_blocks(source_code)
-        return stripped
-
-    # remove existing injected code to keep the code in sync with the current SQL dialect
+    # One path for every stored shape: stripping every terminated injected block first means the snippet
+    # lands at the placeholder, where the first removed block was, or at the top of the file -- never next
+    # to a leftover block that would define a second, lower query_data.
     source_code, removed_at = _strip_injected_query_code(source_code)
 
     if '{QUERY_DATA_FUNCTION}' in source_code:
         return source_code.replace('{QUERY_DATA_FUNCTION}', query_function_code)
 
     if removed_at is not None:
-        # Insert the snippet where the first removed block was, so code above the block (e.g. a
+        # Insert the snippet exactly where the first removed block was, so code above the block (e.g. a
         # `from __future__ import`) stays at the top of the file instead of ending up behind the snippet.
-        before = source_code[:removed_at].rstrip()
-        after = source_code[removed_at:].lstrip()
-        return f'{before}\n\n{query_function_code}\n\n{after}'
-
-    for start, stop, _content_start, _content_stop, terminated in iter_injected_blocks(source_code):
-        if terminated:
-            before = source_code[:start].rstrip()
-            after = source_code[stop:].lstrip()
-            return f'{before}\n\n{query_function_code}\n\n{after}'
+        return source_code[:removed_at] + query_function_code + source_code[removed_at:]
 
     return f'{query_function_code}\n\n{source_code.lstrip()}'
 
