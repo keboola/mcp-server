@@ -3,7 +3,7 @@ import copy
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from importlib import resources
@@ -46,6 +46,11 @@ from keboola_mcp_server.tools.components.utils import (
     set_cfg_update_metadata,
 )
 from keboola_mcp_server.tools.constants import CONFIG_DIFF_PREVIEW_TAG
+from keboola_mcp_server.tools.data_app_injected_code import (
+    deprecated_query_endpoint_notice,
+    iter_injected_blocks,
+    strip_legacy_injected_blocks,
+)
 from keboola_mcp_server.tools.validation import ValidationContext, validate_storage_configuration_against_schema
 from keboola_mcp_server.workspace import WorkspaceManager
 
@@ -165,11 +170,6 @@ _DATA_APP_RESOURCES = resources.files('keboola_mcp_server.resources.data_app')
 _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('qsapi_query_data_code.py').read_text(
     encoding='utf-8'
 )
-# The snippet that called the deprecated Storage API workspace query endpoint. It is never injected anymore; it is kept
-# only to recognize and remove it from data apps generated before the move to the Query Service.
-_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('sapi_query_data_code.py').read_text(
-    encoding='utf-8'
-)
 
 _DEFAULT_STREAMLIT_THEME = (
     '[theme]\nfont = "sans serif"\ntextColor = "#222529"\nbackgroundColor = "#FFFFFF"\nsecondaryBackgroundColor = '
@@ -188,106 +188,6 @@ _MANAGED_GIT_REPO_USERNAME = 'kai'
 # tool output bounded while preserving the error tail, which is where the actionable line lives.
 _APP_RUN_LOG_LINES = 30
 _APP_RUN_MESSAGE_LIMIT = 3000
-
-
-_INJECTED_CODE_START_RE = re.compile(r'#\s*###\s*INJECTED_CODE\s*####')
-_INJECTED_CODE_END_RE = re.compile(r'#\s*###\s*END_OF_INJECTED_CODE\s*####')
-# The deprecated workspace query endpoint path inside an injected block (the Query Service one ends with
-# `/queries`). The workspace id segment excludes `/`, so only a real `/workspaces/<id>/query` path matches.
-_LEGACY_QUERY_PATH_RE = re.compile(r"/workspaces/[^\s/'\"/]*/query(?!\w)")
-
-
-def _iter_injected_blocks(text: str) -> Iterator[tuple[int, int, int, int, bool]]:
-    """Yield `(start, stop, content_start, content_stop, terminated)` of every `INJECTED_CODE` block.
-
-    A block runs from its start marker to the earliest of the next `END_OF_INJECTED_CODE` marker, the
-    next `INJECTED_CODE` start marker, or the end of the text -- so blocks never overlap and a stray
-    start marker cannot pair with a later block's END marker and swallow the code in between.
-    `terminated` is False when the block has no END marker of its own before that boundary.
-
-    Scanning block by block keeps a crafted stored script with many unterminated start markers linear,
-    instead of letting one big pattern backtrack quadratically over the whole text (this runs
-    synchronously in `DataApp.from_api_responses`).
-    """
-    starts = list(_INJECTED_CODE_START_RE.finditer(text))
-    ends = list(_INJECTED_CODE_END_RE.finditer(text))
-    ei = 0
-    for si, start in enumerate(starts):
-        next_start = starts[si + 1].start() if si + 1 < len(starts) else len(text)
-        while ei < len(ends) and ends[ei].start() < start.end():
-            ei += 1
-        end = ends[ei] if ei < len(ends) and ends[ei].start() < next_start else None
-        content_start = start.end()
-        if end is not None:
-            yield start.start(), end.end(), content_start, end.start(), True
-        else:
-            yield start.start(), next_start, content_start, next_start, False
-
-
-def _has_legacy_query_path_in_injected_blocks(text: str) -> bool:
-    """Whether any `INJECTED_CODE` block (terminated or not) contains the deprecated workspace query
-    endpoint path. Each block's content range is searched in place; the ranges never overlap, so the
-    whole scan stays linear."""
-    return any(
-        _LEGACY_QUERY_PATH_RE.search(text, content_start, content_stop) is not None
-        for _, _, content_start, content_stop, _terminated in _iter_injected_blocks(text)
-    )
-
-
-def _has_unterminated_legacy_query_block(text: str) -> bool:
-    """Whether an `INJECTED_CODE` block without its own `END_OF_INJECTED_CODE` marker contains the
-    deprecated workspace query endpoint path."""
-    return any(
-        not terminated and _LEGACY_QUERY_PATH_RE.search(text, content_start, content_stop) is not None
-        for _, _, content_start, content_stop, terminated in _iter_injected_blocks(text)
-    )
-
-
-def _strip_legacy_injected_blocks(source_code: str) -> tuple[str, int | None]:
-    """Remove every terminated `INJECTED_CODE` block that contains the deprecated workspace query endpoint
-    path (edited legacy blocks included), so reinjecting the current snippet actually migrates the app
-    instead of leaving a legacy `query_data` behind.
-
-    A block whose END marker is missing is never stripped: its content runs to the end of the file (or to
-    the next start marker), so removing it would silently delete the user's code. It is only detected, so
-    the deprecation notice can ask for a manual fix.
-
-    :return: the stripped source and the offset where the first block was removed (None when nothing was
-        removed), so the new snippet can be inserted in place of the first removed block.
-    """
-    parts: list[str] = []
-    last = 0
-    removed_at: int | None = None
-    for start, stop, content_start, content_stop, terminated in _iter_injected_blocks(source_code):
-        if terminated and _LEGACY_QUERY_PATH_RE.search(source_code, content_start, content_stop) is not None:
-            if removed_at is None:
-                removed_at = start
-            parts.append(source_code[last:start])
-            last = stop
-    parts.append(source_code[last:])
-    return ''.join(parts), removed_at
-
-
-DEPRECATED_QUERY_ENDPOINT_NOTICE = (
-    'This data app still uses the deprecated Storage API workspace query endpoint '
-    '(`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) in its injected `query_data` function. '
-    'Call `modify_streamlit_data_app` with the app source code to replace the injected function with the '
-    'Query Service version: the whole injected block is replaced, so any edits made inside `query_data` '
-    'are lost, and the app must be redeployed (`deploy_data_app`) for the change to take effect. '
-    'Note that the Query Service returns SQL NULL as null (None in Python), where the legacy endpoint '
-    'returned an empty string. Other values are stringified differently too: booleans arrive as '
-    '"true"/"false" (the legacy endpoint returned "1"/""), and BYTES columns arrive as a Go byte list '
-    'like "[104 105]".'
-)
-
-UNTERMINATED_LEGACY_BLOCK_NOTICE = (
-    'This data app still uses the deprecated Storage API workspace query endpoint '
-    '(`POST /v2/storage/branch/{branch}/workspaces/{id}/query`) in an injected `query_data` block whose '
-    '`# ### END_OF_INJECTED_CODE ####` marker is missing. An update cannot migrate it automatically -- '
-    'stripping the block would delete the rest of the file -- so add the missing END marker (or remove '
-    'the block) manually first, then call `modify_streamlit_data_app` with the app source code to replace '
-    'it with the Query Service version, and redeploy (`deploy_data_app`) for the change to take effect.'
-)
 
 # Type of the authentication used in the data app
 AuthenticationType = Literal['no-auth', 'basic-auth', 'oidc', 'default']
@@ -844,7 +744,7 @@ class DataApp(BaseModel):
             git_auth_type=_config_git_auth_type(api_configuration.configuration),
             deployment_info=None,
             links=[],
-            deprecation_notice=_deprecated_query_endpoint_notice(api_configuration.configuration),
+            deprecation_notice=deprecated_query_endpoint_notice(api_configuration.configuration),
         )
         data_app._has_folder_field = 'folder' in api_configuration.model_fields_set
         return data_app
@@ -1325,7 +1225,7 @@ async def modify_streamlit_data_app(
             config_link = links_manager.get_data_app_config_link(configuration_id, name, False).url
             oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
             # The script was rewritten only when `source_code` was given; otherwise the stored one is unchanged.
-            deprecation_hint = _deprecated_query_endpoint_notice(updated_config)
+            deprecation_hint = deprecated_query_endpoint_notice(updated_config)
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
@@ -4541,33 +4441,6 @@ def _get_query_function_code(sql_dialect: str) -> str:
         raise ValueError(f'Unsupported SQL dialect: {sql_dialect}')
 
 
-def _uses_deprecated_query_endpoint(configuration: Mapping[str, Any]) -> bool:
-    """Whether the data app script still has the injected `query_data` calling the deprecated Storage endpoint."""
-    return _has_legacy_query_path_in_injected_blocks(_script_text(configuration))
-
-
-def _script_text(configuration: Mapping[str, Any]) -> str:
-    """The data app script lines joined into one text."""
-    parameters = configuration.get('parameters')
-    script = parameters.get('script') if isinstance(parameters, Mapping) else None
-    if not isinstance(script, list):
-        return ''
-    return '\n'.join(line for line in script if isinstance(line, str))
-
-
-def _deprecated_query_endpoint_notice(configuration: Mapping[str, Any]) -> str | None:
-    """The deprecation notice for the stored script, or None when no injected block uses the deprecated
-    Storage endpoint. A legacy block whose END marker is missing is never stripped on update (that
-    would delete the user's code up to the end of the file), so its notice asks for a manual fix instead
-    of promising that an update migrates the app."""
-    text = _script_text(configuration)
-    if not _has_legacy_query_path_in_injected_blocks(text):
-        return None
-    if _has_unterminated_legacy_query_block(text):
-        return UNTERMINATED_LEGACY_BLOCK_NOTICE
-    return DEPRECATED_QUERY_ENDPOINT_NOTICE
-
-
 def _strip_injected_query_code(source_code: str) -> tuple[str, int | None]:
     """
     Removes injected query_data function code to keep the generated source consistent when reinjecting the code.
@@ -4575,13 +4448,13 @@ def _strip_injected_query_code(source_code: str) -> tuple[str, int | None]:
     Besides the exact current snippet, this removes every terminated INJECTED_CODE block that still
     contains the deprecated workspace query path (edited legacy blocks included), so the migration
     actually removes what the deprecation detection flags. Unterminated blocks are never removed (see
-    `_strip_legacy_injected_blocks`).
+    `strip_legacy_injected_blocks`).
 
     :param source_code: The source code of the data app
     :return: The source code with the injected query_data function code removed, and the offset where
         the first block was removed (None when nothing was removed)
     """
-    source_code, removed_at = _strip_legacy_injected_blocks(source_code)
+    source_code, removed_at = strip_legacy_injected_blocks(source_code)
     if _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in source_code:
         if removed_at is None:
             removed_at = source_code.index(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE)
@@ -4605,7 +4478,7 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
     if query_function_code in source_code and '{QUERY_DATA_FUNCTION}' not in source_code:
         # Keep the current Query Service function, but still drop any terminated legacy injected block the
         # deprecation detection flags, so an update migrates instead of looping on the notice.
-        stripped, _removed_at = _strip_legacy_injected_blocks(source_code)
+        stripped, _removed_at = strip_legacy_injected_blocks(source_code)
         return stripped
 
     # remove existing injected code to keep the code in sync with the current SQL dialect
@@ -4621,7 +4494,7 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
         after = source_code[removed_at:].lstrip()
         return f'{before}\n\n{query_function_code}\n\n{after}'
 
-    for start, stop, _content_start, _content_stop, terminated in _iter_injected_blocks(source_code):
+    for start, stop, _content_start, _content_stop, terminated in iter_injected_blocks(source_code):
         if terminated:
             before = source_code[:start].rstrip()
             after = source_code[stop:].lstrip()

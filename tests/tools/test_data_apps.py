@@ -32,14 +32,16 @@ from keboola_mcp_server.clients.storage import ConfigurationAPIResponse
 from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.links import Link
 from keboola_mcp_server.mcp import toon_serializer_compact
+from keboola_mcp_server.tools.data_app_injected_code import (
+    DEPRECATED_QUERY_ENDPOINT_NOTICE,
+    UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    deprecated_query_endpoint_notice,
+)
 from keboola_mcp_server.tools.data_apps import (
     _APP_RUN_LOG_LINES,
     _APP_RUN_MESSAGE_LIMIT,
-    _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
     _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
-    DEPRECATED_QUERY_ENDPOINT_NOTICE,
     MAX_DNS_LABEL_LENGTH,
-    UNTERMINATED_LEGACY_BLOCK_NOTICE,
     AppRunInfo,
     ChangedGitRepositoryOutput,
     DataApp,
@@ -50,7 +52,6 @@ from keboola_mcp_server.tools.data_apps import (
     RuntimeImage,
     _build_authorization,
     _build_data_app_config,
-    _deprecated_query_endpoint_notice,
     _fetch_data_app,
     _fetch_latest_run,
     _get_data_app_slug,
@@ -63,7 +64,6 @@ from keboola_mcp_server.tools.data_apps import (
     _resolve_app_image,
     _update_existing_data_app_config,
     _uses_basic_authentication,
-    _uses_deprecated_query_endpoint,
     change_data_app_git_repository,
     check_data_app_git_repository,
     create_python_js_data_app_draft,
@@ -72,6 +72,56 @@ from keboola_mcp_server.tools.data_apps import (
     modify_streamlit_data_app,
 )
 from tests.conftest import CANARY, formatted_logs
+
+# Inline fixture of the legacy (pre-Query-Service) injected `query_data` snippet: a terminated
+# INJECTED_CODE block calling the deprecated Storage API workspace query endpoint.
+_LEGACY_QUERY_DATA_SNIPPET = r'''# ### INJECTED_CODE ####
+# ### QUERY DATA FUNCTION ####
+import os
+
+import httpx
+import pandas as pd
+
+
+def query_data(query: str) -> pd.DataFrame:
+    branch_id = os.environ.get('BRANCH_ID')
+    workspace_id = os.environ.get('WORKSPACE_ID')
+    kbc_url = os.environ.get('KBC_URL')
+    token = os.environ.get('KBC_TOKEN')
+
+    if not branch_id or not workspace_id or not kbc_url or not token:
+        raise RuntimeError('Missing required environment variables: BRANCH_ID, WORKSPACE_ID, KBC_URL, KBC_TOKEN.')
+
+    timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=None)
+    limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
+
+    # Support both bearer tokens and storage tokens
+    if token.startswith('Bearer '):
+        headers = {
+            'Authorization': token,
+            'Accept': 'application/json',
+        }
+    else:
+        headers = {
+            'X-StorageAPI-Token': token,
+            'Accept': 'application/json',
+        }
+
+    with httpx.Client(timeout=timeout, limits=limits) as client:
+        response = client.post(
+            f'{kbc_url}/v2/storage/branch/{branch_id}/workspaces/{workspace_id}/query',
+            json={'query': query},
+            headers=headers,
+        )
+        response.raise_for_status()
+        response_json = response.json()
+        if response_json.get('status') == 'error':
+            raise ValueError(f'Error when executing query \"{query}\": {response_json.get(\"message\")}.')
+        return pd.DataFrame(response_json['data']['rows'])
+
+
+# ### END_OF_INJECTED_CODE ####
+'''
 
 
 @pytest.fixture
@@ -890,17 +940,17 @@ def test_update_existing_data_app_config_authentication(
 
 
 def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
-    source_code = f'import pandas as pd\n\n{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\ndf = query_data("SELECT 1")\n'
+    source_code = f'import pandas as pd\n\n{_LEGACY_QUERY_DATA_SNIPPET}\ndf = query_data("SELECT 1")\n'
     result = _inject_query_to_source_code(source_code, 'bigquery')
 
     assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
-    assert _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE not in result
+    assert _LEGACY_QUERY_DATA_SNIPPET not in result
     assert result.endswith('df = query_data("SELECT 1")\n')
 
 
 def _edited_legacy_snippet() -> str:
     # the customer changed the URL building, the marker block and the path remain
-    return _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE.replace(
+    return _LEGACY_QUERY_DATA_SNIPPET.replace(
         "f'{kbc_url}/v2/storage/branch/{branch_id}/workspaces/{workspace_id}/query'",
         "f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'",
     )
@@ -923,7 +973,7 @@ def test_inject_query_to_source_code_removes_every_detected_legacy_block(
 ):
     source_code = source_template.format(
         qs=_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
-        legacy=_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE,
+        legacy=_LEGACY_QUERY_DATA_SNIPPET,
         edited=_edited_legacy_snippet(),
     )
 
@@ -933,7 +983,7 @@ def test_inject_query_to_source_code_removes_every_detected_legacy_block(
     assert result.count('def query_data') == 1
     assert result.count('# ### INJECTED_CODE ####') == 1
     assert preserved in result
-    assert _uses_deprecated_query_endpoint({'parameters': {'script': [result]}}) is False
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [result]}}) is None
 
 
 @pytest.mark.parametrize(
@@ -954,7 +1004,7 @@ def test_inject_query_to_source_code_keeps_unterminated_legacy_block(
 ):
     source_code = source_template.format(
         qs=_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
-        no_end=_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE.replace('# ### END_OF_INJECTED_CODE ####', ''),
+        no_end=_LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', ''),
         stray=(
             '# ### INJECTED_CODE ####\n'
             'def query_data(q):\n'
@@ -969,8 +1019,7 @@ def test_inject_query_to_source_code_keeps_unterminated_legacy_block(
     assert result.count(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE) == 1
     # the legacy block is still detected, with the manual-fix notice
     configuration = {'parameters': {'script': [result]}}
-    assert _uses_deprecated_query_endpoint(configuration) is True
-    assert _deprecated_query_endpoint_notice(configuration) == UNTERMINATED_LEGACY_BLOCK_NOTICE
+    assert deprecated_query_endpoint_notice(configuration) == UNTERMINATED_LEGACY_BLOCK_NOTICE
 
 
 def test_inject_query_to_source_code_inserts_snippet_where_first_removed_block_was():
@@ -992,21 +1041,24 @@ def test_inject_query_to_source_code_inserts_snippet_where_first_removed_block_w
 def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder():
     """`{QUERY_DATA_FUNCTION}` plus the legacy snippet: stripping the legacy snippet is what keeps a
     single query_data definition here (the marker-block replacement alone would not cover this input)."""
-    source_code = f'header\n{{QUERY_DATA_FUNCTION}}\n{_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE}\nfooter\n'
+    source_code = f'header\n{{QUERY_DATA_FUNCTION}}\n{_LEGACY_QUERY_DATA_SNIPPET}\nfooter\n'
 
     result = _inject_query_to_source_code(source_code, 'snowflake')
 
     assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
-    assert _LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE not in result
+    assert _LEGACY_QUERY_DATA_SNIPPET not in result
     assert '{QUERY_DATA_FUNCTION}' not in result
     assert result.count('def query_data') == 1
-    assert _uses_deprecated_query_endpoint({'parameters': {'script': [result]}}) is False
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [result]}}) is None
 
 
 @pytest.mark.parametrize(
     ('configuration', 'expected'),
     [
-        ({'parameters': {'script': [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE, 'import streamlit']}}, True),
+        (
+            {'parameters': {'script': [_LEGACY_QUERY_DATA_SNIPPET, 'import streamlit']}},
+            DEPRECATED_QUERY_ENDPOINT_NOTICE,
+        ),
         (
             # the customer added retries and changed the URL building, the marker block and the path remain
             {
@@ -1022,7 +1074,7 @@ def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder()
                     ]
                 }
             },
-            True,
+            DEPRECATED_QUERY_ENDPOINT_NOTICE,
         ),
         # a legacy block whose END marker was lost is still detected (its content runs to the end of the script)
         (
@@ -1037,7 +1089,7 @@ def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder()
                     ]
                 }
             },
-            True,
+            UNTERMINATED_LEGACY_BLOCK_NOTICE,
         ),
         # the workspace id segment excludes `/`, so a nested path does not match
         (
@@ -1052,9 +1104,9 @@ def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder()
                     ]
                 }
             },
-            False,
+            None,
         ),
-        ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, False),
+        ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, None),
         # the path outside of the marker block is the app's own code
         (
             {
@@ -1064,11 +1116,11 @@ def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder()
                     ]
                 }
             },
-            False,
+            None,
         ),
-        ({'parameters': {'script': []}}, False),
-        ({'parameters': {}}, False),
-        ({}, False),
+        ({'parameters': {'script': []}}, None),
+        ({'parameters': {}}, None),
+        ({}, None),
     ],
     ids=[
         'legacy',
@@ -1082,19 +1134,22 @@ def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder()
         'no-parameters',
     ],
 )
-def test_uses_deprecated_query_endpoint(configuration: dict, expected: bool):
-    assert _uses_deprecated_query_endpoint(configuration) is expected
+def test_deprecated_query_endpoint_notice(configuration: dict, expected: str | None):
+    assert deprecated_query_endpoint_notice(configuration) == expected
 
 
-def test_uses_deprecated_query_endpoint_scans_many_unterminated_markers_block_by_block():
+def test_deprecated_query_endpoint_notice_scans_many_unterminated_markers_block_by_block():
     """A crafted script with many unterminated start markers must be scanned block by block (linear),
     not by one pattern backtracking over the whole text. The time bound is generous on purpose: on this
     ~540 KB input the old quadratic pattern clearly exceeds it (54 KB used to take ~4 s), while a linear
     scan stays far below it."""
     markers = '# ### INJECTED_CODE ####\n' * 20000
     start = time.monotonic()
-    assert _uses_deprecated_query_endpoint({'parameters': {'script': [markers]}}) is False
-    assert _uses_deprecated_query_endpoint({'parameters': {'script': [markers + '/workspaces/123/query']}}) is True
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [markers]}}) is None
+    assert (
+        deprecated_query_endpoint_notice({'parameters': {'script': [markers + '/workspaces/123/query']}})
+        == UNTERMINATED_LEGACY_BLOCK_NOTICE
+    )
     assert time.monotonic() - start < 5
 
 
@@ -1539,7 +1594,7 @@ async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
         auto_suspend_after_seconds=900,
         configuration={
             'parameters': {
-                'script': [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE],
+                'script': [_LEGACY_QUERY_DATA_SNIPPET],
                 'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
             },
         },
@@ -3839,11 +3894,11 @@ def test_data_app_from_api_responses_reads_git_branch(
 @pytest.mark.parametrize(
     ('script', 'expected_notice'),
     [
-        ([_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE, 'import streamlit'], DEPRECATED_QUERY_ENDPOINT_NOTICE),
+        ([_LEGACY_QUERY_DATA_SNIPPET, 'import streamlit'], DEPRECATED_QUERY_ENDPOINT_NOTICE),
         (
             # a legacy block whose END marker is missing is not stripped on update, so its notice asks
             # for a manual fix instead of promising an automatic migration
-            [_LEGACY_STORAGE_QUERY_DATA_FUNCTION_CODE.replace('# ### END_OF_INJECTED_CODE ####', '')],
+            [_LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')],
             UNTERMINATED_LEGACY_BLOCK_NOTICE,
         ),
         ([_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE], None),
