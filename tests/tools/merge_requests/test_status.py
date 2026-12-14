@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from keboola_mcp_server.tools.merge_requests.models import ConflictRef, Viewer
+from keboola_mcp_server.tools.merge_requests.models import ConflictRef, StorageChanges, Viewer
 from keboola_mcp_server.tools.merge_requests.status import (
     SessionContext,
     build_next_step,
@@ -13,6 +13,7 @@ from keboola_mcp_server.tools.merge_requests.status import (
     derive_viewer,
     request_changes_reason,
 )
+from keboola_mcp_server.tools.merge_requests.storage_changes import parse_storage_changes
 
 
 def _mr(state: str = 'development', **extra: Any) -> dict[str, Any]:
@@ -766,3 +767,120 @@ def test_build_status_row_9_follows_the_server_allowed_actions(extra: dict[str, 
     status = build_status(mr, conflicts=[], admin_id=99, session=ON_BRANCH_WRITER, branch_from_name='reporting')
 
     assert status.next_step == expected
+
+
+def _storage_changes(removed: int, deleted: int = 0) -> StorageChanges:
+    return parse_storage_changes(
+        {
+            'tablesTrackedSince': '2027-01-12T09:30:00+0100',
+            'tables': [{'id': f'in.c-a.gone_{i}', 'changeType': 'removedInProduction'} for i in range(removed)]
+            + [{'id': f'in.c-a.del_{i}', 'changeType': 'deleted'} for i in range(deleted)],
+        }
+    )
+
+
+def _gone(i: int) -> str:
+    return (
+        f'Table in.c-a.gone_{i} was pulled from production and later deleted there. The merged configurations will '
+        'not find it in production. '
+    )
+
+
+_MERGE_ROWS = [
+    pytest.param({}, id='14_on_branch'),
+    pytest.param({'session': PRODUCTION_WRITER}, id='13_from_production'),
+    pytest.param({'session': OTHER_BRANCH_WRITER}, id='13_handoff_from_another_branch'),
+    pytest.param({'merge_blockers': ['merge_in_progress']}, id='12a_on_branch'),
+    pytest.param({'merge_blockers': ['merge_in_progress'], 'session': PRODUCTION_WRITER}, id='12a_from_production'),
+    pytest.param({'merge_blockers': ['merge_in_progress'], 'session': OTHER_BRANCH_WRITER}, id='12a_handoff'),
+]
+_ROW_DEFAULTS: dict[str, Any] = {
+    'state': 'development',
+    'derived_state': 'in_development',
+    'merge_blockers': [],
+    'conflicts': None,
+    'allowed_actions': ['request_review', 'merge', 'update', 'resolve_conflicts'],
+    'viewer': UNKNOWN_VIEWER,
+    'pending': [],
+    'session': ON_BRANCH_WRITER,
+    'branch_from_name': 'reporting',
+    **NAVIGATION,
+}
+
+
+@pytest.mark.parametrize('kwargs', _MERGE_ROWS)
+@pytest.mark.parametrize(
+    ('storage_changes', 'expected_lead'),
+    [
+        pytest.param(_storage_changes(1, deleted=2), _gone(0), id='one_removed'),
+        pytest.param(_storage_changes(3), _gone(0) + _gone(1) + _gone(2), id='three_removed'),
+        pytest.param(
+            _storage_changes(25),
+            _gone(0)
+            + _gone(1)
+            + _gone(2)
+            + '22 more tables were removed in production: see storage_changes.warnings. ',
+            id='more_than_three_counts_the_full_number',
+        ),
+        pytest.param(_storage_changes(0, deleted=2), '', id='deleted_only_is_not_in_next_step'),
+        pytest.param(parse_storage_changes(None), '', id='unavailable'),
+        pytest.param(None, '', id='not_fetched'),
+    ],
+)
+def test_merge_rows_start_with_tables_removed_in_production(
+    kwargs: dict[str, Any], storage_changes: StorageChanges | None, expected_lead: str
+) -> None:
+    """Rows 12a, 13 and 14 recommend the merge: they lead with the warning and keep their own text unchanged."""
+    args = {**_ROW_DEFAULTS, **kwargs}
+    row_text = build_next_step(**args)
+    assert 'merge_merge_request' in row_text
+
+    assert build_next_step(**args, storage_changes=storage_changes) == expected_lead + row_text
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        pytest.param({'merge_blockers': ['conflicts'], 'conflicts': [_conflict()]}, id='6_conflicts'),
+        pytest.param(
+            {
+                'state': 'in_review',
+                'derived_state': 'in_review',
+                'merge_blockers': ['approvals'],
+                'allowed_actions': ['approve', 'request_changes'],
+            },
+            id='9_approvals',
+        ),
+        pytest.param({'merge_blockers': ['review_not_requested']}, id='10a_review_not_requested'),
+        pytest.param({'last_refusal': 'not_ready'}, id='11_not_ready'),
+        pytest.param({'derived_state': 'rejected'}, id='12_rejected'),
+        pytest.param({'merge_blockers': ['merge_in_progress'], 'session': ON_BRANCH_READER}, id='12a_reader_waits'),
+        pytest.param({'session': ON_BRANCH_READER}, id='15_reader'),
+    ],
+)
+def test_other_rows_do_not_mention_tables_removed_in_production(kwargs: dict[str, Any]) -> None:
+    args = {**_ROW_DEFAULTS, **kwargs}
+
+    assert build_next_step(**args, storage_changes=_storage_changes(2)) == build_next_step(**args)
+
+
+def test_build_status_carries_the_storage_changes() -> None:
+    storage_changes = _storage_changes(1, deleted=1)
+
+    status = build_status(
+        _mr('development'),
+        conflicts=[],
+        admin_id=10,
+        session=ON_BRANCH_WRITER,
+        branch_from_name='reporting',
+        storage_changes=storage_changes,
+    )
+
+    assert status.storage_changes == storage_changes
+    assert status.mergeable is True  # never blocks
+    assert status.merge_blockers == []
+    assert status.next_step.startswith(_gone(0) + 'Ready: merge it with merge_merge_request')
+    assert (
+        build_status(_mr(), conflicts=[], admin_id=10, session=ON_BRANCH_WRITER, branch_from_name='r').storage_changes
+        is None
+    )

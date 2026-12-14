@@ -118,6 +118,7 @@ def storage(mcp_context_client: Context, keboola_client: KeboolaClient) -> Async
     sc.merge_requests_list.return_value = [_mr_raw()]
     sc.merge_request_detail.return_value = _mr_raw()
     sc.merge_request_conflicts.return_value = []
+    sc.branch_table_changes.return_value = {'tablesTrackedSince': '2027-01-12T09:30:00+0100', 'tables': []}
     return sc
 
 
@@ -1403,3 +1404,66 @@ async def test_resolve_conflict_guards_the_conflict_set(mcp_context_client: Cont
 
     storage.configuration_diff.assert_not_called()
     storage.configuration_rebase.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_detail_reads_the_storage_changes_of_the_source_branch(
+    mcp_context_client: Context, storage: AsyncMock
+) -> None:
+    storage.merge_request_detail.return_value = _mr_raw('approved')
+    storage.branch_table_changes.return_value = {
+        'tablesTrackedSince': '2027-01-12T09:30:00+0100',
+        'tables': [
+            {'id': 'in.c-sales.orders_2024', 'changeType': 'removedInProduction', 'origin': 'pulled'},
+            {'id': 'in.c-sales.report', 'changeType': 'new', 'origin': 'created'},
+        ],
+    }
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    status = result.merge_requests[0].status
+    assert status.storage_changes is not None
+    assert status.storage_changes.counts['removedInProduction'] == 1
+    assert status.storage_changes.tables['new'] == ['in.c-sales.report']
+    assert status.mergeable is True
+    assert status.next_step.startswith(
+        'Table in.c-sales.orders_2024 was pulled from production and later deleted there. The merged '
+        'configurations will not find it in production. Ready: merge it with merge_merge_request'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['in_merge', 'published', 'canceled'])
+async def test_storage_changes_are_read_only_in_the_open_states(
+    mcp_context_client: Context, storage: AsyncMock, state: str
+) -> None:
+    storage.merge_request_detail.return_value = _mr_raw(state)
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    storage.branch_table_changes.assert_not_awaited()
+    assert result.merge_requests[0].status.storage_changes is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'reason'),
+    [
+        pytest.param(_http_error(404, {'error': 'Route not found'}), 'HTTP 404: Route not found', id='404_older_stack'),
+        pytest.param(_http_error(403, {'error': 'Access denied'}), 'HTTP 403: Access denied', id='403'),
+        pytest.param(httpx.ConnectError('refused'), 'network error: ConnectError', id='network'),
+    ],
+)
+async def test_unavailable_storage_changes_never_fail_the_status(
+    mcp_context_client: Context, storage: AsyncMock, error: Exception, reason: str
+) -> None:
+    storage.merge_request_detail.return_value = _mr_raw('development')
+    storage.branch_table_changes.side_effect = error
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    status = result.merge_requests[0].status
+    assert status.storage_changes is not None
+    assert (status.storage_changes.available, status.storage_changes.unavailable_reason) == (False, reason)
+    assert status.next_step.startswith('Ready: merge it with merge_merge_request')

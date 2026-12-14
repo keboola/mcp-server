@@ -87,6 +87,7 @@ is `None` after a successful merge.
 | `approved_by`, `pending_reviewers` | Reviewer names. |
 | `conflicts` | The live conflict list, or `None` when not fetched. |
 | `next_step` | One sentence: the single recommended next action (below). |
+| `storage_changes` | The source branch's Storage Changes ([DMD-3541](https://linear.app/keboola/issue/DMD-3541)), or `None` when not read (below). |
 
 Derivation rules (`status.py`):
 
@@ -102,6 +103,26 @@ Derivation rules (`status.py`):
   ([DMD-1988](https://linear.app/keboola/issue/DMD-1988)): `derivedState`, `mergeBlockers`,
   `allowedActions`, `viewer`. The local tables are fallbacks to delete once the backend ships the fields.
   The derivation is a port of the kbagent CLI's tables, so the two clients agree.
+
+### Storage changes of the source branch
+
+[DMD-3541](https://linear.app/keboola/issue/DMD-3541): an agent helping with a merge must see the tables the merged configurations will not find in production. The status reads `GET /v2/storage/branch/{branchId}/changes/tables` (Connection RFC "Storage Changes v2", section "API contract") for the source branch. It is read concurrently with the live conflicts, and only while the MR is `development`, `in_review` or `approved` (the branch exists and is not locked); in `in_merge` and the terminal states `storage_changes` is `None`. Paths that do not read the live conflicts (the merge tool's own outputs) do not read it either.
+
+| Field | Meaning |
+|---|---|
+| `available`, `unavailable_reason` | `False` with the reason (`HTTP 404: …` on an older stack, `HTTP 403: …`, `network error: …`, or an unexpected response) when the endpoint could not be read; the status never fails on it. |
+| `tables_tracked_since` | The branch's `tablesTrackedSince` verbatim; `None` for a branch created before tracking, which reports no removed tables. |
+| `counts`, `tables` | Per change type (`new`, `modified`, `deleted`, `removedInProduction`, and any unknown type under its own name): the full count and at most 20 table ids. |
+| `truncated` | `True` when a table list was cut at 20. |
+| `warnings` | `{code, table_id, message}`: `TABLE_REMOVED_IN_PRODUCTION` and `TABLE_DELETED_IN_BRANCH` per listed table, `BRANCH_NOT_TRACKED` (`table_id` `None`) for an untracked branch. |
+
+The messages, shared word for word with kbagent (DMD-3542):
+
+- "Table {id} was pulled from production and later deleted there. The merged configurations will not find it in production."
+- "Table {id} was deleted in the branch. Merging does not delete it in production."
+- "This branch was created before removed tables were tracked, so tables removed in the branch or in production are not reported."
+
+Warning only: `mergeable`, `merge_blockers`, `allowed_actions` and the merge tool are unaffected, and no write tool is added. In `next_step`, only the rows that recommend `merge_merge_request` (12a, 13, 14) start with the `removedInProduction` sentences: at most three, in the endpoint's order, then "{N} more tables were removed in production: see storage_changes.warnings." when there are more; the row's own text follows unchanged. Every other row is unchanged and the warnings stay in `storage_changes`.
 
 ### `next_step` — the deterministic guide
 
@@ -192,9 +213,10 @@ from the diff. The result carries `remaining_conflicts` and the status. Approval
 - Storage client (`clients/storage.py`): `merge_requests_list`, `merge_request_detail`,
   `merge_request_conflicts`, `merge_request_create`, `merge_request_update`,
   `merge_request_request_review`, `merge_request_approve`, `merge_request_request_changes`,
-  `merge_request_merge` (`retry=False`), and the branch-scoped `configuration_diff` and
-  `configuration_rebase`.
-- Pure logic without I/O lives in `status.py` (status and `next_step`) and `conflicts.py` (classification),
+  `merge_request_merge` (`retry=False`), the branch-scoped `configuration_diff` and
+  `configuration_rebase`, and `branch_table_changes` (Storage Changes of the source branch).
+- Pure logic without I/O lives in `status.py` (status and `next_step`), `storage_changes.py` (the storage-changes
+  section) and `conflicts.py` (classification),
   so both can be tested as decision tables.
 - Write errors are mapped to plain messages (`_mapped_write_errors`): a backend 403 to a role message, a
   422 ("the marking does not enable the transition") to a state-machine message, both keeping the

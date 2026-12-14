@@ -947,6 +947,10 @@ class AsyncStorageClient(KeboolaServiceClient):
         """Returns the live list of conflicting configurations of a merge request (empty when mergeable)."""
         return cast(list[JsonDict], await self.get(endpoint=f'merge-request/{merge_request_id}/conflicts'))
 
+    async def branch_table_changes(self, branch_id: int | str) -> JsonDict:
+        """Storage Changes of a development branch: its tables compared with production, plus `tablesTrackedSince`."""
+        return cast(JsonDict, await self.get(endpoint=f'branch/{branch_id}/changes/tables'))
+
     async def merge_request_create(
         self,
         *,

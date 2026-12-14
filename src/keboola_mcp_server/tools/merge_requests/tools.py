@@ -59,6 +59,7 @@ from keboola_mcp_server.tools.merge_requests.models import (
     MergeResult,
     ResolveConflictResult,
     ResolvedConfiguration,
+    StorageChanges,
     TakeMode,
 )
 from keboola_mcp_server.tools.merge_requests.status import (
@@ -70,9 +71,17 @@ from keboola_mcp_server.tools.merge_requests.status import (
     derive_state,
     same_id,
 )
+from keboola_mcp_server.tools.merge_requests.storage_changes import (
+    parse_storage_changes,
+    storage_changes_unavailable,
+    unavailable_reason,
+)
 from keboola_mcp_server.utils import next_poll_interval
 
 LOG = logging.getLogger(__name__)
+
+# The raw states in which the source branch exists and is not locked; only then are its storage changes read.
+_STORAGE_CHANGES_STATES: frozenset[str] = frozenset({'development', 'in_review', 'approved'})
 
 MERGE_CONFLICT_CODE = 'storage.mergeRequests.validation'
 MERGE_NOT_READY_CODE = 'storage.mergeRequests.notReadyToMerge'
@@ -298,12 +307,13 @@ def _build_detail(
     *,
     conflicts: Sequence[ConflictRef] | None,
     with_activity_log: bool,
+    storage_changes: StorageChanges | None = None,
 ) -> MergeRequestDetail:
     summary = MergeRequest.from_api(mr, branch_names=c.branch_names, links=c.mr_links(mr))
     activity_log = mr.get('activityLog')
     return MergeRequestDetail(
         **summary.model_dump(),
-        status=build_status(mr, conflicts=conflicts, **c.status_kwargs(mr)),
+        status=build_status(mr, conflicts=conflicts, storage_changes=storage_changes, **c.status_kwargs(mr)),
         changed_configurations=ChangedConfig.list_from_change_log(mr.get('changeLog')),
         activity_log=(
             [ActivityEvent.from_api(e) for e in activity_log if isinstance(e, Mapping)]
@@ -324,8 +334,35 @@ async def _live_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> list[Conflict
     return _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr['id']))
 
 
+async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> StorageChanges | None:
+    """
+    The storage changes of the MR's source branch, read only while the branch exists and is not locked (the open
+    states). Never fails the status: an older stack (404), a missing permission (403) or a network error is
+    reported as unavailable with the reason.
+    """
+    branch_from_id = (mr.get('branches') or {}).get('branchFromId')
+    if mr.get('state') not in _STORAGE_CHANGES_STATES or branch_from_id is None:
+        return None
+    try:
+        raw = await c.client.storage_client.branch_table_changes(branch_from_id)
+    except httpx.HTTPError as exc:
+        LOG.warning(f'Storage changes of branch {branch_from_id} are unavailable: {exc}')
+        return storage_changes_unavailable(unavailable_reason(exc))
+    return parse_storage_changes(raw)
+
+
+async def _detail_with_live_inputs(
+    c: _MrContext, mr: Mapping[str, Any], *, with_activity_log: bool
+) -> MergeRequestDetail:
+    """The detail with the live conflicts and the branch's storage changes, read concurrently."""
+    conflicts, storage_changes = await asyncio.gather(_live_conflicts(c, mr), _live_storage_changes(c, mr))
+    return _build_detail(
+        c, mr, conflicts=conflicts, storage_changes=storage_changes, with_activity_log=with_activity_log
+    )
+
+
 async def _detail_with_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> MergeRequestDetail:
-    return _build_detail(c, mr, conflicts=await _live_conflicts(c, mr), with_activity_log=False)
+    return await _detail_with_live_inputs(c, mr, with_activity_log=False)
 
 
 def _open_branch_mrs(rows: Sequence[Mapping[str, Any]], branch_id: Any) -> list[JsonDict]:
@@ -504,8 +541,14 @@ async def get_merge_requests(
 
     Without ids: summaries of all merge requests (title, state, who created it, reviewers, source branch).
     With ids: per merge request the status block (`derived_state`, `merge_blockers`, `mergeable`,
-    `allowed_actions`, `viewer`, live `conflicts`, and `next_step` — the single recommended next action),
-    the changed configurations and the review history. Follow `next_step` verbatim when guiding the user.
+    `allowed_actions`, `viewer`, live `conflicts`, `storage_changes`, and `next_step` — the single recommended
+    next action), the changed configurations and the review history. Follow `next_step` verbatim when guiding the
+    user.
+
+    `storage_changes` lists the source branch's tables compared with production (new, modified, deleted in the
+    branch, removed in production) with `warnings` to relay before a merge: a table removed in production will not
+    be found by the merged configurations, and a merge does not delete a table deleted in the branch. It never
+    blocks the merge; `available: false` with `unavailable_reason` when it could not be read.
 
     Usage:
     - "Is there anything to merge?" → list (optionally with `state`), then get the candidates' detail and read
@@ -517,7 +560,7 @@ async def get_merge_requests(
 
         async def _one(mr_id: int) -> MergeRequestDetail:
             mr = await c.client.storage_client.merge_request_detail(mr_id, include_activity_log=True)
-            return _build_detail(c, mr, conflicts=await _live_conflicts(c, mr), with_activity_log=True)
+            return await _detail_with_live_inputs(c, mr, with_activity_log=True)
 
         results = await process_concurrently(list(dict.fromkeys(merge_request_ids)), _one)
         return MergeRequestsDetailOutput(merge_requests=unwrap_results(results, 'Failed to get merge requests'))
