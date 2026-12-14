@@ -3,9 +3,10 @@ Integration test of the storage changes in the merge request status (DMD-3541).
 
 Project: the Storage Changes endpoint works only in projects with branched storage, which the pool projects do not
 have, so this runs on the dedicated `storage-branches` project (`INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES`, the
-project of `test_storage_branches.py`). That project has no lock: every run creates its own uniquely named
-production bucket, development branch and merge request content, and deletes the branch and the bucket afterwards,
-so parallel runs never touch each other's objects. Connection cannot delete a merge request, so the canceled merge
+project of `test_storage_branches.py`). That project has no lock, and `test_storage_branches.py` asserts the exact
+set of its buckets, so this test never creates a bucket: every run creates two uniquely named tables in the shared
+production bucket `in.c-test_bucket_01` and its own development branch, and deletes them afterwards, so parallel runs
+never touch each other's objects. Connection cannot delete a merge request, so the canceled merge
 request stays in the project's history.
 
 Scenario: two production tables are pulled into a new (tracked) branch; one is deleted in the branch, the other in
@@ -68,6 +69,50 @@ def _delete_table(base_url: str, token: str, table_id: str, branch_id: str | Non
     _await_if_job(base_url, token, _api_request('DELETE', f'{prefix}/tables/{table_id}', token))
 
 
+SHARED_BUCKET_NAME = 'test_bucket_01'  # the production bucket test_storage_branches.py creates and expects
+SHARED_BUCKET_ID = f'in.c-{SHARED_BUCKET_NAME}'
+LEFTOVER_BUCKET_PREFIX = 'in.c-mr-sc-'  # an earlier version of this test created its own buckets
+
+
+def _exists(base_url: str, token: str, path: str) -> bool:
+    try:
+        _api_request('GET', f'{base_url}/v2/storage/{path}', token)
+        return True
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return False
+        raise
+
+
+def _delete_and_confirm(base_url: str, token: str, path: str, *, params: str = '') -> None:
+    """Deletes a production table or bucket and waits until it is really gone; a cleanup that fails is reported."""
+    if not _exists(base_url, token, path):
+        return
+    _await_if_job(base_url, token, _api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token))
+    deadline = time.time() + RECORD_TIMEOUT_SEC
+    while _exists(base_url, token, path):
+        if time.time() > deadline:
+            raise AssertionError(f'{path} still exists after it was deleted')
+        time.sleep(2)
+
+
+def _ensure_shared_bucket(base_url: str, token: str) -> None:
+    if _exists(base_url, token, f'buckets/{SHARED_BUCKET_ID}'):
+        return
+    try:
+        _api_request('POST', f'{base_url}/v2/storage/buckets', token, json={'name': SHARED_BUCKET_NAME, 'stage': 'in'})
+    except httpx.HTTPStatusError:
+        if not _exists(base_url, token, f'buckets/{SHARED_BUCKET_ID}'):  # a parallel run may have just created it
+            raise
+
+
+def _remove_leftover_buckets(base_url: str, token: str) -> None:
+    for bucket in _api_request('GET', f'{base_url}/v2/storage/buckets', token):
+        if str(bucket.get('id', '')).startswith(LEFTOVER_BUCKET_PREFIX):
+            LOG.info(f'Deleting the leftover bucket {bucket["id"]}')
+            _delete_and_confirm(base_url, token, f'buckets/{bucket["id"]}', params='?force=true')
+
+
 def _changes_of(base_url: str, token: str, branch_id: str, removed: str, deleted: str) -> dict:
     """The branch's Storage Changes once both expected entries are recorded (the record is written after the event)."""
     deadline = time.time() + RECORD_TIMEOUT_SEC
@@ -102,18 +147,19 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
 ) -> None:
     url, token = branched_project.storage_api_url, branched_project.storage_api_token
     uid = uuid.uuid4().hex[:8]
-    bucket_id = _api_request('POST', f'{url}/v2/storage/buckets', token, json={'name': f'mr-sc-{uid}', 'stage': 'in'})[
-        'id'
-    ]
+    _remove_leftover_buckets(url, token)
+    _ensure_shared_bucket(url, token)
+    gone = f'{SHARED_BUCKET_ID}.mr_sc_{uid}_gone_in_production'
+    deleted = f'{SHARED_BUCKET_ID}.mr_sc_{uid}_deleted_in_branch'
     branch_id: str | None = None
     try:
-        gone = _create_table(url, token, bucket_id, 'gone_in_production')
-        deleted = _create_table(url, token, bucket_id, 'deleted_in_branch')
+        _create_table(url, token, SHARED_BUCKET_ID, gone.rsplit('.', 1)[1])
+        _create_table(url, token, SHARED_BUCKET_ID, deleted.rsplit('.', 1)[1])
         branch_id = _create_branch(url, token, f'integtest-mr-sc-{uid}')
         _pull_table(url, token, branch_id, gone)
         _pull_table(url, token, branch_id, deleted)
         _delete_table(url, token, deleted, branch_id=branch_id)
-        _delete_table(url, token, gone)
+        _delete_and_confirm(url, token, f'tables/{gone}')
         # A configuration change, so the branch has something to merge.
         _create_config(url, token, branch_id, f'integtest-sc-{uid}', {'x': 1})
 
@@ -145,7 +191,5 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
     finally:
         if branch_id is not None:
             _delete_branch(url, token, branch_id)
-        try:
-            _await_if_job(url, token, _api_request('DELETE', f'{url}/v2/storage/buckets/{bucket_id}?force=true', token))
-        except Exception:
-            LOG.exception(f'Failed to delete bucket {bucket_id}')
+        for table_id in (gone, deleted):
+            _delete_and_confirm(url, token, f'tables/{table_id}')
