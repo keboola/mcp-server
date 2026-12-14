@@ -3825,6 +3825,13 @@ def _update_existing_data_app_config(
     for key, value in platform_secrets.items():
         if key not in updated_secrets:
             updated_secrets[key] = value
+    # Apps created by releases that stored BRANCH_ID='default' fail every Query Service query after the
+    # migration (the Query Service parses the branch id with strconv.ParseInt, the legacy endpoint
+    # accepted 'default'), so a non-numeric stored BRANCH_ID is overwritten with the current branch id.
+    stored_branch_id = updated_secrets.get(SECRET_BRANCH_ID)
+    current_branch_id = platform_secrets.get(SECRET_BRANCH_ID)
+    if stored_branch_id is not None and current_branch_id is not None and not str(stored_branch_id).isdigit():
+        updated_secrets[SECRET_BRANCH_ID] = current_branch_id
     if custom_secrets is not None:
         updated_secrets, _, _ = _apply_custom_secrets(updated_secrets, custom_secrets, app_type='streamlit')
 
