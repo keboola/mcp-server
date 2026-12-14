@@ -73,8 +73,7 @@ from keboola_mcp_server.tools.merge_requests.status import (
 )
 from keboola_mcp_server.tools.merge_requests.storage_changes import (
     parse_storage_changes,
-    storage_changes_unavailable,
-    unavailable_reason,
+    storage_changes_from_error,
 )
 from keboola_mcp_server.utils import next_poll_interval
 
@@ -337,8 +336,8 @@ async def _live_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> list[Conflict
 async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> StorageChanges | None:
     """
     The storage changes of the MR's source branch, read only while the branch exists and is not locked (the open
-    states). Never fails the status: an older stack (404), a missing permission (403) or a network error is
-    reported as unavailable with the reason.
+    states). Never fails the status: a project without branched storage, where the comparison does not apply, an
+    older stack (404), a missing permission (403) or a network error is reported as unavailable with the reason.
     """
     branch_from_id = (mr.get('branches') or {}).get('branchFromId')
     if mr.get('state') not in _STORAGE_CHANGES_STATES or branch_from_id is None:
@@ -346,8 +345,8 @@ async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> Storage
     try:
         raw = await c.client.storage_client.branch_table_changes(branch_from_id)
     except httpx.HTTPError as exc:
-        LOG.warning(f'Storage changes of branch {branch_from_id} are unavailable: {exc}')
-        return storage_changes_unavailable(unavailable_reason(exc))
+        LOG.info(f'Storage changes of branch {branch_from_id} are unavailable: {exc}')
+        return storage_changes_from_error(exc)
     return parse_storage_changes(raw)
 
 

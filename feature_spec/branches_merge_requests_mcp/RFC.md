@@ -110,7 +110,7 @@ Derivation rules (`status.py`):
 
 | Field | Meaning |
 |---|---|
-| `available`, `unavailable_reason` | `False` with the reason (`HTTP 404: …` on an older stack, `HTTP 403: …`, `network error: …`, or an unexpected response) when the endpoint could not be read; the status never fails on it. |
+| `available`, `unavailable_reason` | `False` with the reason when the endpoint could not be read; the status never fails on it. A project without branched storage (`storage-branches` or `protected-default-branch`) answers 400 `storage.tables.changesRequireBranchedStorage`: there the comparison does not apply, and the reason is "Storage Changes apply only to projects with branched storage." with no warnings and nothing in `next_step`. Every other failure keeps its own reason (`HTTP 404: …` on an older stack, `HTTP 403: …`, `network error: …`, or an unexpected response). |
 | `tables_tracked_since` | The branch's `tablesTrackedSince` verbatim; `None` for a branch created before tracking (the key is `null`: `BRANCH_NOT_TRACKED`), and also when the key is missing (a backend that predates the field: no warning, the sentence would be false). |
 | `counts`, `tables` | Per change type: the four known types (`new`, `modified`, `deleted`, `removedInProduction`) always, also at 0 and with an empty list, and any unknown type under its own name beside them: the full count and at most 20 table ids. Unavailable: `{}`, `{}`, `warnings` `[]`, `truncated` `false`. |
 | `truncated` | `True` when a table list was cut at 20. |
@@ -242,8 +242,11 @@ DMD-1988 ships.
 - Unit tests in `tests/tools/merge_requests/`: `test_status.py` (derivation tables, server-first
   overrides, every `next_step` row), `test_conflicts.py` (classification, keying, envelope holes),
   `test_tools.py` (tool flows, the MR-id convention, merge refusals, timeouts and re-reads, resolve modes).
-- Integration tests in `integtests/tools/test_merge_requests.py` against a project with
-  `branches-merge-requests` (needs `INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS`).
+- Integration tests in `integtests/tools/test_merge_requests.py` on the locked pool project (no branched
+  storage: the status reports that Storage Changes do not apply), and
+  `integtests/tools/test_merge_request_storage_changes.py` on the `storage-branches` project
+  (`INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES`): a table deleted in a tracked branch and a pulled table deleted
+  in production, with its own bucket and branch per run.
 - Live E2E on 2026-10-14 (`dev-keboola-gcp-us-central1`, project 161): integration tests green, all four
   MCP scenarios through the deployed `mcp-server-agent`, non-admin and read-only gating verified (report in
   [DMD-1904](https://linear.app/keboola/issue/DMD-1904)).

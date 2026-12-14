@@ -84,16 +84,38 @@ def storage_changes_unavailable(reason: str) -> StorageChanges:
     )
 
 
+NOT_BRANCHED_STORAGE_CODE = 'storage.tables.changesRequireBranchedStorage'
+NOT_BRANCHED_STORAGE_REASON = 'Storage Changes apply only to projects with branched storage.'
+
+
+def _error_body(error: httpx.HTTPStatusError) -> Mapping[str, Any]:
+    try:
+        body = error.response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, Mapping) else {}
+
+
+def storage_changes_from_error(error: httpx.HTTPError) -> StorageChanges:
+    """
+    The section when the endpoint could not be read. A project without branched storage (`storage-branches` or
+    `protected-default-branch`) answers 400 `storage.tables.changesRequireBranchedStorage`: the comparison does not
+    apply there, which is not an error. Every other failure keeps its HTTP status or transport error as the reason.
+    """
+    if (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code == 400
+        and _error_body(error).get('code') == NOT_BRANCHED_STORAGE_CODE
+    ):
+        return storage_changes_unavailable(NOT_BRANCHED_STORAGE_REASON)
+    return storage_changes_unavailable(unavailable_reason(error))
+
+
 def unavailable_reason(error: httpx.HTTPError) -> str:
     """Why the endpoint could not be read: the status and the backend's message, or the transport error."""
     if isinstance(error, httpx.HTTPStatusError):
-        message = ''
-        try:
-            body = error.response.json()
-        except ValueError:
-            body = None
-        if isinstance(body, Mapping):
-            message = str(body.get('error') or body.get('message') or '')
+        body = _error_body(error)
+        message = str(body.get('error') or body.get('message') or '')
         status = error.response.status_code
         return f'HTTP {status}: {message}' if message else f'HTTP {status}'
     return f'network error: {type(error).__name__}'

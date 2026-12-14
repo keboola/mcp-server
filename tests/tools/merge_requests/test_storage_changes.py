@@ -7,6 +7,7 @@ from keboola_mcp_server.tools.merge_requests.models import StorageChangeWarning
 from keboola_mcp_server.tools.merge_requests.storage_changes import (
     UNTRACKED_WARNING,
     parse_storage_changes,
+    storage_changes_from_error,
     unavailable_reason,
 )
 
@@ -134,3 +135,43 @@ def test_a_response_without_the_tracking_field_reports_no_untracked_warning() ->
     assert changes.warnings == []
     assert changes.counts == {'new': 0, 'modified': 1, 'deleted': 0, 'removedInProduction': 0}
     assert changes.tables == {'new': [], 'modified': ['in.c-a.t'], 'deleted': [], 'removedInProduction': []}
+
+
+def _status_error(status: int, body: Any) -> httpx.HTTPStatusError:
+    request = httpx.Request('GET', 'https://connection.test/v2/storage/branch/55/changes/tables')
+    return httpx.HTTPStatusError('x', request=request, response=httpx.Response(status, json=body, request=request))
+
+
+@pytest.mark.parametrize(
+    ('error', 'expected_reason'),
+    [
+        pytest.param(
+            _status_error(
+                400,
+                {
+                    'error': 'Table changes are only available in projects with branched storage.',
+                    'code': 'storage.tables.changesRequireBranchedStorage',
+                    'status': 'error',
+                },
+            ),
+            'Storage Changes apply only to projects with branched storage.',
+            id='400_no_branched_storage_does_not_apply',
+        ),
+        pytest.param(
+            _status_error(400, {'error': 'Bad request', 'code': 'storage.tables.changesNotAvailableOnDefaultBranch'}),
+            'HTTP 400: Bad request',
+            id='400_other_code_stays_an_error',
+        ),
+        pytest.param(
+            _status_error(403, {'error': 'Access denied', 'code': 'storage.tables.changesRequireBranchedStorage'}),
+            'HTTP 403: Access denied',
+            id='403_is_never_does_not_apply',
+        ),
+        pytest.param(httpx.ConnectError('refused'), 'network error: ConnectError', id='network'),
+    ],
+)
+def test_storage_changes_from_error(error: httpx.HTTPError, expected_reason: str) -> None:
+    changes = storage_changes_from_error(error)
+
+    assert (changes.available, changes.unavailable_reason) == (False, expected_reason)
+    assert (changes.counts, changes.tables, changes.warnings, changes.truncated) == ({}, {}, [], False)

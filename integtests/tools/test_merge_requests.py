@@ -35,6 +35,7 @@ from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config
 from keboola_mcp_server.mcp import ServerRuntimeInfo, ServerState
 from keboola_mcp_server.tools.merge_requests.models import MergeRequestsDetailOutput
+from keboola_mcp_server.tools.merge_requests.storage_changes import NOT_BRANCHED_STORAGE_REASON
 from keboola_mcp_server.tools.merge_requests.tools import (
     create_merge_request,
     get_merge_request_conflicts,
@@ -287,6 +288,24 @@ def _wait_until_branch_gone(project: MergeRequestProject, branch_id: str) -> Non
     raise TimeoutError(f'Source branch {branch_id} still exists {BRANCH_GONE_TIMEOUT_SEC}s after the merge')
 
 
+def _assert_storage_changes_without_branched_storage(project: MergeRequestProject, changes: Any) -> None:
+    """
+    A pool project has no branched storage, where Storage Changes do not apply (DMD-3541): the status says so instead
+    of reporting an error, and adds no warning.
+    """
+    features = set(
+        _api_request('GET', f'{project.storage_api_url}/v2/storage/tokens/verify', project.storage_api_token)
+        .get('owner', {})
+        .get('features', [])
+    )
+    if features & {'storage-branches', 'protected-default-branch'}:
+        assert changes is not None and changes.available, changes
+        return
+    assert changes is not None
+    assert (changes.available, changes.unavailable_reason) == (False, NOT_BRANCHED_STORAGE_REASON)
+    assert changes.warnings == []
+
+
 @pytest.mark.asyncio
 async def test_happy_path_create_then_merge(
     branch_context: Context,
@@ -306,6 +325,7 @@ async def test_happy_path_create_then_merge(
     try:
         created = await create_merge_request(branch_context, title='integtest happy path')
         assert created.state == 'development'
+        _assert_storage_changes_without_branched_storage(mr_project, created.status.storage_changes)
         assert created.status.mergeable is True
         assert 'merge_merge_request' in created.status.next_step
 

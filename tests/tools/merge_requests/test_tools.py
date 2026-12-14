@@ -1452,6 +1452,17 @@ async def test_storage_changes_are_read_only_in_the_open_states(
     [
         pytest.param(_http_error(404, {'error': 'Route not found'}), 'HTTP 404: Route not found', id='404_older_stack'),
         pytest.param(_http_error(403, {'error': 'Access denied'}), 'HTTP 403: Access denied', id='403'),
+        pytest.param(
+            _http_error(
+                400,
+                {
+                    'error': 'Table changes are only available in projects with branched storage.',
+                    'code': 'storage.tables.changesRequireBranchedStorage',
+                },
+            ),
+            'Storage Changes apply only to projects with branched storage.',
+            id='project_without_branched_storage',
+        ),
         pytest.param(httpx.ConnectError('refused'), 'network error: ConnectError', id='network'),
     ],
 )
