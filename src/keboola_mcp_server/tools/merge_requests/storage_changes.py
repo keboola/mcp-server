@@ -57,7 +57,9 @@ def parse_storage_changes(raw: Any) -> StorageChanges:
         StorageChangeWarning(code='TABLE_DELETED_IN_BRANCH', table_id=t, message=deleted_in_branch_warning(t))
         for t in tables['deleted']
     ]
-    if tracked_since is None:
+    # A null value means an untracked branch; a missing key means a backend that predates the field, where the
+    # untracked sentence would be false.
+    if tracked_since is None and 'tablesTrackedSince' in raw:
         warnings.append(StorageChangeWarning(code='BRANCH_NOT_TRACKED', table_id=None, message=UNTRACKED_WARNING))
     return StorageChanges(
         available=True,

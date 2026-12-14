@@ -123,3 +123,14 @@ def test_unexpected_response_is_unavailable(raw: Any) -> None:
 )
 def test_unavailable_reason(error: httpx.HTTPError, expected: str) -> None:
     assert unavailable_reason(error) == expected
+
+
+def test_a_response_without_the_tracking_field_reports_no_untracked_warning() -> None:
+    """A backend that predates `tablesTrackedSince` says nothing about tracking, so the untracked sentence is wrong."""
+    changes = parse_storage_changes({'tables': [_entry('in.c-a.t', 'modified')]})
+
+    assert changes.available is True
+    assert changes.tables_tracked_since is None
+    assert changes.warnings == []
+    assert changes.counts == {'new': 0, 'modified': 1, 'deleted': 0, 'removedInProduction': 0}
+    assert changes.tables == {'new': [], 'modified': ['in.c-a.t'], 'deleted': [], 'removedInProduction': []}

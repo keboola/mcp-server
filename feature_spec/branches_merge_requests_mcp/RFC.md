@@ -111,8 +111,8 @@ Derivation rules (`status.py`):
 | Field | Meaning |
 |---|---|
 | `available`, `unavailable_reason` | `False` with the reason (`HTTP 404: …` on an older stack, `HTTP 403: …`, `network error: …`, or an unexpected response) when the endpoint could not be read; the status never fails on it. |
-| `tables_tracked_since` | The branch's `tablesTrackedSince` verbatim; `None` for a branch created before tracking, which reports no removed tables. |
-| `counts`, `tables` | Per change type (`new`, `modified`, `deleted`, `removedInProduction`, and any unknown type under its own name): the full count and at most 20 table ids. |
+| `tables_tracked_since` | The branch's `tablesTrackedSince` verbatim; `None` for a branch created before tracking (the key is `null`: `BRANCH_NOT_TRACKED`), and also when the key is missing (a backend that predates the field: no warning, the sentence would be false). |
+| `counts`, `tables` | Per change type: the four known types (`new`, `modified`, `deleted`, `removedInProduction`) always, also at 0 and with an empty list, and any unknown type under its own name beside them: the full count and at most 20 table ids. Unavailable: `{}`, `{}`, `warnings` `[]`, `truncated` `false`. |
 | `truncated` | `True` when a table list was cut at 20. |
 | `warnings` | `{code, table_id, message}`: `TABLE_REMOVED_IN_PRODUCTION` and `TABLE_DELETED_IN_BRANCH` per listed table, `BRANCH_NOT_TRACKED` (`table_id` `None`) for an untracked branch. |
 
