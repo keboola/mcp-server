@@ -13,7 +13,7 @@ _RESULTS_PAGE_SIZE = 500
 # "2024-01-02 03:04:05 +0000 UTC", which pd.to_datetime cannot parse (NaT with errors='coerce',
 # an error without). Rewrite it to ISO 8601 so the usual pd.to_datetime conversions work.
 _GO_TIMESTAMP_RE = re.compile(
-    r'^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?) ([+-])(\d{2})(\d{2}) [A-Za-z][A-Za-z0-9_/]*$'
+    r'^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.(\d+))? ([+-])(\d{2})(\d{2}) [A-Za-z][A-Za-z0-9_/]*$'
 )
 
 
@@ -21,8 +21,12 @@ def _normalize_timestamp_value(value):
     if isinstance(value, str):
         match = _GO_TIMESTAMP_RE.match(value)
         if match:
-            date, time_part, sign, hours, minutes = match.groups()
-            return f'{date}T{time_part}{sign}{hours}:{minutes}'
+            date, time_part, fraction, sign, hours, minutes = match.groups()
+            # Go trims trailing zeros, so one column can mix "03:04:05", "03:04:05.5" and
+            # "03:04:05.123456", and pd.to_datetime infers the format from the first value, turning the
+            # differently shaped ones into NaT. Always emit exactly six fraction digits.
+            fraction = (fraction or '').ljust(6, '0')[:6]
+            return f'{date}T{time_part}.{fraction}{sign}{hours}:{minutes}'
     return value
 
 
