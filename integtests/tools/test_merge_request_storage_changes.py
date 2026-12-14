@@ -44,7 +44,7 @@ RECORD_TIMEOUT_SEC = 60
 
 def _await_if_job(base_url: str, token: str, response: Any) -> None:
     """Some Storage deletes answer with an async job; wait for it so the next step sees the result."""
-    if isinstance(response, dict) and response.get('status') in ('waiting', 'processing') and response.get('id'):
+    if isinstance(response, dict) and response.get('id') and response.get('status') not in (None, 'success'):
         _wait_for_storage_job(base_url, token, str(response['id']))
 
 
@@ -88,7 +88,11 @@ def _delete_and_confirm(base_url: str, token: str, path: str, *, params: str = '
     """Deletes a production table or bucket and waits until it is really gone; a cleanup that fails is reported."""
     if not _exists(base_url, token, path):
         return
-    _await_if_job(base_url, token, _api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token))
+    try:
+        response = _api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token)
+    except httpx.HTTPStatusError as e:
+        raise AssertionError(f'Deleting {path} failed with HTTP {e.response.status_code}: {e.response.text}') from e
+    _await_if_job(base_url, token, response)
     deadline = time.time() + RECORD_TIMEOUT_SEC
     while _exists(base_url, token, path):
         if time.time() > deadline:
@@ -110,7 +114,9 @@ def _remove_leftover_buckets(base_url: str, token: str) -> None:
     for bucket in _api_request('GET', f'{base_url}/v2/storage/buckets', token):
         if str(bucket.get('id', '')).startswith(LEFTOVER_BUCKET_PREFIX):
             LOG.info(f'Deleting the leftover bucket {bucket["id"]}')
-            _delete_and_confirm(base_url, token, f'buckets/{bucket["id"]}', params='?force=true')
+            _delete_and_confirm(
+                base_url, token, f'buckets/{bucket["id"]}', params='?force=true&async=true'
+            )  # a synchronous bucket delete is disabled
 
 
 def _changes_of(base_url: str, token: str, branch_id: str, removed: str, deleted: str) -> dict:
