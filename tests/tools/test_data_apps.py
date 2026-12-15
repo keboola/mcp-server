@@ -1781,6 +1781,69 @@ async def test_modify_streamlit_data_app_change_summary_reports_migration_below_
     assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
 
 
+@pytest.mark.asyncio
+async def test_modify_streamlit_data_app_change_summary_no_migration_above_unterminated_legacy_block(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+) -> None:
+    """Negative counterpart of the test above: with no `{QUERY_DATA_FUNCTION}` placeholder below the
+    unterminated legacy block, the update prepends the Query Service snippet ABOVE it, so the later
+    legacy `query_data` definition is the one that runs. `change_summary` must keep the unterminated
+    warning but must NOT report a migration -- the `query_service_function_overrides_legacy_block`
+    check is what keeps the migration notice out here (dropping that conjunct would add it)."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='123')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    # encryption is a passthrough, so the config the tool inspects is the real updated one
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=lambda config, **kwargs: config)
+
+    unterminated_legacy = _LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='123',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={
+            'parameters': {
+                'script': [unterminated_legacy],
+                'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
+            },
+        },
+        state='stopped',
+        deprecation_notice=UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    # no `{QUERY_DATA_FUNCTION}` placeholder: the snippet is prepended above the unterminated
+    # legacy block, so the later legacy `def query_data` still overrides the Query Service one
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=f'{unterminated_legacy}\n',
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    assert result.change_summary is not None
+    assert UNTERMINATED_LEGACY_BLOCK_NOTICE in result.change_summary
+    assert MIGRATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
+
+
 @pytest.mark.parametrize(
     ('configuration_id', 'fail_at', 'state', 'expected_response'),
     [

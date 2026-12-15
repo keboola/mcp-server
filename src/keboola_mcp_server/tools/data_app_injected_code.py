@@ -84,21 +84,6 @@ def _legacy_blocks(text: str) -> Iterator[tuple[int, int, bool]]:
             yield start, stop, terminated
 
 
-def strip_legacy_injected_blocks(source_code: str) -> tuple[str, int | None]:
-    """Remove every terminated `INJECTED_CODE` block that contains the deprecated workspace query endpoint
-    path (edited legacy blocks included), so reinjecting the current snippet actually migrates the app
-    instead of leaving a legacy `query_data` behind.
-
-    A block whose END marker is missing is never stripped: its content runs to the end of the file (or to
-    the next start marker), so removing it would silently delete the user's code. It is only detected, so
-    the deprecation notice can ask for a manual fix.
-
-    :return: the stripped source and the offset where the first block was removed (None when nothing was
-        removed), so the new snippet can be inserted in place of the first removed block.
-    """
-    return _strip_blocks(source_code, _legacy_blocks(source_code))
-
-
 def strip_terminated_injected_blocks(source_code: str) -> tuple[str, int | None]:
     """Remove every terminated `INJECTED_CODE` block -- the exact current snippet included, plus edited,
     legacy or leftover blocks an exact-text match would miss -- so reinjecting the snippet cannot leave
