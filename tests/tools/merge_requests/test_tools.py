@@ -1406,11 +1406,26 @@ async def test_resolve_conflict_guards_the_conflict_set(mcp_context_client: Cont
     storage.configuration_rebase.assert_not_called()
 
 
+_REMOVED_IN_PRODUCTION_WARNING = (
+    'Table in.c-sales.orders_2024 was pulled from production and later deleted there. The merged configurations '
+    'will not find it in production.'
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('state', 'merge_recommended'),
+    [
+        pytest.param('development', True, id='development'),
+        pytest.param('in_review', False, id='in_review'),
+        pytest.param('approved', True, id='approved'),
+    ],
+)
 async def test_detail_reads_the_storage_changes_of_the_source_branch(
-    mcp_context_client: Context, storage: AsyncMock
+    mcp_context_client: Context, storage: AsyncMock, state: str, merge_recommended: bool
 ) -> None:
-    storage.merge_request_detail.return_value = _mr_raw('approved')
+    """Every open state reads the source branch's storage changes; the warning leads next_step only on a merge row."""
+    storage.merge_request_detail.return_value = _mr_raw(state)
     storage.branch_table_changes.return_value = {
         'tablesTrackedSince': '2027-01-12T09:30:00+0100',
         'tables': [
@@ -1423,14 +1438,16 @@ async def test_detail_reads_the_storage_changes_of_the_source_branch(
 
     storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
     status = result.merge_requests[0].status
-    assert status.storage_changes is not None
+    assert status.storage_changes is not None and status.storage_changes.available
     assert status.storage_changes.counts['removedInProduction'] == 1
     assert status.storage_changes.tables['new'] == ['in.c-sales.report']
-    assert status.mergeable is True
-    assert status.next_step.startswith(
-        'Table in.c-sales.orders_2024 was pulled from production and later deleted there. The merged '
-        'configurations will not find it in production. Ready: merge it with merge_merge_request'
-    )
+    assert [(w.code, w.table_id, w.message) for w in status.storage_changes.warnings] == [
+        ('TABLE_REMOVED_IN_PRODUCTION', 'in.c-sales.orders_2024', _REMOVED_IN_PRODUCTION_WARNING)
+    ]
+    assert status.next_step.startswith(_REMOVED_IN_PRODUCTION_WARNING) is merge_recommended
+    if merge_recommended:
+        assert status.mergeable is True
+        assert status.next_step.startswith(f'{_REMOVED_IN_PRODUCTION_WARNING} Ready: merge it with merge_merge_request')
 
 
 @pytest.mark.asyncio
