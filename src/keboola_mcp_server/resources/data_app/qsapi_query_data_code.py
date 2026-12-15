@@ -1,12 +1,51 @@
 # ### INJECTED_CODE ####
 # ### QUERY DATA FUNCTION ####
 import os
+import re
 import time
 
 import httpx
 import pandas as pd
 
 _RESULTS_PAGE_SIZE = 500
+
+# The Query Service renders BigQuery TIMESTAMP values through Go's default formatting, e.g.
+# "2024-01-02 03:04:05 +0000 UTC", which pd.to_datetime cannot parse (NaT with errors='coerce',
+# an error without). Rewrite it to ISO 8601 so the usual pd.to_datetime conversions work.
+_GO_TIMESTAMP_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.(\d+))? ([+-])(\d{2})(\d{2}) [A-Za-z][A-Za-z0-9_/]*$'
+)
+
+
+# BigQuery DATETIME values arrive as civil.DateTime.String(), e.g. "2024-01-02T03:04:05" for whole
+# seconds and "2024-01-02T03:04:05.123456789" otherwise (nine fraction digits). The same mixed-shape
+# problem as with TIMESTAMP applies, so these are padded to a fixed fraction width too.
+_GO_DATETIME_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?$')
+
+
+def _normalize_timestamp_value(value):
+    if isinstance(value, str):
+        match = _GO_TIMESTAMP_RE.match(value)
+        if match:
+            date, time_part, fraction, sign, hours, minutes = match.groups()
+            # Go trims trailing zeros, so one column can mix "03:04:05", "03:04:05.5" and
+            # "03:04:05.123456", and pd.to_datetime infers the format from the first value, turning the
+            # differently shaped ones into NaT. Always emit exactly six fraction digits.
+            fraction = (fraction or '').ljust(6, '0')[:6]
+            return f'{date}T{time_part}.{fraction}{sign}{hours}:{minutes}'
+    return value
+
+
+def _normalize_datetime_value(value):
+    if isinstance(value, str):
+        match = _GO_DATETIME_RE.match(value)
+        if match:
+            date, time_part, fraction = match.groups()
+            # civil.DateTime.String() omits the fraction for whole seconds and emits nine digits
+            # otherwise; always emit exactly six fraction digits, like for TIMESTAMP.
+            fraction = (fraction or '').ljust(6, '0')[:6]
+            return f'{date}T{time_part}.{fraction}'
+    return value
 
 
 def query_data(query: str) -> pd.DataFrame:
@@ -100,7 +139,10 @@ def query_data(query: str) -> pd.DataFrame:
             elif len(page_rows) < _RESULTS_PAGE_SIZE:
                 break
 
-        data_rows = [dict(zip(columns, row)) for row in all_rows]
+        data_rows = [
+            {key: _normalize_datetime_value(_normalize_timestamp_value(value)) for key, value in zip(columns, row)}
+            for row in all_rows
+        ]
         return pd.DataFrame(data_rows)
 
 

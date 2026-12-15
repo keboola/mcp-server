@@ -2863,6 +2863,8 @@ data app logs to investigate in-app errors. The logs may be updated after openin
   that fails to start, check its `failure_reason`/`failure_message` FIRST — they cover setup-phase
   failures (e.g. invalid secrets, git clone errors, failing setup scripts) that happen before the
   container starts and therefore never appear in the regular logs.
+- `deprecation_notice` (detail path) is set when the app still calls the deprecated Storage API workspace query
+  endpoint; relay it to the user.
 - `repo_url` is set only on the detail path (`configuration_ids`), never in the inventory list.
 - For a python-js **prod** app the detail also lists its `drafts` (with `draft_id`, `git_branch`, `url`,
   `run_state`) and its `legacy_drafts` (separate draft configurations).
@@ -3208,6 +3210,9 @@ the literal placeholder breaks the app.
 - Write SQL queries so they are compatible with the current workspace backend, you can ensure this by using the
 `query_data` tool to inspect the data in the workspace before using it in the data app.
 - To update an app, pass `configuration_id` and `change_description`.
+- An update replaces the injected `query_data` function with the current Query Service version, so it also
+migrates an app whose function still calls the deprecated Storage API endpoint (see `deprecation_notice` of
+`get_data_apps`).
 - After a create or update, ALWAYS call `deploy_data_app(action="deploy", configuration_id=...)`: without it a
 new app does not start and a running app keeps the previous code.
 - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).

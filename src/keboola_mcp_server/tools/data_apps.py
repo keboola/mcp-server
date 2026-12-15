@@ -46,6 +46,14 @@ from keboola_mcp_server.tools.components.utils import (
     set_cfg_update_metadata,
 )
 from keboola_mcp_server.tools.constants import CONFIG_DIFF_PREVIEW_TAG
+from keboola_mcp_server.tools.data_app_injected_code import (
+    MIGRATED_QUERY_ENDPOINT_NOTICE,
+    UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    deprecated_query_endpoint_notice,
+    query_service_function_overrides_legacy_block,
+    snippet_insertion_offset,
+    strip_terminated_injected_blocks,
+)
 from keboola_mcp_server.tools.validation import ValidationContext, validate_storage_configuration_against_schema
 from keboola_mcp_server.workspace import WorkspaceManager
 
@@ -165,7 +173,6 @@ _DATA_APP_RESOURCES = resources.files('keboola_mcp_server.resources.data_app')
 _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('qsapi_query_data_code.py').read_text(
     encoding='utf-8'
 )
-_STORAGE_QUERY_DATA_FUNCTION_CODE = _DATA_APP_RESOURCES.joinpath('sapi_query_data_code.py').read_text(encoding='utf-8')
 
 _DEFAULT_STREAMLIT_THEME = (
     '[theme]\nfont = "sans serif"\ntextColor = "#222529"\nbackgroundColor = "#FFFFFF"\nsecondaryBackgroundColor = '
@@ -184,12 +191,6 @@ _MANAGED_GIT_REPO_USERNAME = 'kai'
 # tool output bounded while preserving the error tail, which is where the actionable line lives.
 _APP_RUN_LOG_LINES = 30
 _APP_RUN_MESSAGE_LIMIT = 3000
-
-
-INJECTED_BLOCK_RE = re.compile(
-    r'(?P<before>.*?)#\s###\sINJECTED_CODE\s####.*?#\s###\sEND_OF_INJECTED_CODE\s####(?P<after>.*)',
-    re.DOTALL,
-)
 
 # Type of the authentication used in the data app
 AuthenticationType = Literal['no-auth', 'basic-auth', 'oidc', 'default']
@@ -704,6 +705,13 @@ class DataApp(BaseModel):
         ),
     )
     links: list[Link] = Field(description='Navigation links for the web interface.', default_factory=list)
+    deprecation_notice: str | None = Field(
+        default=None,
+        description=(
+            'Set when the app source still has the injected `query_data` function that calls the deprecated '
+            'Storage API workspace query endpoint. Tell the user and offer to migrate the app.'
+        ),
+    )
 
     # Whether the Storage API returned the configuration `folder` field (False on stacks without folder support).
     _has_folder_field: bool = PrivateAttr(default=False)
@@ -739,6 +747,7 @@ class DataApp(BaseModel):
             git_auth_type=_config_git_auth_type(api_configuration.configuration),
             deployment_info=None,
             links=[],
+            deprecation_notice=deprecated_query_endpoint_notice(api_configuration.configuration),
         )
         data_app._has_folder_field = 'folder' in api_configuration.model_fields_set
         return data_app
@@ -1113,6 +1122,9 @@ async def modify_streamlit_data_app(
     - Write SQL queries so they are compatible with the current workspace backend, you can ensure this by using the
     `query_data` tool to inspect the data in the workspace before using it in the data app.
     - To update an app, pass `configuration_id` and `change_description`.
+    - An update replaces the injected `query_data` function with the current Query Service version, so it also
+    migrates an app whose function still calls the deprecated Storage API endpoint (see `deprecation_notice` of
+    `get_data_apps`).
     - After a create or update, ALWAYS call `deploy_data_app(action="deploy", configuration_id=...)`: without it a
     new app does not start and a running app keeps the previous code.
     - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).
@@ -1215,11 +1227,34 @@ async def modify_streamlit_data_app(
             written_authorization = updated_config.get('authorization') or {}
             config_link = links_manager.get_data_app_config_link(configuration_id, name, False).url
             oidc_hint = _oidc_change_summary(written_authorization, config_link=config_link)
+            # The script was rewritten only when `source_code` was given; otherwise the stored one is unchanged.
+            new_deprecation_notice = deprecated_query_endpoint_notice(updated_config)
+            if data_app_pre.deprecation_notice and new_deprecation_notice is None:
+                # The stored script still used the deprecated endpoint and this update migrated it, so an
+                # unrelated `source_code` edit must not silently change how NULL, boolean and BYTES values
+                # arrive -- report the migration and those value changes in the change summary.
+                deprecation_hint = MIGRATED_QUERY_ENDPOINT_NOTICE
+            elif (
+                data_app_pre.deprecation_notice
+                and new_deprecation_notice == UNTERMINATED_LEGACY_BLOCK_NOTICE
+                and query_service_function_overrides_legacy_block(
+                    updated_config, _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
+                )
+            ):
+                # The snippet was injected below the unterminated legacy block (via a
+                # `{QUERY_DATA_FUNCTION}` placeholder), so the later Query Service definition is the one
+                # that runs: report the NULL/boolean/BYTES value changes next to the manual-fix warning.
+                deprecation_hint = f'{new_deprecation_notice}\n{MIGRATED_QUERY_ENDPOINT_NOTICE}'
+            else:
+                deprecation_hint = new_deprecation_notice
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
             return ModifiedDataAppOutput(
                 response=response,
-                change_summary='\n'.join(note for note in (folder_hint, oidc_hint, secrets_hint) if note) or None,
+                change_summary='\n'.join(
+                    note for note in (folder_hint, oidc_hint, secrets_hint, deprecation_hint) if note
+                )
+                or None,
                 data_app=DataAppSummary.model_validate(data_app.model_dump()),
                 links=links,
                 oidc_callback_url=_oidc_callback_url(client, data_app_pre.data_app_id, updated_config),
@@ -2933,6 +2968,8 @@ async def get_data_apps(
       that fails to start, check its `failure_reason`/`failure_message` FIRST — they cover setup-phase
       failures (e.g. invalid secrets, git clone errors, failing setup scripts) that happen before the
       container starts and therefore never appear in the regular logs.
+    - `deprecation_notice` (detail path) is set when the app still calls the deprecated Storage API workspace query
+      endpoint; relay it to the user.
     - `repo_url` is set only on the detail path (`configuration_ids`), never in the inventory list.
     - For a python-js **prod** app the detail also lists its `drafts` (with `draft_id`, `git_branch`, `url`,
       `run_state`) and its `legacy_drafts` (separate draft configurations).
@@ -3709,6 +3746,13 @@ def _update_existing_data_app_config(
     for key, value in platform_secrets.items():
         if key not in updated_secrets:
             updated_secrets[key] = value
+    # Apps created by releases that stored BRANCH_ID='default' fail every Query Service query after the
+    # migration (the Query Service parses the branch id with strconv.ParseInt, the legacy endpoint
+    # accepted 'default'), so a non-numeric stored BRANCH_ID is overwritten with the current branch id.
+    stored_branch_id = updated_secrets.get(SECRET_BRANCH_ID)
+    current_branch_id = platform_secrets.get(SECRET_BRANCH_ID)
+    if stored_branch_id is not None and current_branch_id is not None and not str(stored_branch_id).isdigit():
+        updated_secrets[SECRET_BRANCH_ID] = current_branch_id
     if custom_secrets is not None:
         updated_secrets, _, _ = _apply_custom_secrets(updated_secrets, custom_secrets, app_type='streamlit')
 
@@ -4408,29 +4452,28 @@ def _uses_basic_authentication(authorization: dict[str, Any]) -> bool:
 
 def _get_query_function_code(sql_dialect: str) -> str:
     """
-    Selects the appropriate query function code for the given SQL dialect.
-    - Snowflake: uses Query Service API
-    - BigQuery: uses Storage API (Query Service API is not supported for BigQuery yet)
+    Selects the query function code for the given SQL dialect. The Query Service is backend-agnostic, so Snowflake
+    and BigQuery use the same snippet.
     """
     sql_dialect = sql_dialect.lower()
-    if sql_dialect == 'snowflake':
+    if sql_dialect in ('snowflake', 'bigquery'):
         return _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
-    elif sql_dialect == 'bigquery':
-        return _STORAGE_QUERY_DATA_FUNCTION_CODE
     else:
         raise ValueError(f'Unsupported SQL dialect: {sql_dialect}')
 
 
-def _strip_injected_query_code(source_code: str) -> str:
+def _strip_injected_query_code(source_code: str) -> tuple[str, int | None]:
     """
-    Removes injected query_data function code to keep the generated source consistent when reinjecting the code.
+    Removes every terminated injected `query_data` block to keep the generated source consistent when
+    reinjecting the code -- the exact current snippet included, plus edited, legacy or leftover blocks an
+    exact-text match would miss, so no leftover block can define a second `query_data` whose lower
+    definition wins. Unterminated blocks are never removed (see `strip_terminated_injected_blocks`).
 
     :param source_code: The source code of the data app
-    :return: The source code with the injected query_data function code removed
+    :return: The source code with the injected query_data function code removed, and the offset where
+        the first block was removed (None when nothing was removed)
     """
-    for snippet in (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, _STORAGE_QUERY_DATA_FUNCTION_CODE):
-        source_code = source_code.replace(snippet, '')
-    return source_code
+    return strip_terminated_injected_blocks(source_code)
 
 
 def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
@@ -4446,22 +4489,26 @@ def _inject_query_to_source_code(source_code: str, sql_dialect: str) -> str:
         return ''
 
     query_function_code = _get_query_function_code(sql_dialect)
-    if query_function_code in source_code and '{QUERY_DATA_FUNCTION}' not in source_code:
-        return source_code
-
-    # remove existing injected code to keep the code in sync with the current SQL dialect
-    source_code = _strip_injected_query_code(source_code)
+    # One path for every stored shape: stripping every terminated injected block first means the snippet
+    # lands at the placeholder, where the first removed block was, or at the top of the file -- never next
+    # to a leftover block that would define a second, lower query_data.
+    source_code, removed_at = _strip_injected_query_code(source_code)
 
     if '{QUERY_DATA_FUNCTION}' in source_code:
         return source_code.replace('{QUERY_DATA_FUNCTION}', query_function_code)
 
-    match = INJECTED_BLOCK_RE.match(source_code)
-    if match:
-        before = match.group('before').rstrip()
-        after = match.group('after').lstrip()
-        return f'{before}\n\n{query_function_code}\n\n{after}'
-    else:
-        return f'{query_function_code}\n\n{source_code.lstrip()}'
+    if removed_at is not None:
+        # Insert the snippet exactly where the first removed block was, so code above the block (e.g. a
+        # `from __future__ import`) stays at the top of the file instead of ending up behind the snippet.
+        return source_code[:removed_at] + query_function_code + source_code[removed_at:]
+
+    # Prepend the snippet, but after any leading module docstring / comments / `from __future__ import`
+    # statements, so a future import stays the first statement of the file and the saved script compiles.
+    insert_at = snippet_insertion_offset(source_code)
+    head, tail = source_code[:insert_at], source_code[insert_at:].lstrip()
+    if not tail:
+        return f'{head}{query_function_code}'
+    return f'{head}{query_function_code}\n\n{tail}'
 
 
 def _get_secrets(workspace_id: str, branch_id: str) -> dict[str, Any]:

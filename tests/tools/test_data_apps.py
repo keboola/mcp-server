@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sys
+import time
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, Literal, cast
@@ -31,11 +32,16 @@ from keboola_mcp_server.clients.storage import ConfigurationAPIResponse
 from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.links import Link
 from keboola_mcp_server.mcp import toon_serializer_compact
+from keboola_mcp_server.tools.data_app_injected_code import (
+    DEPRECATED_QUERY_ENDPOINT_NOTICE,
+    MIGRATED_QUERY_ENDPOINT_NOTICE,
+    UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    deprecated_query_endpoint_notice,
+)
 from keboola_mcp_server.tools.data_apps import (
     _APP_RUN_LOG_LINES,
     _APP_RUN_MESSAGE_LIMIT,
     _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
-    _STORAGE_QUERY_DATA_FUNCTION_CODE,
     MAX_DNS_LABEL_LENGTH,
     AppRunInfo,
     ChangedGitRepositoryOutput,
@@ -67,6 +73,56 @@ from keboola_mcp_server.tools.data_apps import (
     modify_streamlit_data_app,
 )
 from tests.conftest import CANARY, formatted_logs
+
+# Inline fixture of the legacy (pre-Query-Service) injected `query_data` snippet: a terminated
+# INJECTED_CODE block calling the deprecated Storage API workspace query endpoint.
+_LEGACY_QUERY_DATA_SNIPPET = r'''# ### INJECTED_CODE ####
+# ### QUERY DATA FUNCTION ####
+import os
+
+import httpx
+import pandas as pd
+
+
+def query_data(query: str) -> pd.DataFrame:
+    branch_id = os.environ.get('BRANCH_ID')
+    workspace_id = os.environ.get('WORKSPACE_ID')
+    kbc_url = os.environ.get('KBC_URL')
+    token = os.environ.get('KBC_TOKEN')
+
+    if not branch_id or not workspace_id or not kbc_url or not token:
+        raise RuntimeError('Missing required environment variables: BRANCH_ID, WORKSPACE_ID, KBC_URL, KBC_TOKEN.')
+
+    timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=None)
+    limits = httpx.Limits(max_keepalive_connections=5, max_connections=10)
+
+    # Support both bearer tokens and storage tokens
+    if token.startswith('Bearer '):
+        headers = {
+            'Authorization': token,
+            'Accept': 'application/json',
+        }
+    else:
+        headers = {
+            'X-StorageAPI-Token': token,
+            'Accept': 'application/json',
+        }
+
+    with httpx.Client(timeout=timeout, limits=limits) as client:
+        response = client.post(
+            f'{kbc_url}/v2/storage/branch/{branch_id}/workspaces/{workspace_id}/query',
+            json={'query': query},
+            headers=headers,
+        )
+        response.raise_for_status()
+        response_json = response.json()
+        if response_json.get('status') == 'error':
+            raise ValueError(f'Error when executing query \"{query}\": {response_json.get(\"message\")}.')
+        return pd.DataFrame(response_json['data']['rows'])
+
+
+# ### END_OF_INJECTED_CODE ####
+'''
 
 
 @pytest.fixture
@@ -328,7 +384,7 @@ def test_is_authorized_behavior():
 @pytest.mark.parametrize(
     ('query_code', 'backend', 'source_template', 'expected_template'),
     [
-        (_STORAGE_QUERY_DATA_FUNCTION_CODE, 'bigquery', 'prelude{code}postlude', 'prelude{code}postlude'),
+        (_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE, 'bigquery', 'prelude{code}postlude', 'prelude{code}postlude'),
         # a placeholder sent on top of the already injected code must not be saved as a literal
         (
             _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
@@ -338,7 +394,7 @@ def test_is_authorized_behavior():
         ),
         # the injected code moves to the placeholder so query_data is defined before its first use
         (
-            _STORAGE_QUERY_DATA_FUNCTION_CODE,
+            _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
             'bigquery',
             '{{QUERY_DATA_FUNCTION}}\ndf = query_data("SELECT 1")\n{code}',
             '{code}\ndf = query_data("SELECT 1")\n',
@@ -363,12 +419,16 @@ def test_inject_query_to_source_code_with_markers():
         "print('hello')\n"
     )
     backend = 'bigquery'
-    query_code = _STORAGE_QUERY_DATA_FUNCTION_CODE
+    query_code = _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
     result = _inject_query_to_source_code(src, backend)
 
     assert result.startswith('import pandas as pd')
     assert query_code in result
     assert result.endswith("print('hello')\n")
+    # the old block must be gone: only one INJECTED_CODE block and one query_data definition remain
+    assert '# will be replaced' not in result
+    assert result.count('# ### INJECTED_CODE ####') == 1
+    assert result.count('def query_data') == 1
 
 
 def test_inject_query_to_source_code_with_placeholder():
@@ -504,6 +564,85 @@ def test_query_service_query_data_stops_on_short_page_without_total_count(mocker
     assert len(result_calls) == 1
 
 
+def test_query_service_query_data_normalizes_bigquery_timestamps(mocker, monkeypatch) -> None:
+    """BigQuery TIMESTAMP values arrive via the Query Service as Go-formatted strings
+    ("2024-01-02 03:04:05 +0000 UTC"), which pd.to_datetime turns into NaT. The snippet rewrites them
+    to ISO 8601 with always exactly six fraction digits -- Go trims trailing zeros, so one column can mix
+    "03:04:05", "03:04:05.5", "03:04:05.123456" and 9-digit nanoseconds "03:04:05.123456789", and
+    pd.to_datetime infers the format from the first value, turning the differently shaped ones into
+    NaT. The nanosecond value locks in that the fraction is truncated to six digits. Other values
+    (including NULL -> None) pass through unchanged."""
+    query_data, _calls = _load_query_data_function(
+        _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        [
+            {
+                'status': 'completed',
+                'columns': [{'name': 'ts'}, {'name': 'note'}],
+                'numberOfRows': 5,
+                'data': [
+                    ['2024-01-02 03:04:05 +0000 UTC', 'x'],
+                    ['2024-01-02 03:04:05.5 +0000 UTC', None],
+                    ['2024-01-02 03:04:05.123456 -0500 EST', 'y'],
+                    ['2024-01-02 03:04:05.123456789 +0000 UTC', 'z'],
+                    ['not a timestamp', '2024-01-02'],
+                ],
+            }
+        ],
+        mocker,
+    )
+    monkeypatch.setenv('BRANCH_ID', '123')
+    monkeypatch.setenv('WORKSPACE_ID', '456')
+    monkeypatch.setenv('KBC_TOKEN', 'test-token')
+    monkeypatch.setenv('KBC_URL', 'https://connection.keboola.com')
+
+    result = query_data('SELECT * FROM test')
+
+    assert result == [
+        {'ts': '2024-01-02T03:04:05.000000+00:00', 'note': 'x'},
+        {'ts': '2024-01-02T03:04:05.500000+00:00', 'note': None},
+        {'ts': '2024-01-02T03:04:05.123456-05:00', 'note': 'y'},
+        {'ts': '2024-01-02T03:04:05.123456+00:00', 'note': 'z'},
+        {'ts': 'not a timestamp', 'note': '2024-01-02'},
+    ]
+
+
+def test_query_service_query_data_normalizes_bigquery_datetimes(mocker, monkeypatch) -> None:
+    """BigQuery DATETIME values arrive via the Query Service as civil.DateTime.String() output
+    ("2024-01-02T03:04:05" for whole seconds, "2024-01-02T03:04:05.123456789" otherwise), which also loses
+    values as NaT under pd.to_datetime when a column mixes the shapes. The snippet rewrites them to a
+    fixed six fraction digits. Other values pass through unchanged."""
+    query_data, _calls = _load_query_data_function(
+        _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        [
+            {
+                'status': 'completed',
+                'columns': [{'name': 'dt'}, {'name': 'note'}],
+                'numberOfRows': 4,
+                'data': [
+                    ['2024-01-02T03:04:05', 'x'],
+                    ['2024-01-02T03:04:05.5', None],
+                    ['2024-01-02T03:04:05.123456789', 'y'],
+                    ['not a datetime', 'plain'],
+                ],
+            }
+        ],
+        mocker,
+    )
+    monkeypatch.setenv('BRANCH_ID', '123')
+    monkeypatch.setenv('WORKSPACE_ID', '456')
+    monkeypatch.setenv('KBC_TOKEN', 'test-token')
+    monkeypatch.setenv('KBC_URL', 'https://connection.keboola.com')
+
+    result = query_data('SELECT * FROM test')
+
+    assert result == [
+        {'dt': '2024-01-02T03:04:05.000000', 'note': 'x'},
+        {'dt': '2024-01-02T03:04:05.500000', 'note': None},
+        {'dt': '2024-01-02T03:04:05.123456', 'note': 'y'},
+        {'dt': 'not a datetime', 'note': 'plain'},
+    ]
+
+
 def test_build_data_app_config_merges_defaults_and_secrets():
     name = 'My App'
     src = "print('hello')"
@@ -604,7 +743,7 @@ def test_update_existing_data_app_config_preserves_existing_secrets():
                 'slug': 'old-slug',
                 'secrets': {
                     'WORKSPACE_ID': 'wid-old',
-                    'BRANCH_ID': 'branch-old',
+                    'BRANCH_ID': '111',
                     'KEEP': 'x',
                 },
             },
@@ -620,16 +759,57 @@ def test_update_existing_data_app_config_preserves_existing_secrets():
         source_code='new-code',
         packages=['pandas'],
         authentication_type='basic-auth',
-        platform_secrets={'WORKSPACE_ID': 'wid-new', 'BRANCH_ID': 'branch-new', 'NEW': 'y'},
+        platform_secrets={'WORKSPACE_ID': 'wid-new', 'BRANCH_ID': '222', 'NEW': 'y'},
         sql_dialect='snowflake',
     )
 
     assert new['parameters']['dataApp']['secrets'] == {
         'WORKSPACE_ID': 'wid-old',
-        'BRANCH_ID': 'branch-old',
+        'BRANCH_ID': '111',
         'KEEP': 'x',
         'NEW': 'y',
     }
+
+
+@pytest.mark.parametrize(
+    ('stored_branch_id', 'expected_branch_id'),
+    [
+        # a numeric stored BRANCH_ID is a real branch id and is preserved
+        ('111', '111'),
+        # releases that stored BRANCH_ID='default' produce apps that fail every Query Service query
+        # (strconv.ParseInt), so a non-numeric stored value is overwritten with the current branch id
+        ('default', '222'),
+    ],
+    ids=['numeric-kept', 'default-overwritten'],
+)
+def test_update_existing_data_app_config_overwrites_non_numeric_branch_id(
+    stored_branch_id: str, expected_branch_id: str
+):
+    existing = {
+        'parameters': {
+            'dataApp': {
+                'slug': 'old-slug',
+                'secrets': {'WORKSPACE_ID': 'wid-old', 'BRANCH_ID': stored_branch_id},
+            },
+            'script': ['old'],
+            'packages': ['numpy'],
+        },
+        'authorization': {},
+    }
+
+    new = _update_existing_data_app_config(
+        existing_config=existing,
+        name='New Name',
+        source_code='new-code',
+        packages=['pandas'],
+        authentication_type='basic-auth',
+        platform_secrets={'WORKSPACE_ID': 'wid-new', 'BRANCH_ID': '222'},
+        sql_dialect='snowflake',
+    )
+
+    secrets = new['parameters']['dataApp']['secrets']
+    assert secrets['BRANCH_ID'] == expected_branch_id
+    assert secrets['WORKSPACE_ID'] == 'wid-old'
 
 
 def test_get_secrets():
@@ -804,9 +984,268 @@ def test_update_existing_data_app_config_authentication(
         assert new['authorization'] == existing['authorization']
 
 
+def test_inject_query_to_source_code_replaces_legacy_storage_snippet():
+    source_code = f'import pandas as pd\n\n{_LEGACY_QUERY_DATA_SNIPPET}\ndf = query_data("SELECT 1")\n'
+    result = _inject_query_to_source_code(source_code, 'bigquery')
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert _LEGACY_QUERY_DATA_SNIPPET not in result
+    assert result.endswith('df = query_data("SELECT 1")\n')
+
+
+def _edited_legacy_snippet() -> str:
+    # the customer changed the URL building, the marker block and the path remain
+    return _LEGACY_QUERY_DATA_SNIPPET.replace(
+        "f'{kbc_url}/v2/storage/branch/{branch_id}/workspaces/{workspace_id}/query'",
+        "f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'",
+    )
+
+
+@pytest.mark.parametrize(
+    ('source_template', 'dialect', 'preserved'),
+    [
+        # Query Service snippet already present plus a leftover legacy block: the early return must
+        # still remove the legacy block, otherwise it shadows the new query_data and the notice loops.
+        ('{qs}\n{legacy}\ndf = query_data("SELECT 1")\n', 'bigquery', 'df = query_data("SELECT 1")'),
+        # two edited legacy blocks: both must go, not just the first complete marker block,
+        # and the user code after them must survive
+        ('{edited}\n{edited}\nprint(1)\n', 'snowflake', 'print(1)'),
+    ],
+    ids=['qs-plus-legacy', 'two-edited-legacy'],
+)
+def test_inject_query_to_source_code_removes_every_detected_legacy_block(
+    source_template: str, dialect: str, preserved: str
+):
+    source_code = source_template.format(
+        qs=_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        legacy=_LEGACY_QUERY_DATA_SNIPPET,
+        edited=_edited_legacy_snippet(),
+    )
+
+    result = _inject_query_to_source_code(source_code, dialect)
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert result.count('def query_data') == 1
+    assert result.count('# ### INJECTED_CODE ####') == 1
+    assert preserved in result
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [result]}}) is None
+
+
+@pytest.mark.parametrize(
+    ('source_template', 'dialect', 'preserved'),
+    [
+        # a legacy block whose END marker was lost: it must NOT be stripped (its content runs to the
+        # end of the script, so stripping it would delete the user's code); the notice asks for a
+        # manual fix instead
+        ('{no_end}\nprint(1)\n', 'bigquery', 'print(1)'),
+        # a stray start marker before a current Query Service block: the stray block ends at the next
+        # start marker, so it must not pair with the Query Service block's END marker and swallow it
+        ('{stray}\n{qs}\nprint(2)\n', 'snowflake', 'print(2)'),
+    ],
+    ids=['legacy-without-end-marker', 'stray-start-marker-before-qs-block'],
+)
+def test_inject_query_to_source_code_keeps_unterminated_legacy_block(
+    source_template: str, dialect: str, preserved: str
+):
+    source_code = source_template.format(
+        qs=_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE,
+        no_end=_LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', ''),
+        stray=(
+            '# ### INJECTED_CODE ####\n'
+            'def query_data(q):\n'
+            "    url = f'{kbc_url}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+        ),
+    )
+
+    result = _inject_query_to_source_code(source_code, dialect)
+
+    # the unterminated legacy block is kept, so the user code around it survives
+    assert preserved in result
+    assert result.count(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE) == 1
+    # the legacy block is still detected, with the manual-fix notice
+    configuration = {'parameters': {'script': [result]}}
+    assert deprecated_query_endpoint_notice(configuration) == UNTERMINATED_LEGACY_BLOCK_NOTICE
+
+
+def test_inject_query_to_source_code_inserts_snippet_where_first_removed_block_was():
+    """An edited legacy block is stripped before the snippet is reinjected; the snippet must land where
+    the removed block was, so a `from __future__ import` above the block stays at the top of the file
+    (otherwise it would end up behind the snippet and become a SyntaxError)."""
+    source_code = 'from __future__ import annotations\n\n' + _edited_legacy_snippet() + '\nprint("app")\n'
+
+    result = _inject_query_to_source_code(source_code, 'snowflake')
+
+    assert result.startswith('from __future__ import annotations\n')
+    assert result.index('from __future__ import annotations') < result.index(_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE)
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert 'print("app")' in result
+    assert result.count('def query_data') == 1
+    compile(result, '<data-app>', 'exec')  # the future import must stay ahead of the snippet
+
+
+_UNTERMINATED_LEGACY_SCRIPT = (
+    '# ### INJECTED_CODE ####\n'
+    'import os\n'
+    '\n'
+    '\n'
+    'def query_data(query: str):\n'
+    "    url = f\"{os.environ['KBC_URL']}/v2/storage/branch/{b}/workspaces/{w}/query\"\n"
+    '    return url\n'
+)
+
+
+@pytest.mark.parametrize(
+    ('source_template',),
+    [
+        # a plain script with a leading `from __future__ import`
+        pytest.param('from __future__ import annotations\n\nprint("app")\n', id='plain-script'),
+        # an unterminated legacy script passed back as source_code, with a leading `from __future__ import`
+        pytest.param(
+            'from __future__ import annotations\n\n{no_end}\nprint("app")\n',
+            id='unterminated-legacy-script',
+        ),
+        # module docstring, comments and a future import all stay ahead of the prepended snippet
+        pytest.param(
+            '"""My app."""\n# a comment\nfrom __future__ import annotations\n\nimport streamlit\n',
+            id='docstring-comments-future-import',
+        ),
+    ],
+)
+def test_inject_query_to_source_code_prepend_keeps_future_import_first(source_template: str):
+    """When no terminated block was removed and no placeholder exists, the snippet is prepended -- but
+    after any leading module docstring / comments / `from __future__ import ...` statements, so the
+    future import stays the first statement of the file and the saved script does not raise a
+    SyntaxError."""
+    source_code = source_template.format(no_end=_UNTERMINATED_LEGACY_SCRIPT)
+
+    result = _inject_query_to_source_code(source_code, 'snowflake')
+
+    if 'from __future__' in result:
+        # the future import stays ahead of the snippet's imports, i.e. at the top of the file
+        assert result.index('from __future__ import annotations') < result.index(
+            _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
+        )
+    compile(result, '<data-app>', 'exec')  # no SyntaxError: the future import stays at the top
+
+
+def test_inject_query_to_source_code_strips_legacy_snippet_next_to_placeholder():
+    """`{QUERY_DATA_FUNCTION}` plus the legacy snippet: stripping the legacy snippet is what keeps a
+    single query_data definition here (the marker-block replacement alone would not cover this input)."""
+    source_code = f'header\n{{QUERY_DATA_FUNCTION}}\n{_LEGACY_QUERY_DATA_SNIPPET}\nfooter\n'
+
+    result = _inject_query_to_source_code(source_code, 'snowflake')
+
+    assert _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE in result
+    assert _LEGACY_QUERY_DATA_SNIPPET not in result
+    assert '{QUERY_DATA_FUNCTION}' not in result
+    assert result.count('def query_data') == 1
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [result]}}) is None
+
+
+@pytest.mark.parametrize(
+    ('configuration', 'expected'),
+    [
+        (
+            {'parameters': {'script': [_LEGACY_QUERY_DATA_SNIPPET, 'import streamlit']}},
+            DEPRECATED_QUERY_ENDPOINT_NOTICE,
+        ),
+        (
+            # the customer added retries and changed the URL building, the marker block and the path remain
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            'def query_data(q):\n'
+                            '    for _ in range(5):\n'
+                            "        url = f'{base}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+                            '# ### END_OF_INJECTED_CODE ####\n'
+                        )
+                    ]
+                }
+            },
+            DEPRECATED_QUERY_ENDPOINT_NOTICE,
+        ),
+        # a legacy block whose END marker was lost is still detected (its content runs to the end of the script)
+        (
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            'def query_data(q):\n'
+                            "        url = f'{kbc_url}/v2/storage/branch/{b}/workspaces/{w}/query'\n"
+                        )
+                    ]
+                }
+            },
+            UNTERMINATED_LEGACY_BLOCK_NOTICE,
+        ),
+        # the workspace id segment excludes `/`, so a nested path does not match
+        (
+            {
+                'parameters': {
+                    'script': [
+                        (
+                            '# ### INJECTED_CODE ####\n'
+                            "        url = f'{kbc_url}/v2/storage/branch/{b}/workspaces/{w}/sub/query'\n"
+                            '# ### END_OF_INJECTED_CODE ####\n'
+                        )
+                    ]
+                }
+            },
+            None,
+        ),
+        ({'parameters': {'script': [_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE]}}, None),
+        # the path outside of the marker block is the app's own code
+        (
+            {
+                'parameters': {
+                    'script': [
+                        f'{_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE}\nrequests.post(f"{{u}}/workspaces/{{w}}/query")'
+                    ]
+                }
+            },
+            None,
+        ),
+        ({'parameters': {'script': []}}, None),
+        ({'parameters': {}}, None),
+        ({}, None),
+    ],
+    ids=[
+        'legacy',
+        'legacy-edited',
+        'legacy-unterminated',
+        'legacy-slash-in-id',
+        'query-service',
+        'path-outside-block',
+        'empty-script',
+        'no-script',
+        'no-parameters',
+    ],
+)
+def test_deprecated_query_endpoint_notice(configuration: dict, expected: str | None):
+    assert deprecated_query_endpoint_notice(configuration) == expected
+
+
+def test_deprecated_query_endpoint_notice_scans_many_unterminated_markers_block_by_block():
+    """A crafted script with many unterminated start markers must be scanned block by block (linear),
+    not by one pattern backtracking over the whole text. The time bound is generous on purpose: on this
+    ~540 KB input the old quadratic pattern clearly exceeds it (54 KB used to take ~4 s), while a linear
+    scan stays far below it."""
+    markers = '# ### INJECTED_CODE ####\n' * 20000
+    start = time.monotonic()
+    assert deprecated_query_endpoint_notice({'parameters': {'script': [markers]}}) is None
+    assert (
+        deprecated_query_endpoint_notice({'parameters': {'script': [markers + '/workspaces/123/query']}})
+        == UNTERMINATED_LEGACY_BLOCK_NOTICE
+    )
+    assert time.monotonic() - start < 5
+
+
 def test_get_query_function_code_selects_snippets():
     assert _get_query_function_code('snowflake') == _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
-    assert _get_query_function_code('bigquery') == _STORAGE_QUERY_DATA_FUNCTION_CODE
+    assert _get_query_function_code('bigquery') == _QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE
     with pytest.raises(ValueError, match='Unsupported SQL dialect'):
         _get_query_function_code('UNKNOWN')
 
@@ -1196,6 +1635,213 @@ async def test_modify_streamlit_data_app_folder(
         assert str(app_count) in result.change_summary
     else:
         assert result.change_summary is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('source_code', 'expect_hint'),
+    [
+        # an update without `source_code` keeps the legacy block: the hint must be present
+        pytest.param(None, True, id='update_without_source_keeps_legacy'),
+        # an update with `source_code` migrates the app: the hint must be absent
+        pytest.param(
+            'import streamlit as st\n{QUERY_DATA_FUNCTION}\nst.write("hello")',
+            False,
+            id='update_with_source_migrates',
+        ),
+    ],
+)
+async def test_modify_streamlit_data_app_update_change_summary_deprecation_hint(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+    source_code: str | None,
+    expect_hint: bool,
+) -> None:
+    """The user-visible half of the deprecation feature: the change_summary hint is present when an
+    update keeps the legacy injected query_data, and once an update with source_code migrated it the
+    summary reports the migration (and the NULL/boolean/BYTES value changes) instead of saying nothing.
+    Drives the real `modify_streamlit_data_app_internal` (encryption is a passthrough), so the given
+    `source_code` actually decides the outcome instead of a mocked-away return value."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='123')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    # encryption is a passthrough, so the config the tool inspects is the real updated one
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=lambda config, **kwargs: config)
+
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='123',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={
+            'parameters': {
+                'script': [_LEGACY_QUERY_DATA_SNIPPET],
+                'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
+            },
+        },
+        state='stopped',
+        deprecation_notice=DEPRECATED_QUERY_ENDPOINT_NOTICE,
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=source_code,
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    if expect_hint:
+        assert result.change_summary is not None
+        assert DEPRECATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+        assert MIGRATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
+    else:
+        # the update migrated the app: the summary reports the migration and the value changes
+        assert result.change_summary is not None
+        assert DEPRECATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
+        assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+
+
+@pytest.mark.asyncio
+async def test_modify_streamlit_data_app_change_summary_reports_migration_below_unterminated_legacy_block(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+) -> None:
+    """An app whose legacy injected block lost its END marker cannot be migrated by stripping, so the
+    unterminated warning stays. But when the update injects the Query Service `query_data` through a
+    `{QUERY_DATA_FUNCTION}` placeholder below that unterminated legacy block, the later Query Service
+    definition is the one that runs -- `change_summary` must then report the migration notice (NULL,
+    boolean and BYTES value changes + redeploy hint) alongside the unterminated warning."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='123')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    # encryption is a passthrough, so the config the tool inspects is the real updated one
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=lambda config, **kwargs: config)
+
+    unterminated_legacy = _LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='123',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={
+            'parameters': {
+                'script': [unterminated_legacy],
+                'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
+            },
+        },
+        state='stopped',
+        deprecation_notice=UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    # the placeholder sits below the unterminated legacy `def query_data`, so the injected Query
+    # Service function is defined later and overrides the legacy one at runtime
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=f'{unterminated_legacy}\n{{QUERY_DATA_FUNCTION}}\n',
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    assert result.change_summary is not None
+    assert UNTERMINATED_LEGACY_BLOCK_NOTICE in result.change_summary
+    assert MIGRATED_QUERY_ENDPOINT_NOTICE in result.change_summary
+
+
+@pytest.mark.asyncio
+async def test_modify_streamlit_data_app_change_summary_no_migration_above_unterminated_legacy_block(
+    mocker,
+    mcp_context_client: Context,
+    workspace_manager,
+) -> None:
+    """Negative counterpart of the test above: with no `{QUERY_DATA_FUNCTION}` placeholder below the
+    unterminated legacy block, the update prepends the Query Service snippet ABOVE it, so the later
+    legacy `query_data` definition is the one that runs. `change_summary` must keep the unterminated
+    warning but must NOT report a migration -- the `query_service_function_overrides_legacy_block`
+    check is what keeps the migration notice out here (dropping that conjunct would add it)."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    workspace_manager.get_data_app_workspace_id = mocker.AsyncMock(return_value=1)
+    workspace_manager.get_data_app_sql_dialect = mocker.AsyncMock(return_value='snowflake')
+    workspace_manager.get_data_app_branch_id = mocker.AsyncMock(return_value='123')
+    keboola_client.storage_client.project_id = mocker.AsyncMock(return_value='proj-1')
+
+    # encryption is a passthrough, so the config the tool inspects is the real updated one
+    keboola_client.encryption_client = mocker.AsyncMock()
+    keboola_client.encryption_client.encrypt = mocker.AsyncMock(side_effect=lambda config, **kwargs: config)
+
+    unterminated_legacy = _LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')
+    existing_data_app = DataApp(
+        name='My App',
+        component_id=DATA_APP_COMPONENT_ID,
+        configuration_id='cfg-1',
+        data_app_id='app-1',
+        project_id='proj-1',
+        branch_id='123',
+        config_version='2',
+        type='streamlit',
+        auto_suspend_after_seconds=900,
+        configuration={
+            'parameters': {
+                'script': [unterminated_legacy],
+                'dataApp': {'slug': 'my-app', 'secrets': {'WORKSPACE_ID': '1', 'BRANCH_ID': '123'}},
+            },
+        },
+        state='stopped',
+        deprecation_notice=UNTERMINATED_LEGACY_BLOCK_NOTICE,
+    )
+    mocker.patch('keboola_mcp_server.tools.data_apps._fetch_data_app', return_value=existing_data_app)
+    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
+
+    # no `{QUERY_DATA_FUNCTION}` placeholder: the snippet is prepended above the unterminated
+    # legacy block, so the later legacy `def query_data` still overrides the Query Service one
+    result = await modify_streamlit_data_app(
+        ctx=mcp_context_client,
+        name='My App',
+        description='desc',
+        source_code=f'{unterminated_legacy}\n',
+        packages=[],
+        authentication_type='no-auth',
+        configuration_id='cfg-1',
+        change_description='test',
+    )
+
+    assert isinstance(result, ModifiedDataAppOutput)
+    assert result.change_summary is not None
+    assert UNTERMINATED_LEGACY_BLOCK_NOTICE in result.change_summary
+    assert MIGRATED_QUERY_ENDPOINT_NOTICE not in result.change_summary
 
 
 @pytest.mark.parametrize(
@@ -3465,6 +4111,35 @@ def test_data_app_from_api_responses_reads_git_branch(
 
     assert data_app.git_branch == expected_branch
     assert data_app.git_auth_type == expected_auth_type
+
+
+@pytest.mark.parametrize(
+    ('script', 'expected_notice'),
+    [
+        ([_LEGACY_QUERY_DATA_SNIPPET, 'import streamlit'], DEPRECATED_QUERY_ENDPOINT_NOTICE),
+        (
+            # a legacy block whose END marker is missing is not stripped on update, so its notice asks
+            # for a manual fix instead of promising an automatic migration
+            [_LEGACY_QUERY_DATA_SNIPPET.replace('# ### END_OF_INJECTED_CODE ####', '')],
+            UNTERMINATED_LEGACY_BLOCK_NOTICE,
+        ),
+        ([_QUERY_SERVICE_QUERY_DATA_FUNCTION_CODE], None),
+        (['print(1)'], None),
+        ([], None),
+    ],
+    ids=['legacy-snippet', 'legacy-unterminated', 'query-service-snippet', 'plain-script', 'empty-script'],
+)
+def test_data_app_from_api_responses_sets_deprecation_notice(script: list, expected_notice: str | None) -> None:
+    """The deprecation_notice wiring: set exactly when the stored script still has the legacy injected
+    query_data calling the deprecated Storage API workspace query endpoint."""
+    api_configuration = ConfigurationAPIResponse.model_validate(
+        {'componentId': DATA_APP_COMPONENT_ID, 'id': 'cfg-123', 'name': 'app', 'version': 5}
+        | {'configuration': {'parameters': {'script': script}}}
+    )
+
+    data_app = DataApp.from_api_responses(_make_data_app_response(), api_configuration)
+
+    assert data_app.deprecation_notice == expected_notice
 
 
 # ===== Tests for modify_python_js_data_app draft create path =====
