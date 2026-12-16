@@ -1,3 +1,4 @@
+import json
 from typing import Any
 from unittest.mock import AsyncMock, call
 
@@ -1481,6 +1482,11 @@ async def test_storage_changes_are_read_only_in_the_open_states(
             id='project_without_branched_storage',
         ),
         pytest.param(httpx.ConnectError('refused'), 'network error: ConnectError', id='network'),
+        pytest.param(
+            json.JSONDecodeError('Expecting value', '<html>proxy</html>', 0),
+            'the response has an unexpected shape',
+            id='non_json_2xx',
+        ),
     ],
 )
 async def test_unavailable_storage_changes_never_fail_the_status(

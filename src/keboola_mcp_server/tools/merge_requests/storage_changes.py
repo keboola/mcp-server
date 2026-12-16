@@ -17,6 +17,7 @@ from keboola_mcp_server.tools.merge_requests.models import StorageChanges, Stora
 # Change types in the order they are reported; an unknown type from the backend is kept after them, never dropped.
 KNOWN_CHANGE_TYPES: tuple[str, ...] = ('new', 'modified', 'deleted', 'removedInProduction')
 MAX_TABLES_PER_TYPE = 20
+UNEXPECTED_RESPONSE_REASON = 'the response has an unexpected shape'
 
 UNTRACKED_WARNING = (
     'This branch was created before removed tables were tracked, so tables removed in the branch or in production '
@@ -38,7 +39,7 @@ def deleted_in_branch_warning(table_id: str) -> str:
 def parse_storage_changes(raw: Any) -> StorageChanges:
     """Builds the section from the endpoint's response; a response of an unexpected shape is reported unavailable."""
     if not isinstance(raw, Mapping) or not isinstance(raw.get('tables'), list):
-        return storage_changes_unavailable('the response has an unexpected shape')
+        return storage_changes_unavailable(UNEXPECTED_RESPONSE_REASON)
     tracked_since = raw.get('tablesTrackedSince')
     tracked_since = str(tracked_since) if tracked_since else None
 

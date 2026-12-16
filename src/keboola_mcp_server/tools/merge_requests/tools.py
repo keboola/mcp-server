@@ -73,8 +73,10 @@ from keboola_mcp_server.tools.merge_requests.status import (
     same_id,
 )
 from keboola_mcp_server.tools.merge_requests.storage_changes import (
+    UNEXPECTED_RESPONSE_REASON,
     parse_storage_changes,
     storage_changes_from_error,
+    storage_changes_unavailable,
 )
 from keboola_mcp_server.utils import next_poll_interval
 
@@ -330,7 +332,8 @@ async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> Storage
     """
     The storage changes of the MR's source branch, read only while the branch exists and is not locked (the open
     states). Never fails the status: a project without branched storage, where the comparison does not apply, an
-    older stack (404), a missing permission (403) or a network error is reported as unavailable with the reason.
+    older stack (404), a missing permission (403), a network error or a 2xx answer that is not JSON is reported as
+    unavailable with the reason.
     """
     branch_from_id = (mr.get('branches') or {}).get('branchFromId')
     if mr.get('state') not in _STORAGE_CHANGES_STATES or branch_from_id is None:
@@ -340,6 +343,9 @@ async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> Storage
     except httpx.HTTPError as exc:
         LOG.info(f'Storage changes of branch {branch_from_id} are unavailable: {exc}')
         return storage_changes_from_error(exc)
+    except ValueError as exc:  # a 2xx answer that is not JSON (a proxy page, an empty 204 body)
+        LOG.info(f'Storage changes of branch {branch_from_id} returned no JSON: {exc}')
+        return storage_changes_unavailable(UNEXPECTED_RESPONSE_REASON)
     return parse_storage_changes(raw)
 
 
