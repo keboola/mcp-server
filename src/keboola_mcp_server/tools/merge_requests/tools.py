@@ -44,6 +44,7 @@ from keboola_mcp_server.tools.merge_requests.conflicts import (
     compose_resolution,
     diff_warnings,
 )
+from keboola_mcp_server.tools.merge_requests.http_errors import error_body
 from keboola_mcp_server.tools.merge_requests.models import (
     ActivityEvent,
     AutoMergeStrategy,
@@ -259,16 +260,8 @@ async def _load(ctx: Context) -> _MrContext:
     )
 
 
-def _error_body(exc: httpx.HTTPStatusError) -> dict[str, Any]:
-    try:
-        body = exc.response.json()
-    except ValueError:
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
 def _error_message(exc: httpx.HTTPStatusError) -> str:
-    body = _error_body(exc)
+    body = error_body(exc)
     return str(body.get('error') or body.get('message') or exc)
 
 
@@ -283,7 +276,7 @@ async def _mapped_write_errors() -> AsyncIterator[None]:
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         if status in (403, 422):
-            body = _error_body(exc)
+            body = error_body(exc)
             error = body.get('error') or body.get('message')
             detail = f'The backend refused it: {error} ' if error else ''
             if status == 403:
@@ -950,7 +943,7 @@ async def merge_merge_request(
             elif exc.response.status_code != 409:
                 raise
             else:
-                body = _error_body(exc)
+                body = error_body(exc)
                 code = body.get('code')
                 message = str(body.get('error') or body.get('message') or exc)
                 if code == MERGE_NOT_READY_CODE:

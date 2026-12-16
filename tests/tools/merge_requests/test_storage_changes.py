@@ -8,7 +8,6 @@ from keboola_mcp_server.tools.merge_requests.storage_changes import (
     UNTRACKED_WARNING,
     parse_storage_changes,
     storage_changes_from_error,
-    unavailable_reason,
 )
 
 TRACKED = '2027-01-12T09:30:00+0100'
@@ -123,7 +122,7 @@ def test_unexpected_response_is_unavailable(raw: Any) -> None:
     ],
 )
 def test_unavailable_reason(error: httpx.HTTPError, expected: str) -> None:
-    assert unavailable_reason(error) == expected
+    assert storage_changes_from_error(error).unavailable_reason == expected
 
 
 def test_a_response_without_the_tracking_field_reports_no_untracked_warning() -> None:
