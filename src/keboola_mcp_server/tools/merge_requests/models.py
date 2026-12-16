@@ -39,6 +39,7 @@ ReviewerStatus = str  # 'approved' | 'rejected' | 'pending'
 TakeMode = Literal['ours', 'theirs', 'delete']
 ChangedBy = Literal['ours', 'theirs', 'both']
 MergeRefusal = Literal['conflicts', 'not_ready']
+StorageChangeWarningCode = Literal['TABLE_REMOVED_IN_PRODUCTION', 'TABLE_DELETED_IN_BRANCH', 'BRANCH_NOT_TRACKED']
 ResolutionMode = Literal['ours', 'theirs', 'delete', 'custom']
 
 
@@ -101,9 +102,6 @@ class ConflictRef(BaseModel):
     @property
     def label(self) -> str:
         return f'{self.component_id}/{self.configuration_id}'
-
-
-StorageChangeWarningCode = str  # 'TABLE_REMOVED_IN_PRODUCTION' | 'TABLE_DELETED_IN_BRANCH' | 'BRANCH_NOT_TRACKED'
 
 
 class StorageChangeWarning(BaseModel):
