@@ -325,6 +325,8 @@ async def test_detail_off_the_mr_branch_points_to_the_merge_route(
 
     assert isinstance(result, MergeRequestsDetailOutput)
     assert expected_fragment in result.merge_requests[0].status.next_step
+    # the storage changes are those of the MR's source branch, not of the session's branch
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
 
 
 # ---- create -----------------------------------------------------------------------------------------------
