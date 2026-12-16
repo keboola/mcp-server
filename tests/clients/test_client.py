@@ -1660,6 +1660,13 @@ class TestAsyncStorageClientMergeRequests:
                 id='conflicts',
             ),
             pytest.param(
+                'branch_table_changes',
+                {'branch_id': 55},
+                'get',
+                {'endpoint': 'branch/55/changes/tables'},
+                id='branch_table_changes',
+            ),
+            pytest.param(
                 'merge_request_create',
                 {'branch_from_id': '123', 'branch_into_id': 1, 'title': 'T'},
                 'post',
@@ -1775,7 +1782,7 @@ class TestAsyncStorageClientMergeRequests:
         expected_call: dict[str, Any],
     ):
         """Every MR method hits the project-level (never branch-prefixed) endpoint with the exact payload;
-        the two conflict-resolution methods are branch-scoped."""
+        the two conflict-resolution methods and the source branch's storage changes are branch-scoped."""
         raw_verb = getattr(storage_client.raw_client, verb)
         raw_verb.return_value = {'id': 7}
 
@@ -1786,4 +1793,10 @@ class TestAsyncStorageClientMergeRequests:
         _, called_kwargs = raw_verb.call_args
         for key, value in expected_call.items():
             assert called_kwargs.get(key) == value, f'{key}: {called_kwargs.get(key)!r} != {value!r}'
-        assert not called_kwargs['endpoint'].startswith('branch/') or method.startswith('configuration_')
+        # Only the branch-scoped calls carry a branch: /diff and /rebase on the session branch, and the storage changes
+        # of the merge request's source branch, which is addressed by its own id.
+        assert (
+            not called_kwargs['endpoint'].startswith('branch/')
+            or method.startswith('configuration_')
+            or method == 'branch_table_changes'
+        )
