@@ -132,6 +132,7 @@ def _n_calls(storage: AsyncMock) -> int:
             'merge_requests_list',
             'merge_request_detail',
             'merge_request_conflicts',
+            'branch_table_changes',
             'merge_request_create',
             'merge_request_update',
             'merge_request_request_review',
@@ -237,8 +238,9 @@ async def test_get_merge_requests_detail(mcp_context_client: Context, storage: A
     # a published merge request is never asked for /conflicts (its source branch is gone; the backend answers 500)
     assert third.status.conflicts == [] and third.status.mergeable is False
     assert storage.merge_request_conflicts.await_count == 2
-    # detail = 2 + N details + conflicts for the two open ones, activity log requested
-    assert _n_calls(storage) == 2 + 3 + 2
+    # detail = 2 + N details + /conflicts and storage changes for the two open ones, activity log requested
+    assert storage.branch_table_changes.await_count == 2
+    assert _n_calls(storage) == 2 + 3 + 2 + 2
     storage.merge_request_detail.assert_has_awaits(
         [call(42, include_activity_log=True), call(43, include_activity_log=True)], any_order=True
     )
@@ -351,7 +353,7 @@ async def test_create_merge_request_from_session_branch(mcp_context_client: Cont
     assert result.status.mergeable is True
     assert 'merge it' in result.status.next_step
     assert [c.configuration_id for c in result.changed_configurations] == ['cfg-9']  # from the re-read detail
-    assert _n_calls(storage) == 5  # POST + GET detail + /conflicts + branches_list + verify_token
+    assert _n_calls(storage) == 6  # POST + GET detail + /conflicts + storage changes + branches_list + verify_token
 
 
 @pytest.mark.asyncio
@@ -425,9 +427,8 @@ async def test_update_merge_request_sends_only_supplied_keys(mcp_context_client:
     storage.merge_request_update.assert_awaited_once_with(42, {'title': 'New', 'autoMergeStrategy': 'none'})
     assert result.id == 42 and result.activity_log is None
     assert [c.configuration_id for c in result.changed_configurations] == ['cfg-9']  # from the re-read detail
-    assert (
-        _n_calls(storage) == 5
-    )  # PUT + GET detail + /conflicts + verify_token + branches_list (names/links); 4 with the token cache
+    # PUT + GET detail + /conflicts + storage changes + verify_token + branches_list (names/links); 5 with the token cache
+    assert _n_calls(storage) == 6
 
 
 @pytest.mark.asyncio
@@ -1158,7 +1159,8 @@ async def test_get_merge_request_conflicts_fans_out(
     storage.configuration_diff.assert_has_awaits(
         [call('keboola.ex-db', 'cfg-1'), call('keboola.ex-db', 'cfg-2')], any_order=True
     )
-    assert _n_calls(storage) == 2 + 2 + 2  # detail + /conflicts + N diffs (+ branches_list + verify_token overhead)
+    # detail + /conflicts + storage changes + N diffs (+ branches_list + verify_token overhead)
+    assert _n_calls(storage) == 3 + 2 + 2
 
 
 @pytest.mark.asyncio
@@ -1263,7 +1265,8 @@ async def test_resolve_conflict_modes(
     assert (expected_warning is None) == (not result.warnings)
     if expected_warning:
         assert expected_warning in result.warnings[0]
-    assert _n_calls(storage) == 5 + 2  # detail + /conflicts guard + /diff + rebase + /conflicts re-check (+ overhead)
+    # detail + /conflicts guard + /diff + rebase + /conflicts re-check + storage changes (+ overhead)
+    assert _n_calls(storage) == 6 + 2
 
 
 @pytest.mark.asyncio
