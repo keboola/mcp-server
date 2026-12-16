@@ -23,14 +23,14 @@ from typing import Any
 import httpx
 import pytest
 
-from integtests.tools.test_merge_requests import (
+from integtests.tools.merge_request_helpers import (
     MergeRequestProject,
-    _api_request,
-    _build_context,
-    _create_branch,
-    _create_config,
-    _delete_branch,
-    _wait_for_storage_job,
+    api_request,
+    build_context,
+    create_branch,
+    create_config,
+    delete_branch,
+    wait_for_storage_job,
 )
 from keboola_mcp_server.tools.merge_requests.storage_changes import removed_in_production_warning
 from keboola_mcp_server.tools.merge_requests.tools import create_merge_request, get_merge_requests
@@ -45,7 +45,7 @@ RECORD_TIMEOUT_SEC = 60
 def _await_if_job(base_url: str, token: str, response: Any) -> None:
     """Some Storage deletes answer with an async job; wait for it so the next step sees the result."""
     if isinstance(response, dict) and response.get('id') and response.get('status') not in (None, 'success'):
-        _wait_for_storage_job(base_url, token, str(response['id']))
+        wait_for_storage_job(base_url, token, str(response['id']))
 
 
 def _create_table(base_url: str, token: str, bucket_id: str, name: str) -> str:
@@ -60,13 +60,13 @@ def _create_table(base_url: str, token: str, bucket_id: str, name: str) -> str:
 
 
 def _pull_table(base_url: str, token: str, branch_id: str, table_id: str) -> None:
-    job = _api_request('POST', f'{base_url}/v2/storage/branch/{branch_id}/tables/{table_id}/pull', token)
-    _wait_for_storage_job(base_url, token, str(job['id']))
+    job = api_request('POST', f'{base_url}/v2/storage/branch/{branch_id}/tables/{table_id}/pull', token)
+    wait_for_storage_job(base_url, token, str(job['id']))
 
 
 def _delete_table(base_url: str, token: str, table_id: str, branch_id: str | None = None) -> None:
     prefix = f'{base_url}/v2/storage' + (f'/branch/{branch_id}' if branch_id else '')
-    _await_if_job(base_url, token, _api_request('DELETE', f'{prefix}/tables/{table_id}', token))
+    _await_if_job(base_url, token, api_request('DELETE', f'{prefix}/tables/{table_id}', token))
 
 
 SHARED_BUCKET_NAME = 'test_bucket_01'  # the production bucket test_storage_branches.py creates and expects
@@ -76,7 +76,7 @@ LEFTOVER_BUCKET_PREFIX = 'in.c-mr-sc-'  # an earlier version of this test create
 
 def _exists(base_url: str, token: str, path: str) -> bool:
     try:
-        _api_request('GET', f'{base_url}/v2/storage/{path}', token)
+        api_request('GET', f'{base_url}/v2/storage/{path}', token)
         return True
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
@@ -89,7 +89,7 @@ def _delete_and_confirm(base_url: str, token: str, path: str, *, params: str = '
     if not _exists(base_url, token, path):
         return
     try:
-        response = _api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token)
+        response = api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token)
     except httpx.HTTPStatusError as e:
         raise AssertionError(f'Deleting {path} failed with HTTP {e.response.status_code}: {e.response.text}') from e
     _await_if_job(base_url, token, response)
@@ -104,14 +104,14 @@ def _ensure_shared_bucket(base_url: str, token: str) -> None:
     if _exists(base_url, token, f'buckets/{SHARED_BUCKET_ID}'):
         return
     try:
-        _api_request('POST', f'{base_url}/v2/storage/buckets', token, json={'name': SHARED_BUCKET_NAME, 'stage': 'in'})
+        api_request('POST', f'{base_url}/v2/storage/buckets', token, json={'name': SHARED_BUCKET_NAME, 'stage': 'in'})
     except httpx.HTTPStatusError:
         if not _exists(base_url, token, f'buckets/{SHARED_BUCKET_ID}'):  # a parallel run may have just created it
             raise
 
 
 def _remove_leftover_buckets(base_url: str, token: str) -> None:
-    for bucket in _api_request('GET', f'{base_url}/v2/storage/buckets', token):
+    for bucket in api_request('GET', f'{base_url}/v2/storage/buckets', token):
         if str(bucket.get('id', '')).startswith(LEFTOVER_BUCKET_PREFIX):
             LOG.info(f'Deleting the leftover bucket {bucket["id"]}')
             _delete_and_confirm(
@@ -123,7 +123,7 @@ def _changes_of(base_url: str, token: str, branch_id: str, removed: str, deleted
     """The branch's Storage Changes once both expected entries are recorded (the record is written after the event)."""
     deadline = time.time() + RECORD_TIMEOUT_SEC
     while True:
-        raw = _api_request('GET', f'{base_url}/v2/storage/branch/{branch_id}/changes/tables', token)
+        raw = api_request('GET', f'{base_url}/v2/storage/branch/{branch_id}/changes/tables', token)
         by_id = {t.get('id'): t.get('changeType') for t in raw.get('tables', [])}
         if (by_id.get(removed), by_id.get(deleted)) == ('removedInProduction', 'deleted') or time.time() > deadline:
             return raw
@@ -137,7 +137,7 @@ def branched_project(storage_api_url: str, env_file_loaded: bool) -> MergeReques
         pytest.fail(
             f'{STORAGE_BRANCHES_TOKEN_ENV_VAR} must be set to a storage token for a project with branched storage'
         )
-    owner = _api_request('GET', f'{storage_api_url}/v2/storage/tokens/verify', token).get('owner', {})
+    owner = api_request('GET', f'{storage_api_url}/v2/storage/tokens/verify', token).get('owner', {})
     features = set(owner.get('features', []))
     label = f'{owner.get("name")!r} ({owner.get("id")})'
     if not features & BRANCHED_STORAGE_FEATURES:
@@ -161,18 +161,18 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
     try:
         _create_table(url, token, SHARED_BUCKET_ID, gone.rsplit('.', 1)[1])
         _create_table(url, token, SHARED_BUCKET_ID, deleted.rsplit('.', 1)[1])
-        branch_id = _create_branch(url, token, f'integtest-mr-sc-{uid}')
+        branch_id = create_branch(url, token, f'integtest-mr-sc-{uid}')
         _pull_table(url, token, branch_id, gone)
         _pull_table(url, token, branch_id, deleted)
         _delete_table(url, token, deleted, branch_id=branch_id)
         _delete_and_confirm(url, token, f'tables/{gone}')
         # A configuration change, so the branch has something to merge.
-        _create_config(url, token, branch_id, f'integtest-sc-{uid}', {'x': 1})
+        create_config(url, token, branch_id, f'integtest-sc-{uid}', {'x': 1})
 
         raw = _changes_of(url, token, branch_id, removed=gone, deleted=deleted)
         LOG.info(f'Storage Changes of branch {branch_id}: {raw}')
 
-        ctx = await _build_context(mocker, branched_project, branch_id=branch_id)
+        ctx = await build_context(mocker, branched_project, branch_id=branch_id)
         created = await create_merge_request(ctx, title=f'integtest storage changes {uid}')
         detail = (await get_merge_requests(ctx, merge_request_ids=[created.id])).merge_requests[0]
 
@@ -196,6 +196,6 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
         assert detail.status.next_step.startswith(removed_in_production_warning(gone))
     finally:
         if branch_id is not None:
-            _delete_branch(url, token, branch_id)
+            delete_branch(url, token, branch_id)
         for table_id in (gone, deleted):
             _delete_and_confirm(url, token, f'tables/{table_id}')
