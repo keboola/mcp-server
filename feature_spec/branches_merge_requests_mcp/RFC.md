@@ -106,7 +106,7 @@ Derivation rules (`status.py`):
 
 ### Storage changes of the source branch
 
-[DMD-3541](https://linear.app/keboola/issue/DMD-3541): an agent helping with a merge must see the tables the merged configurations will not find in production. The status reads `GET /v2/storage/branch/{branchId}/changes/tables` (Connection RFC "Storage Changes v2", section "API contract") for the source branch. It is read concurrently with the live conflicts, and only while the MR is `development`, `in_review` or `approved` (the branch exists and is not locked); in `in_merge` and the terminal states `storage_changes` is `None`. Paths that do not read the live conflicts (the merge tool's own outputs) do not read it either.
+[DMD-3541](https://linear.app/keboola/issue/DMD-3541): an agent helping with a merge must see the tables the merged configurations will not find in production. The status reads `GET /v2/storage/branch/{branchId}/changes/tables` (Connection RFC "Storage Changes v2", section "API contract") for the source branch. It is read concurrently with the live conflicts, and only while the MR is `development`, `in_review` or `approved` (the branch exists and is not locked); in `in_merge` and the terminal states `storage_changes` is `None`. `get_merge_request_conflicts` and `resolve_merge_request_conflict` read it too, so resolving the last conflict leads the merge recommendation with the warning. The merge tool's own outputs do not read it.
 
 | Field | Meaning |
 |---|---|

@@ -1115,7 +1115,10 @@ async def get_merge_request_conflicts(
     c = await _load(ctx)
     mr = await _resolve_branch_mr(c, merge_request_id)
     mr_id = int(mr['id'])
-    refs = _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr_id))
+    raw_refs, storage_changes = await asyncio.gather(
+        c.client.storage_client.merge_request_conflicts(mr_id), _live_storage_changes(c, mr)
+    )
+    refs = _parse_conflicts(raw_refs)
     branch_client = await c.branch_client(mr) if refs else c.client  # /diff is branch-scoped
 
     async def _one(ref: ConflictRef) -> ConfigConflict:
@@ -1123,7 +1126,7 @@ async def get_merge_request_conflicts(
         return build_config_conflict(ref, diff)
 
     conflicts = unwrap_results(await process_concurrently(refs, _one), 'Failed to load configuration diffs')
-    status = build_status(mr, conflicts=refs, **c.status_kwargs(mr))
+    status = build_status(mr, conflicts=refs, storage_changes=storage_changes, **c.status_kwargs(mr))
     return MergeRequestConflictsOutput(merge_request_id=mr_id, conflicts=conflicts, status=status)
 
 
@@ -1215,8 +1218,17 @@ async def resolve_merge_request_conflict(
             component_id, configuration_id, version=int(onto_version), diff=body
         )
 
-    remaining = _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr_id))
-    status = build_status(mr, conflicts=remaining, remaining_conflicts=remaining, **c.status_kwargs(mr))
+    raw_remaining, storage_changes = await asyncio.gather(
+        c.client.storage_client.merge_request_conflicts(mr_id), _live_storage_changes(c, mr)
+    )
+    remaining = _parse_conflicts(raw_remaining)
+    status = build_status(
+        mr,
+        conflicts=remaining,
+        remaining_conflicts=remaining,
+        storage_changes=storage_changes,
+        **c.status_kwargs(mr),
+    )
     return ResolveConflictResult(
         component_id=component_id,
         configuration_id=str(configuration_id),

@@ -1501,3 +1501,50 @@ async def test_unavailable_storage_changes_never_fail_the_status(
     assert status.storage_changes is not None
     assert (status.storage_changes.available, status.storage_changes.unavailable_reason) == (False, reason)
     assert status.next_step.startswith('Ready: merge it with merge_merge_request')
+
+
+_REMOVED_IN_PRODUCTION_RESPONSE = {
+    'tablesTrackedSince': '2027-01-12T09:30:00+0100',
+    'tables': [{'id': 'in.c-sales.orders_2024', 'changeType': 'removedInProduction', 'origin': 'pulled'}],
+}
+
+
+@pytest.mark.asyncio
+async def test_resolving_the_last_conflict_leads_the_merge_with_tables_removed_in_production(
+    mcp_context_client: Context, storage: AsyncMock
+) -> None:
+    """The conflict loop ends in a merge recommendation, so the removed-in-production warning must lead it."""
+    storage.merge_request_conflicts.side_effect = [[_conflict_raw('cfg-1')], []]
+    storage.configuration_diff.return_value = _diff()
+    storage.branch_table_changes.return_value = _REMOVED_IN_PRODUCTION_RESPONSE
+
+    result = await resolve_merge_request_conflict(
+        mcp_context_client, component_id='keboola.ex-db', configuration_id='cfg-1', take='ours'
+    )
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    assert result.remaining_conflicts == []
+    assert result.status.mergeable is True
+    assert result.status.storage_changes is not None
+    assert [w.code for w in result.status.storage_changes.warnings] == ['TABLE_REMOVED_IN_PRODUCTION']
+    assert result.status.next_step.startswith(
+        f'{_REMOVED_IN_PRODUCTION_WARNING} Ready: merge it with merge_merge_request'
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_merge_request_conflicts_reads_the_storage_changes(
+    mcp_context_client: Context, storage: AsyncMock
+) -> None:
+    """The conflicts row keeps its text; the warning is in storage_changes only."""
+    storage.merge_request_conflicts.return_value = [_conflict_raw('cfg-1')]
+    storage.configuration_diff.return_value = _diff()
+    storage.branch_table_changes.return_value = _REMOVED_IN_PRODUCTION_RESPONSE
+
+    result = await get_merge_request_conflicts(mcp_context_client, merge_request_id=42)
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    assert result.status.storage_changes is not None
+    assert [w.code for w in result.status.storage_changes.warnings] == ['TABLE_REMOVED_IN_PRODUCTION']
+    assert result.status.merge_blockers == ['conflicts']
+    assert not result.status.next_step.startswith('Table ')
