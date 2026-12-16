@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "keboola-mcp-server"
-version = "1.128.0"
+version = "1.128.1"
 description = "MCP server for interacting with Keboola Connection"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Keboola", email = "devel@keboola.com" }]
 dependencies = [
-    "fastmcp == 4.2.0",
+    "fastmcp == 4.2.7",
     "mcp == 2.3.0",
     "httpx ~= 0.28",
     "httpx-retries~=0.5",
