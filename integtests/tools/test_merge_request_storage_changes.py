@@ -29,7 +29,6 @@ from integtests.tools.merge_request_helpers import (
     build_context,
     create_branch,
     create_config,
-    delete_branch,
     wait_for_storage_job,
 )
 from keboola_mcp_server.tools.merge_requests.storage_changes import removed_in_production_warning
@@ -71,7 +70,6 @@ def _delete_table(base_url: str, token: str, table_id: str, branch_id: str | Non
 
 SHARED_BUCKET_NAME = 'test_bucket_01'  # the production bucket test_storage_branches.py creates and expects
 SHARED_BUCKET_ID = f'in.c-{SHARED_BUCKET_NAME}'
-LEFTOVER_BUCKET_PREFIX = 'in.c-mr-sc-'  # an earlier version of this test created its own buckets
 
 
 def _exists(base_url: str, token: str, path: str) -> bool:
@@ -84,12 +82,12 @@ def _exists(base_url: str, token: str, path: str) -> bool:
         raise
 
 
-def _delete_and_confirm(base_url: str, token: str, path: str, *, params: str = '') -> None:
-    """Deletes a production table or bucket and waits until it is really gone; a cleanup that fails is reported."""
+def _delete_and_confirm(base_url: str, token: str, path: str) -> None:
+    """Deletes a production table or a development branch and waits until it is really gone."""
     if not _exists(base_url, token, path):
         return
     try:
-        response = api_request('DELETE', f'{base_url}/v2/storage/{path}{params}', token)
+        response = api_request('DELETE', f'{base_url}/v2/storage/{path}', token)
     except httpx.HTTPStatusError as e:
         raise AssertionError(f'Deleting {path} failed with HTTP {e.response.status_code}: {e.response.text}') from e
     _await_if_job(base_url, token, response)
@@ -110,13 +108,17 @@ def _ensure_shared_bucket(base_url: str, token: str) -> None:
             raise
 
 
-def _remove_leftover_buckets(base_url: str, token: str) -> None:
-    for bucket in api_request('GET', f'{base_url}/v2/storage/buckets', token):
-        if str(bucket.get('id', '')).startswith(LEFTOVER_BUCKET_PREFIX):
-            LOG.info(f'Deleting the leftover bucket {bucket["id"]}')
-            _delete_and_confirm(
-                base_url, token, f'buckets/{bucket["id"]}', params='?force=true&async=true'
-            )  # a synchronous bucket delete is disabled
+def _clean_up(base_url: str, token: str, branch_id: str | None, table_ids: list[str]) -> None:
+    """Deletes the branch and the production tables; tries all of them, then fails the test if any is left."""
+    paths = ([f'dev-branches/{branch_id}'] if branch_id else []) + [f'tables/{table_id}' for table_id in table_ids]
+    failures = []
+    for path in paths:
+        try:
+            _delete_and_confirm(base_url, token, path)
+        except Exception as e:
+            LOG.exception(f'Failed to delete {path}')
+            failures.append(f'{path}: {e}')
+    assert not failures, f'the test left objects behind: {failures}'
 
 
 def _changes_of(base_url: str, token: str, branch_id: str, removed: str, deleted: str) -> dict:
@@ -153,7 +155,6 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
 ) -> None:
     url, token = branched_project.storage_api_url, branched_project.storage_api_token
     uid = uuid.uuid4().hex[:8]
-    _remove_leftover_buckets(url, token)
     _ensure_shared_bucket(url, token)
     gone = f'{SHARED_BUCKET_ID}.mr_sc_{uid}_gone_in_production'
     deleted = f'{SHARED_BUCKET_ID}.mr_sc_{uid}_deleted_in_branch'
@@ -195,7 +196,4 @@ async def test_status_reports_tables_deleted_in_the_branch_and_removed_in_produc
             )
         assert detail.status.next_step.startswith(removed_in_production_warning(gone))
     finally:
-        if branch_id is not None:
-            delete_branch(url, token, branch_id)
-        for table_id in (gone, deleted):
-            _delete_and_confirm(url, token, f'tables/{table_id}')
+        _clean_up(url, token, branch_id, [gone, deleted])
