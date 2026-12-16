@@ -421,13 +421,17 @@ async def test_create_merge_request_passes_other_400s_through(mcp_context_client
 async def test_update_merge_request_sends_only_supplied_keys(mcp_context_client: Context, storage: AsyncMock) -> None:
     storage.merge_request_update.return_value = _mr_raw()  # the update response carries no changeLog
     storage.merge_request_detail.return_value = _mr_raw(
-        changeLog={'configurations': [{'componentId': 'keboola.ex-db', 'configurationId': 'cfg-9', 'isDeleted': False}]}
+        changeLog={
+            'configurations': [{'componentId': 'keboola.ex-db', 'configurationId': 'cfg-9', 'isDeleted': False}]
+        },
+        activityLog=[{'eventType': 'review_requested', 'admin': {'id': 10, 'name': 'Alice'}, 'createdAt': 't1'}],
     )
 
     result = await update_merge_request(mcp_context_client, merge_request_id=42, title='New', auto_merge='none')
 
     storage.merge_request_update.assert_awaited_once_with(42, {'title': 'New', 'autoMergeStrategy': 'none'})
-    assert result.id == 42 and result.activity_log is None
+    assert result.id == 42
+    assert result.activity_log is None  # write tools leave the log out even when the payload has one
     assert [c.configuration_id for c in result.changed_configurations] == ['cfg-9']  # from the re-read detail
     # PUT + GET detail + /conflicts + storage changes + verify_token + branches_list (names/links); 5 with the token cache
     assert _n_calls(storage) == 6
