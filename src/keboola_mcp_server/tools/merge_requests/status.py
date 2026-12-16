@@ -204,7 +204,8 @@ def removed_in_production_lead(storage_changes: StorageChanges | None) -> str:
     sentences = [removed_in_production_warning(t) for t in removed[:MAX_REMOVED_IN_PRODUCTION_IN_NEXT_STEP]]
     more = storage_changes.counts.get('removedInProduction', 0) - len(sentences)
     if more > 0:
-        sentences.append(f'{more} more tables were removed in production: see storage_changes.warnings.')
+        tables = 'table was' if more == 1 else 'tables were'
+        sentences.append(f'{more} more {tables} removed in production: see storage_changes.warnings.')
     return ''.join(f'{sentence} ' for sentence in sentences)
 
 

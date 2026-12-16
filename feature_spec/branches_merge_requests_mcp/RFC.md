@@ -122,7 +122,7 @@ The messages, shared word for word with kbagent (DMD-3542):
 - "Table {id} was deleted in the branch. Merging does not delete it in production."
 - "This branch was created before removed tables were tracked, so tables removed in the branch or in production are not reported."
 
-Warning only: `mergeable`, `merge_blockers`, `allowed_actions` and the merge tool are unaffected, and no write tool is added. In `next_step`, only the rows that recommend `merge_merge_request` (12a, 13, 14) start with the `removedInProduction` sentences: at most three, in the endpoint's order, then "{N} more tables were removed in production: see storage_changes.warnings." when there are more; the row's own text follows unchanged. Every other row is unchanged and the warnings stay in `storage_changes`.
+Warning only: `mergeable`, `merge_blockers`, `allowed_actions` and the merge tool are unaffected, and no write tool is added. In `next_step`, only the rows that recommend `merge_merge_request` (12a, 13, 14) start with the `removedInProduction` sentences: at most three, in the endpoint's order, then "{N} more tables were removed in production: see storage_changes.warnings." when there are more ("1 more table was removed in production: …" for exactly one); the row's own text follows unchanged. Every other row is unchanged and the warnings stay in `storage_changes`.
 
 ### `next_step` — the deterministic guide
 

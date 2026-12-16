@@ -815,6 +815,16 @@ _ROW_DEFAULTS: dict[str, Any] = {
         pytest.param(_storage_changes(1, deleted=2), _gone(0), id='one_removed'),
         pytest.param(_storage_changes(3), _gone(0) + _gone(1) + _gone(2), id='three_removed'),
         pytest.param(
+            _storage_changes(4),
+            _gone(0) + _gone(1) + _gone(2) + '1 more table was removed in production: see storage_changes.warnings. ',
+            id='four_removed_uses_the_singular',
+        ),
+        pytest.param(
+            _storage_changes(5),
+            _gone(0) + _gone(1) + _gone(2) + '2 more tables were removed in production: see storage_changes.warnings. ',
+            id='five_removed_uses_the_plural',
+        ),
+        pytest.param(
             _storage_changes(25),
             _gone(0)
             + _gone(1)
