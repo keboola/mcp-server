@@ -351,17 +351,13 @@ async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> Storage
 
 
 async def _detail_with_live_inputs(
-    c: _MrContext, mr: Mapping[str, Any], *, with_activity_log: bool
+    c: _MrContext, mr: Mapping[str, Any], *, with_activity_log: bool = False
 ) -> MergeRequestDetail:
     """The detail with the live conflicts and the branch's storage changes, read concurrently."""
     conflicts, storage_changes = await asyncio.gather(_live_conflicts(c, mr), _live_storage_changes(c, mr))
     return _build_detail(
         c, mr, conflicts=conflicts, storage_changes=storage_changes, with_activity_log=with_activity_log
     )
-
-
-async def _detail_with_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> MergeRequestDetail:
-    return await _detail_with_live_inputs(c, mr, with_activity_log=False)
 
 
 def _open_branch_mrs(rows: Sequence[Mapping[str, Any]], branch_id: Any) -> list[JsonDict]:
@@ -592,7 +588,7 @@ async def approve_merge_request(
     c = await _load(ctx)
     async with _mapped_write_errors():
         mr = await c.client.storage_client.merge_request_approve(merge_request_id)
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -614,7 +610,7 @@ async def request_merge_request_changes(
     c = await _load(ctx)
     async with _mapped_write_errors():
         mr = await c.client.storage_client.merge_request_request_changes(merge_request_id, reason=reason)
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -683,7 +679,7 @@ async def update_merge_request(
         mr = await c.client.storage_client.merge_request_update(merge_request_id, payload)
     # The update response carries no changeLog; the detail does (changed_configurations).
     mr = await c.client.storage_client.merge_request_detail(mr['id'])
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 # ---- Author / promotion — development-branch session only ------------------------------------------------
@@ -756,7 +752,7 @@ async def create_merge_request(
         # Outside the except block so a failure of this lookup does not hide the backend's original error.
         assert duplicate_exc is not None
         try:
-            detail = await _detail_with_conflicts(c, await c.client.storage_client.merge_request_detail(duplicate_of))
+            detail = await _detail_with_live_inputs(c, await c.client.storage_client.merge_request_detail(duplicate_of))
         except Exception:
             raise ToolError(_error_message(duplicate_exc)) from duplicate_exc
         raise ToolError(
@@ -764,7 +760,7 @@ async def create_merge_request(
             f"('{detail.title}', state {detail.derived_state}); a branch can have only one. "
             f'Next step: {detail.status.next_step}'
         ) from duplicate_exc
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -788,7 +784,7 @@ async def request_merge_request_review(
     mr = await _resolve_branch_mr(c, merge_request_id)
     async with _mapped_write_errors():
         updated = await c.client.storage_client.merge_request_request_review(mr['id'])
-    return await _detail_with_conflicts(c, updated)
+    return await _detail_with_live_inputs(c, updated)
 
 
 def _refused_merge(
