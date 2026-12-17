@@ -33,7 +33,8 @@ You need:
    session, but if a session crashes, leftovers may remain and cause the next run to fail.
 
 2. **One storage-branches project** — a project **with** the `storage-branches` feature,
-   used by `test_storage_branches.py`.
+   used by `test_storage_branches.py` and `test_merge_request_storage_changes.py`. The latter also needs the
+   `branches-merge-requests` feature with 0 required approvals.
 
 The test session creates its own read-only workspace in the locked pool project and deletes
 it on teardown, so you do **not** need to pre-create a workspace — the project token alone is
@@ -51,7 +52,8 @@ INTEGTEST_STORAGE_TOKENS=<token-project-A> <token-project-B>
 # Required — branch storage tests (dedicated project, not in pool)
 INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES=<token-for-project-WITH-storage-branches>
 
-# Optional — merge-request tests (dedicated project WITH branches-merge-requests, not in pool; skipped when unset)
+# Optional — merge-request tests: overrides the locked pool project with a project of your own
+# (it must have branches-merge-requests; it is not locked, so do not share it between parallel runs)
 INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS=<token-for-project-WITH-branches-merge-requests>
 
 # Optional — second project for multi-client tests
@@ -222,9 +224,16 @@ INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES=<token-for-project-WITH-storage-branche
 The variable is required. The tests fail if it is missing or points to a project without
 the `storage-branches` feature.
 
+`test_merge_request_storage_changes.py` uses the same project and variable. It also needs the
+`branches-merge-requests` feature and **0 required approvals**, and fails with a message that says so when either
+is missing.
+
 This project is **not** in the pool and has no lock mechanism. Concurrent access is safe
 because production data (`in.c-test_bucket_01` with `test_table_01`) is created
 idempotently and each session only manages its own branches (with unique names).
+`test_merge_request_storage_changes.py` also writes two uniquely named tables (`mr_sc_<id>_*`) into
+`in.c-test_bucket_01` and deletes them at the end. Do not create other production buckets here:
+`test_storage_branches.py` asserts the exact bucket list.
 
 No workspace schemas are needed — these tests only exercise bucket/table listing, not
 `query_data`.
@@ -298,11 +307,12 @@ different project from the pool and they do not block each other.
 
 | Project ID | Dashboard URL                                                                 | Backend   | Notes                              |
 |------------|-------------------------------------------------------------------------------|-----------|------------------------------------|
-| 2908       | https://connection.europe-west3.gcp.keboola.com/admin/projects/2908/dashboard | Snowflake | Has `storage-branches` feature     |
+| 2908       | https://connection.europe-west3.gcp.keboola.com/admin/projects/2908/dashboard | Snowflake | Has `storage-branches` and `branches-merge-requests`, 0 required approvals |
 
-This project is used by `test_storage_branches.py` via `INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES`.
+This project is used by `test_storage_branches.py` and `test_merge_request_storage_changes.py` via
+`INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES`.
 It is **not** part of the pool and has no lock mechanism — concurrent access is safe because
-production data is created idempotently and each session only manages its own branches.
+production data is created idempotently or under unique names, and each session only manages its own branches.
 
 ### Secrets and variables
 
@@ -313,8 +323,11 @@ repository's GitHub Secrets/Variables:
 |---|---|---|
 | `INTEGTEST_STORAGE_TOKENS` | Secret | Space-separated master tokens for all four pool projects |
 | `INTEGTEST_POOL_STORAGE_API_URL` | Variable | `https://connection.europe-west3.gcp.keboola.com` |
-| `INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES` | Secret | Master token for a project **with** the `storage-branches` feature (used by `test_storage_branches.py`) |
-| `INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS` | Secret | Master token for a project **with** the `branches-merge-requests` feature (used by `test_merge_requests.py`; the tests are skipped when unset) |
+| `INTEGTEST_STORAGE_TOKEN_STORAGE_BRANCHES` | Secret | Master token for a project **with** the `storage-branches` and `branches-merge-requests` features and 0 required approvals (used by `test_storage_branches.py` and `test_merge_request_storage_changes.py`) |
+
+`test_merge_requests.py` needs no secret of its own: it runs on the pool project the run holds under the project
+lock, so every pool project must have the `branches-merge-requests` feature with 0 required approvals (the module
+fails when one does not). `INTEGTEST_STORAGE_TOKEN_MERGE_REQUESTS` is only a local override and is not set in CI.
 
 ### Concurrency
 

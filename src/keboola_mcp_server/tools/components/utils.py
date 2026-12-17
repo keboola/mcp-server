@@ -1067,7 +1067,9 @@ def update_transformation_parameters(
 # so the raised error names the tool to call rather than a vague tool category.
 _UNSUITABLE_COMPONENTS_MESSAGES: Mapping[str, str] = {
     DATA_APP_COMPONENT_ID: (
-        'Use `modify_python_js_data_app` / `modify_streamlit_data_app` / `deploy_data_app` instead.'
+        'Use `modify_python_js_data_app` / `modify_streamlit_data_app` / `deploy_data_app` instead. '
+        "To set a data app's secrets, use the `secrets` argument of `modify_python_js_data_app` / "
+        '`modify_streamlit_data_app`.'
     ),
     CONDITIONAL_FLOW_COMPONENT_ID: 'Use `create_flow` / `create_conditional_flow` / `update_flow` instead.',
     ORCHESTRATOR_COMPONENT_ID: 'Use `create_flow` / `create_conditional_flow` / `update_flow` instead.',
@@ -1081,7 +1083,10 @@ _UNSUITABLE_COMPONENTS_MESSAGES: Mapping[str, str] = {
 }
 # Overrides for a session of the ChatGPT plugin, which has no `modify_python_js_data_app` (`mcp.DIRECTORY_TOOLS`).
 _DIRECTORY_UNSUITABLE_COMPONENTS_MESSAGES: Mapping[str, str] = {
-    DATA_APP_COMPONENT_ID: 'Use `modify_streamlit_data_app` / `deploy_data_app` instead.',
+    DATA_APP_COMPONENT_ID: (
+        'Use `modify_streamlit_data_app` / `deploy_data_app` instead. '
+        "To set a data app's secrets, use the `secrets` argument of `modify_streamlit_data_app`."
+    ),
 }
 
 

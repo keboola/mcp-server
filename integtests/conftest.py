@@ -37,6 +37,7 @@ from keboola_mcp_server.workspace import WorkspaceManager
 
 LOG = logging.getLogger(__name__)
 
+
 _project_pool: ProjectPool | None = None
 _acquired_project: AcquiredProject | None = None
 _project_info: str | None = None

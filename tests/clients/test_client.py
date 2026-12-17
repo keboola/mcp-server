@@ -11,12 +11,32 @@ from httpx_retries import RetryTransport
 from pytest_mock import MockerFixture
 
 from keboola_mcp_server.clients import client as client_module
-from keboola_mcp_server.clients.auth_bridge import StorageTokenExchangeError, StorageTokenResolver
-from keboola_mcp_server.clients.base import KeboolaServiceClient, RawKeboolaClient
+from keboola_mcp_server.clients.auth_bridge import (
+    READ_ONLY_CREDENTIAL_REFUSED,
+    StorageTokenExchangeError,
+    StorageTokenResolver,
+)
+from keboola_mcp_server.clients.base import (
+    RETRY_UNPROCESSED,
+    KeboolaServiceClient,
+    RawKeboolaClient,
+    RetryPolicy,
+    UnknownOutcomeError,
+)
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient, get_metadata_property
 from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.config import ServerRuntimeInfo
+from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.mcp import build_tracing_headers
+
+# The calls that repeat only a provably unprocessed request (RETRY_UNPROCESSED).
+_UNPROCESSED_ONLY_CALLS = [
+    pytest.param('merge_request_request_review', {'merge_request_id': 7}, id='request_review'),
+    pytest.param('merge_request_approve', {'merge_request_id': 7}, id='approve'),
+    pytest.param('merge_request_request_changes', {'merge_request_id': 7}, id='request_changes'),
+    pytest.param('merge_request_merge', {'merge_request_id': 7}, id='merge'),
+    pytest.param('configuration_delete', {'component_id': 'c', 'configuration_id': '1'}, id='delete'),
+]
 
 
 @pytest.fixture
@@ -92,10 +112,11 @@ class TestRawKeboolaClient:
         [
             pytest.param(True, RetryTransport, id='default_retries'),
             pytest.param(False, httpx.AsyncHTTPTransport, id='opt_out'),
+            pytest.param(RETRY_UNPROCESSED, RetryTransport, id='unprocessed_only'),
         ],
     )
     def test_create_transport_retry_opt_out(
-        self, raw_client: RawKeboolaClient, retry: bool, expected_type: type
+        self, raw_client: RawKeboolaClient, retry: RetryPolicy, expected_type: type
     ) -> None:
         """A call that starts a non-idempotent operation (e.g. a merge job) can opt out of the retry policy."""
         transport = raw_client._create_transport(retry=retry)
@@ -116,6 +137,56 @@ class TestRawKeboolaClient:
         create_transport.assert_called_once_with(retry=retry)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('responses', 'retry', 'expected_calls', 'expected_error'),
+        [
+            pytest.param(
+                [(409, {'context': {'reason': 'appBusy'}}), (201, {'ok': True})], True, 2, None, id='busy_then_ok'
+            ),
+            pytest.param([(409, {'context': {'reason': 'appBusy'}})] * 5, True, 4, 'appBusy', id='busy_gives_up'),
+            pytest.param([(409, {'context': {'reason': 'openDrafts'}})], True, 1, 'openDrafts', id='other_reason'),
+            pytest.param([(409, {'error': 'no reason'})], True, 1, '409', id='no_reason'),
+            pytest.param([(409, {'context': {'reason': 'appBusy'}})], False, 1, 'appBusy', id='retry_opt_out'),
+        ],
+    )
+    async def test_post_retries_app_busy_conflict_a_few_times(
+        self,
+        raw_client: RawKeboolaClient,
+        mocker,
+        responses: list[tuple[int, dict]],
+        retry: bool,
+        expected_calls: int,
+        expected_error: str | None,
+    ) -> None:
+        """A 409 `appBusy` is repeated a bounded number of times; any other 409 and an opted-out call are not."""
+        sleep = mocker.patch('keboola_mcp_server.clients.base.asyncio.sleep', new_callable=AsyncMock)
+        queue = list(responses)
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            status, body = queue.pop(0)
+            return httpx.Response(status, json=body)
+
+        mocker.patch.object(raw_client, '_create_transport', return_value=httpx.MockTransport(handler))
+
+        if expected_error is None:
+            assert await raw_client.post('x', data={'a': 1}, retry=retry) == {'ok': True}
+        else:
+            with pytest.raises(httpx.HTTPStatusError, match=expected_error):
+                await raw_client.post('x', data={'a': 1}, retry=retry)
+
+        assert len(calls) == expected_calls
+        assert sleep.await_count == (expected_calls - 1 if retry else 0)
+
+    @pytest.mark.asyncio
+    async def test_post_returns_an_empty_dict_for_no_content(self, raw_client: RawKeboolaClient, mocker) -> None:
+        transport = httpx.MockTransport(lambda request: httpx.Response(204))
+        mocker.patch.object(raw_client, '_create_transport', return_value=transport)
+
+        assert await raw_client.post('x', data={}) == {}
+
+    @pytest.mark.asyncio
     async def test_service_client_post_forwards_the_retry_opt_out(self) -> None:
         """A service client's non-idempotent POST reaches the raw client still opted out of retries."""
         raw_client = Mock(spec=RawKeboolaClient)
@@ -124,6 +195,190 @@ class TestRawKeboolaClient:
         await KeboolaServiceClient(raw_client).post('drafts', data={}, retry=False)
 
         raw_client.post.assert_awaited_once_with(endpoint='drafts', data={}, params=None, timeout=None, retry=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('method', 'kwargs'), _UNPROCESSED_ONLY_CALLS)
+    @pytest.mark.parametrize('first', ['read_timeout', 'read_error', 409, 500, 502, 503, 504])
+    async def test_unclear_outcome_is_not_repeated(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, first: str | int, method: str, kwargs: dict[str, Any]
+    ) -> None:
+        """
+        Through the real transport: after a read timeout, a lost response or a 409/5xx the request may have been
+        processed (a proxy 502/503 "reset before headers" included), so it is sent once and the failure is reported.
+        """
+        transport_failures = {'read_timeout': httpx.ReadTimeout('slow'), 'read_error': httpx.ReadError('reset')}
+        failure = transport_failures.get(first) or httpx.Response(first, json={})
+        send = mocker.patch.object(
+            httpx.AsyncHTTPTransport, 'handle_async_request', side_effect=[failure, httpx.Response(200, json={'id': 1})]
+        )
+        mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
+
+        unknown = method != 'merge_request_merge' and first != 409 and first != 500
+        # merge keeps its own handling of a lost response (it re-reads the merge request), so it gets the raw error
+        raw_error = type(transport_failures[first]) if first in transport_failures else httpx.HTTPStatusError
+        with pytest.raises(UnknownOutcomeError if unknown else raw_error) as raised:
+            await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
+
+        assert send.await_count == 1
+        if unknown:
+            reasons = {'read_timeout': 'a timeout', 'read_error': 'the response was lost'}
+            reason = reasons.get(first, f'HTTP {first}')
+            assert f'is unknown ({reason}):' in str(raised.value)
+            assert not is_caller_error(raised.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('method', 'kwargs'), _UNPROCESSED_ONLY_CALLS)
+    @pytest.mark.parametrize('first', [429, 'connect_error', 'connect_timeout'])
+    async def test_provably_unprocessed_request_is_repeated(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, first: str | int, method: str, kwargs: dict[str, Any]
+    ) -> None:
+        """A 429 is refused before processing, and a connection error is raised before the request is sent."""
+        failures = {'connect_error': httpx.ConnectError('refused'), 'connect_timeout': httpx.ConnectTimeout('slow')}
+        failure = failures.get(first) or httpx.Response(first, json={})
+        send = mocker.patch.object(
+            httpx.AsyncHTTPTransport, 'handle_async_request', side_effect=[failure, httpx.Response(200, json={'id': 1})]
+        )
+        mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
+
+        await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
+
+        assert send.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_unprocessed_retry_gives_up_after_three_attempts(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture
+    ) -> None:
+        send = mocker.patch.object(
+            httpx.AsyncHTTPTransport, 'handle_async_request', side_effect=[httpx.Response(429, json={})] * 4
+        )
+        mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await AsyncStorageClient(raw_client=raw_client, branch_id='123').merge_request_approve(7)
+
+        assert send.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('retry_after', 'expected_sleep'), [('1', 1.0), ('60', 10.0)], ids=['honoured', 'capped'])
+    async def test_unprocessed_retry_honours_retry_after(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, retry_after: str, expected_sleep: float
+    ) -> None:
+        mocker.patch.object(
+            httpx.AsyncHTTPTransport,
+            'handle_async_request',
+            side_effect=[httpx.Response(429, headers={'Retry-After': retry_after}), httpx.Response(204)],
+        )
+        sleep = mocker.patch('httpx_retries.retry.asyncio.sleep', new=AsyncMock())
+
+        await AsyncStorageClient(raw_client=raw_client, branch_id='123').configuration_delete('c', '1')
+
+        sleep.assert_awaited_once_with(expected_sleep)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('method', 'kwargs'),
+        [
+            pytest.param('merge_request_update', {'merge_request_id': 7, 'payload': {}}, id='update'),
+            pytest.param(
+                'configuration_metadata_delete',
+                {'component_id': 'c', 'configuration_id': '1', 'metadata_id': '2'},
+                id='other_delete',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize('first', ['read_timeout', 409])
+    async def test_other_calls_keep_the_default_retry_policy(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, first: str | int, method: str, kwargs: dict[str, Any]
+    ) -> None:
+        """The control: calls outside the opt-outs are still repeated after a timeout or a 409."""
+        failure = httpx.ReadTimeout('lost response') if first == 'read_timeout' else httpx.Response(first, json={})
+        send = mocker.patch.object(
+            httpx.AsyncHTTPTransport, 'handle_async_request', side_effect=[failure, httpx.Response(200, json={})]
+        )
+        mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
+
+        await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
+
+        assert send.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('second', 'request_count'),
+        [('read_timeout', 2), (409, 2), (503, 2), (502, 2), (429, 3)],
+        ids=['timeout_not_repeated', '409_not_repeated', '503_not_repeated', '502_not_repeated', '429_repeated'],
+    )
+    async def test_skip_trash_purge_is_repeated_only_when_unprocessed(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, second: str | int, request_count: int
+    ) -> None:
+        """The first DELETE succeeds; the second one (the purge) is repeated only after a provably unprocessed try."""
+        failure = httpx.ReadTimeout('lost response') if second == 'read_timeout' else httpx.Response(second, json={})
+        send = mocker.patch.object(
+            httpx.AsyncHTTPTransport,
+            'handle_async_request',
+            side_effect=[httpx.Response(204), failure, httpx.Response(204)],
+        )
+        mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
+        call = AsyncStorageClient(raw_client=raw_client, branch_id='123').configuration_delete(
+            component_id='c', configuration_id='1', skip_trash=True
+        )
+
+        if second == 429:
+            await call
+        elif second == 409:
+            with pytest.raises(httpx.HTTPStatusError):
+                await call
+        else:
+            with pytest.raises(UnknownOutcomeError, match='The outcome of removing configuration c/1 from the trash'):
+                await call
+
+        assert send.await_count == request_count
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('method', 'kwargs', 'expected'),
+        [
+            pytest.param(
+                'configuration_delete',
+                {'component_id': 'keboola.ex-db', 'configuration_id': '42'},
+                'The outcome of deleting configuration keboola.ex-db/42 is unknown (HTTP 503): the delete may or may '
+                "not have been applied. Read the configuration's current state with get_configs before repeating it: "
+                'repeating a delete that already went through removes the configuration permanently instead of moving '
+                'it to the trash.',
+                id='delete',
+            ),
+            pytest.param(
+                'merge_request_approve',
+                {'merge_request_id': 7},
+                'The outcome of approving merge request 7 is unknown (HTTP 503): the change may or may not have been '
+                "applied. Read the merge request's current state with get_merge_requests before repeating it.",
+                id='approve',
+            ),
+        ],
+    )
+    async def test_unknown_outcome_message(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, method: str, kwargs: dict[str, Any], expected: str
+    ) -> None:
+        mocker.patch.object(httpx.AsyncHTTPTransport, 'handle_async_request', return_value=httpx.Response(503))
+
+        with pytest.raises(UnknownOutcomeError) as raised:
+            await getattr(AsyncStorageClient(raw_client=raw_client, branch_id='123'), method)(**kwargs)
+
+        assert str(raised.value) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', [400, 404, 422, 500])
+    async def test_clear_failure_keeps_its_error(
+        self, raw_client: RawKeboolaClient, mocker: MockerFixture, status: int
+    ) -> None:
+        """A 4xx or a 500 is Connection's own answer: it is not blurred into an unknown outcome."""
+        mocker.patch.object(
+            httpx.AsyncHTTPTransport,
+            'handle_async_request',
+            return_value=httpx.Response(status, json={'error': 'Refused.', 'code': 'x'}),
+        )
+
+        with pytest.raises(httpx.HTTPStatusError, match='Refused.'):
+            await AsyncStorageClient(raw_client=raw_client, branch_id='123').configuration_delete('c', '1')
 
     def test_raise_for_status_500_with_exception_id(
         self, raw_client: RawKeboolaClient, mock_http_response_500: httpx.Response
@@ -959,6 +1214,45 @@ class TestKeboolaClientCreate:
         resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_abc', project_id=42)
 
     @pytest.mark.asyncio
+    async def test_resolution_subject_is_bridged_while_the_token_stays_the_bearer(self) -> None:
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(return_value='legacy-project-42-token')
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_readonly',
+            project_id='42',
+            token_resolver=resolver,
+            resolution_subject='kbc_at_parent',
+            readonly=True,
+        )
+
+        assert client.bearer_token == 'kbc_at_readonly'
+        assert client.legacy_storage_token == 'legacy-project-42-token'
+        assert client.readonly is True
+        resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_parent', project_id=42)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('code', 'expected_readonly'),
+        [(READ_ONLY_CREDENTIAL_REFUSED, True), ('manage.authBridge.mintRefused', None), (None, None)],
+        ids=['read_only_refused', 'other_code', 'no_code'],
+    )
+    async def test_read_only_refusal_makes_the_client_read_only(self, code, expected_readonly) -> None:
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(side_effect=StorageTokenExchangeError('rejected', status_code=403, code=code))
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_pat_abc',
+            project_id='42',
+            token_resolver=resolver,
+        )
+
+        assert client.bearer_token == 'kbc_pat_abc'
+        assert client.readonly is expected_readonly
+
+    @pytest.mark.asyncio
     async def test_programmatic_token_resolves_legacy_token_for_the_given_project(self) -> None:
         resolver = AsyncMock(spec=StorageTokenResolver)
         resolver.resolve = AsyncMock(return_value='legacy-project-42-token')
@@ -1366,6 +1660,13 @@ class TestAsyncStorageClientMergeRequests:
                 id='conflicts',
             ),
             pytest.param(
+                'branch_table_changes',
+                {'branch_id': 55},
+                'get',
+                {'endpoint': 'branch/55/changes/tables'},
+                id='branch_table_changes',
+            ),
+            pytest.param(
                 'merge_request_create',
                 {'branch_from_id': '123', 'branch_into_id': 1, 'title': 'T'},
                 'post',
@@ -1412,35 +1713,35 @@ class TestAsyncStorageClientMergeRequests:
                 'merge_request_request_review',
                 {'merge_request_id': 7},
                 'put',
-                {'endpoint': 'merge-request/7/request-review'},
+                {'endpoint': 'merge-request/7/request-review', 'retry': 'unprocessed'},
                 id='request_review',
             ),
             pytest.param(
                 'merge_request_approve',
                 {'merge_request_id': 7},
                 'put',
-                {'endpoint': 'merge-request/7/approve'},
+                {'endpoint': 'merge-request/7/approve', 'retry': 'unprocessed'},
                 id='approve',
             ),
             pytest.param(
                 'merge_request_request_changes',
                 {'merge_request_id': 7},
                 'put',
-                {'endpoint': 'merge-request/7/request-changes', 'data': None},
+                {'endpoint': 'merge-request/7/request-changes', 'data': None, 'retry': 'unprocessed'},
                 id='request_changes_no_reason',
             ),
             pytest.param(
                 'merge_request_request_changes',
                 {'merge_request_id': 7, 'reason': 'fix it'},
                 'put',
-                {'endpoint': 'merge-request/7/request-changes', 'data': {'reason': 'fix it'}},
+                {'endpoint': 'merge-request/7/request-changes', 'data': {'reason': 'fix it'}, 'retry': 'unprocessed'},
                 id='request_changes_with_reason',
             ),
             pytest.param(
                 'merge_request_merge',
                 {'merge_request_id': 7},
                 'put',
-                {'endpoint': 'merge-request/7/merge', 'retry': False},
+                {'endpoint': 'merge-request/7/merge', 'retry': 'unprocessed'},
                 id='merge_without_retry',
             ),
             pytest.param(
@@ -1481,7 +1782,7 @@ class TestAsyncStorageClientMergeRequests:
         expected_call: dict[str, Any],
     ):
         """Every MR method hits the project-level (never branch-prefixed) endpoint with the exact payload;
-        the two conflict-resolution methods are branch-scoped."""
+        the two conflict-resolution methods and the source branch's storage changes are branch-scoped."""
         raw_verb = getattr(storage_client.raw_client, verb)
         raw_verb.return_value = {'id': 7}
 
@@ -1492,4 +1793,10 @@ class TestAsyncStorageClientMergeRequests:
         _, called_kwargs = raw_verb.call_args
         for key, value in expected_call.items():
             assert called_kwargs.get(key) == value, f'{key}: {called_kwargs.get(key)!r} != {value!r}'
-        assert not called_kwargs['endpoint'].startswith('branch/') or method.startswith('configuration_')
+        # Only the branch-scoped calls carry a branch: /diff and /rebase on the session branch, and the storage changes
+        # of the merge request's source branch, which is addressed by its own id.
+        assert (
+            not called_kwargs['endpoint'].startswith('branch/')
+            or method.startswith('configuration_')
+            or method == 'branch_table_changes'
+        )

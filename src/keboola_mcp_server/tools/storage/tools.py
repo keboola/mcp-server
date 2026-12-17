@@ -19,6 +19,7 @@ from keboola_mcp_server.mcp import (
     KeboolaMcpServer,
     ToonCompactFunctionTool,
     ToonFunctionTool,
+    is_admin_own_token,
     process_concurrently,
     unwrap_results,
 )
@@ -38,7 +39,7 @@ from keboola_mcp_server.tools.storage_helpers import (
     prod_storage_id,
 )
 from keboola_mcp_server.utils import parse_iso_timestamp
-from keboola_mcp_server.workspace import WorkspaceManager
+from keboola_mcp_server.workspace import TABLES_HIDDEN_BY_POLICY_DESCRIPTION, WorkspaceManager
 
 LOG = logging.getLogger(__name__)
 
@@ -76,6 +77,15 @@ def add_storage_tools(mcp: KeboolaMcpServer) -> None:
     mcp.add_tool(
         ToonFunctionTool.from_function(
             update_descriptions,
+            annotations=ToolAnnotations(
+                readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+            ),
+            tags={STORAGE_TOOLS_TAG},
+        )
+    )
+    mcp.add_tool(
+        ToonFunctionTool.from_function(
+            update_table_clustering,
             annotations=ToolAnnotations(
                 readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
             ),
@@ -410,6 +420,33 @@ class TableDetail(TableSummary):
     last_updated_by: ComponentUsageReference | None = Field(
         default=None, description='Configuration that last updated the table (component/config ID and timestamp).'
     )
+    clustering_fields: list[str] | None = Field(
+        default=None,
+        description='Columns the BigQuery table is clustered by, in clustering order, separated by `|`; absent when '
+        'the table is not clustered.',
+        validation_alias=AliasChoices('clusteringFields', 'clustering_fields', 'clustering-fields'),
+        serialization_alias='clusteringFields',
+    )
+    time_partitioning: dict[str, Any] | None = Field(
+        default=None,
+        description='Time partitioning of the BigQuery table (`type`, `field`, `expirationMs`); absent when the '
+        'table is not partitioned by time.',
+        validation_alias=AliasChoices('timePartitioning', 'time_partitioning', 'time-partitioning'),
+        serialization_alias='timePartitioning',
+    )
+    range_partitioning: dict[str, Any] | None = Field(
+        default=None,
+        description='Integer range partitioning of the BigQuery table (`field`, `range` with `start`, `end`, '
+        '`interval`); absent when the table is not partitioned by range.',
+        validation_alias=AliasChoices('rangePartitioning', 'range_partitioning', 'range-partitioning'),
+        serialization_alias='rangePartitioning',
+    )
+    require_partition_filter: bool | None = Field(
+        default=None,
+        description='Whether queries of the partitioned BigQuery table must filter on the partitioning column.',
+        validation_alias=AliasChoices('requirePartitionFilter', 'require_partition_filter', 'require-partition-filter'),
+        serialization_alias='requirePartitionFilter',
+    )
 
     @model_validator(mode='before')
     @classmethod
@@ -435,6 +472,11 @@ class TableDetail(TableSummary):
             }
         )
 
+    @field_serializer('clustering_fields')
+    # Serialized as a string like the primary key, so the table stays tabular data in Toon format.
+    def serialize_clustering_fields(self, clustering_fields: list[str] | None) -> str | None:
+        return '|'.join(clustering_fields) if clustering_fields else None
+
 
 class GetTablesOutput(BaseModel):
     # A summary has no fully_qualified_name rather than a null one, which would mean "not queryable". SerializeAsAny
@@ -444,6 +486,7 @@ class GetTablesOutput(BaseModel):
     )
     links: list[Link] = Field(description='Links relevant to the table listing.')
     tables_not_found: list[str] | None = Field(default=None, description='List of table IDs that were not found.')
+    tables_hidden_by_policy: list[str] | None = Field(default=None, description=TABLES_HIDDEN_BY_POLICY_DESCRIPTION)
 
     def pack_links(self) -> 'GetTablesOutput':
         """Move links from particular table objects to GetTablesOutput object to optimize TOON serialization."""
@@ -469,6 +512,19 @@ class UpdateDescriptionsOutput(BaseModel):
     total_processed: int = Field(description='Total number of items processed.')
     successful: int = Field(description='Number of successful updates.')
     failed: int = Field(description='Number of failed updates.')
+
+
+class UpdateTableClusteringOutput(BaseModel):
+    table_id: str = Field(description='The ID of the updated table.')
+    clustering_fields: list[str] | None = Field(
+        default=None,
+        description='Columns the table is clustered by as stored after the change, in clustering order; '
+        'null when the table is not clustered.',
+    )
+    job_id: str = Field(description='The ID of the Storage job that changed the clustering.')
+    job_status: str = Field(description='The final status of the Storage job.')
+    timestamp: datetime | None = Field(default=None, description='When the Storage job finished.')
+    links: list[Link] = Field(description='Links relevant to the table.')
 
 
 class DescriptionUpdate(BaseModel):
@@ -700,6 +756,9 @@ async def get_tables(
     - With `table_ids` and `include_usage`: Full details plus components / transformations that use the tables
       in their input / output mappings. Use only when explicitly needed or evident from context; usage calculation
       might be demanding in big projects.
+    - `tables_hidden_by_policy`: In a project with row-level security, tables that exist but no security policy
+      grants to the current user. Only their IDs are shown. Tell the user that a project administrator can grant
+      them in Project settings > Data access.
 
     COLUMN DATA TYPES:
     - database_native_type: The actual type in the storage backend (Snowflake, BigQuery, etc.)
@@ -756,15 +815,21 @@ async def get_tables(
                 missing_ids.append(table_detail_or_id)
 
     # A governed project shows only what Query Service lets the reader read, with the columns of its column policy.
-    # A table that is hidden is reported exactly as a table that does not exist.
+    # An administrator learns which tables are hidden (by ID only), as the same token lists them through the Storage
+    # API anyway. Any other token has no identified reader that a policy could grant, so for it a hidden table is
+    # reported exactly as a table that does not exist.
+    hidden_ids: list[str] = []
     if tables_by_id and (scope := await workspace_manager.get_rls_scope(list(tables_by_id))) is not None:
-        for table_id in list(tables_by_id):
-            if scope.is_readable(table_id):
-                tables_by_id[table_id] = _limit_to_policy(tables_by_id[table_id], scope.visible_columns(table_id))
-            else:
-                del tables_by_id[table_id]
-                if table_id in requested_as:
-                    missing_ids.append(requested_as[table_id])
+        hidden_table_ids = [table_id for table_id in tables_by_id if not scope.is_readable(table_id)]
+        report_hidden = bool(hidden_table_ids) and await is_admin_own_token(client)
+        for table_id in hidden_table_ids:
+            del tables_by_id[table_id]
+            if report_hidden:
+                hidden_ids.append(requested_as.get(table_id, table_id))
+            elif table_id in requested_as:
+                missing_ids.append(requested_as[table_id])
+        for table_id, table in tables_by_id.items():
+            tables_by_id[table_id] = _limit_to_policy(table, scope.visible_columns(table_id))
 
     # Add the component usage to the table detail
     if table_ids and include_usage:
@@ -790,6 +855,7 @@ async def get_tables(
     return GetTablesOutput(
         tables=list(tables_by_id.values()),
         tables_not_found=missing_ids if missing_ids else None,
+        tables_hidden_by_policy=hidden_ids if hidden_ids else None,
         links=[links_manager.get_bucket_dashboard_link()],
     ).pack_links()
 
@@ -798,17 +864,31 @@ def _limit_to_policy(table: TableDetail | TableSummary, allowed: Sequence[str] |
     """Limits a readable table of a governed workspace to what the policies let the reader see.
 
     The number of rows and the size count the rows that a row policy hides, so they are never shown. Of the column
-    names that the table carries, its column list and its primary key, only the columns of the column policy
-    (`allowed`, None means every column) are kept.
+    names that the table carries, its column list, its primary key and its clustering, only the columns of the column
+    policy (`allowed`, None means every column) are kept; a partitioning on a hidden column is dropped.
     """
     update: dict[str, Any] = {'rows_count': None, 'data_size_bytes': None}
     if allowed is not None:
         allowed_set = set(allowed)
         if table.primary_key:
             update['primary_key'] = [column for column in table.primary_key if column in allowed_set] or None
-        if isinstance(table, TableDetail) and table.columns is not None:
-            update['columns'] = [column for column in table.columns if column.name in allowed_set]
+        if isinstance(table, TableDetail):
+            if table.columns is not None:
+                update['columns'] = [column for column in table.columns if column.name in allowed_set]
+            if table.clustering_fields:
+                update['clustering_fields'] = [c for c in table.clustering_fields if c in allowed_set] or None
+            for name in ('time_partitioning', 'range_partitioning'):
+                partitioning = cast(dict[str, Any] | None, getattr(table, name))
+                if partitioning and partitioning.get('field') and partitioning['field'] not in allowed_set:
+                    update[name] = None
     return table.model_copy(update=update)
+
+
+def _copy_keys(source: Any, keys: Iterable[str]) -> dict[str, Any] | None:
+    """Copies the given keys of a Storage definition object; None when the object is absent or has none of them."""
+    if not isinstance(source, dict):
+        return None
+    return {key: source[key] for key in keys if key in source} or None
 
 
 async def _get_table(
@@ -911,6 +991,13 @@ async def _get_table(
             'columns': column_info,
             'fully_qualified_name': db_table_info.fqn.identifier if db_table_info else None,
             'links': links,
+            'clustering_fields': get_nested(raw_table, 'definition.clustering.fields') or None,
+            # definition.partitions is never copied: it has one entry per partition.
+            'time_partitioning': _copy_keys(
+                get_nested(raw_table, 'definition.timePartitioning'), ('type', 'field', 'expirationMs')
+            ),
+            'range_partitioning': _copy_keys(get_nested(raw_table, 'definition.rangePartitioning'), ('field', 'range')),
+            'require_partition_filter': get_nested(raw_table, 'definition.requirePartitionFilter'),
         }
     ).with_lineage_metadata(raw_table)
     return table.model_copy(update={'id': table.prod_id, 'branch_id': None})
@@ -1161,3 +1248,48 @@ async def update_descriptions(
     failed = len(results) - successful
 
     return UpdateDescriptionsOutput(results=results, total_processed=len(results), successful=successful, failed=failed)
+
+
+@tool_errors()
+async def update_table_clustering(
+    ctx: Context,
+    table_id: Annotated[str, Field(description='The ID of the table, e.g. "in.c-bucket.table".')],
+    clustering_fields: Annotated[
+        list[str] | None,
+        Field(
+            description='Columns to cluster the table by, 1 to 4 existing column names in clustering order. '
+            '`null` removes the clustering.'
+        ),
+    ],
+    project_id: ProjectIdArg = None,
+) -> UpdateTableClusteringOutput:
+    """Sets or removes the clustering of one typed BigQuery table.
+
+    Runs a Storage job and waits for it to finish. BigQuery applies a new clustering only to data written after the
+    change; rows already in the table keep their order until they are rewritten (for example by a full load).
+    Storage rejects the change for other backends, aliases, tables in external buckets, unknown or repeated columns
+    and more than 4 columns. Read the current clustering with `get_tables` (`table_ids`).
+    """
+    if clustering_fields is not None and not clustering_fields:
+        raise ValueError('clustering_fields must list 1 to 4 columns; pass null to remove the clustering.')
+
+    client = KeboolaClient.from_state(ctx.session.state)
+    branch_id, _ = await _resolve_write_target(client, table_id)
+    job = await client.storage_client.table_definition_update(
+        table_id=table_id,
+        clustering_fields=clustering_fields,
+        remove_clustering=clustering_fields is None,
+        branch_id=branch_id,
+    )
+    # The job result has no clustering, so the stored value is read back from the table detail.
+    raw_table = await client.storage_client.table_detail(table_id, branch_id=branch_id)
+    links_manager = await ProjectLinksManager.from_client(client)
+    bucket_id = cast(str, get_nested(raw_table, 'bucket.id', default=''))
+    return UpdateTableClusteringOutput(
+        table_id=table_id,
+        clustering_fields=get_nested(raw_table, 'definition.clustering.fields') or None,
+        job_id=str(job.get('id', '')),
+        job_status=str(job.get('status', '')),
+        timestamp=_job_timestamp(job),
+        links=[links_manager.get_table_detail_link(bucket_id, cast(str, raw_table.get('name', '')))],
+    )

@@ -20,6 +20,7 @@ from keboola_mcp_server.scope import SCOPE_KEY, SessionScope
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.tools.constants import BOOTSTRAP_TOOLS, MERGE_REQUEST_SESSION_BOUND_TOOLS
 from keboola_mcp_server.workspace import WorkspaceManager
+from tests.conftest import CANARY, formatted_logs
 
 
 def _tool(name: str, read_only: bool = False, tags: set[str] | None = None) -> MagicMock:
@@ -170,7 +171,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
         ):
@@ -252,7 +253,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
         ):
@@ -321,7 +322,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -358,7 +359,7 @@ class TestMultiProjectMiddleware:
         )
         seen_calls: list = []
 
-        async def fake_client_for_project(_ss, storage_api_url, _token, pid, _ro):
+        async def fake_client_for_project(_ss, storage_api_url, _token, pid, _ro, **_kw):
             seen_calls.append((storage_api_url, pid))
             return f'client-{pid}'
 
@@ -395,7 +396,7 @@ class TestMultiProjectMiddleware:
         )
         seen_tokens: list = []
 
-        async def fake_client_for_project(_ss, _url, token, pid, _ro):
+        async def fake_client_for_project(_ss, _url, token, pid, _ro, **_kw):
             seen_tokens.append(token)
             return f'client-{pid}'
 
@@ -429,7 +430,9 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, token, pid, _ro: seen_tokens.append(token) or f'client-{pid}'),
+                AsyncMock(
+                    side_effect=lambda _ss, _url, token, pid, _ro, **_kw: seen_tokens.append(token) or f'client-{pid}'
+                ),
             ),
             patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
         ):
@@ -437,6 +440,115 @@ class TestMultiProjectMiddleware:
 
         assert seen_tokens == ['kbc_at_whole_stack']
         assert result.content[0].text == 'updated'
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'tool_read_only', 'arguments', 'expected_projects'),
+        [
+            ('get_tables', True, {}, [11, 22]),  # fan-out
+            ('get_tables', True, {'project_ids': [22]}, [22]),  # non-active project
+            ('update_config', False, {'project_id': '22'}, [22]),  # write on a non-active project
+        ],
+        ids=['fan_out_read', 'non_active_read', 'non_active_write'],
+    )
+    @pytest.mark.parametrize(
+        ('read_only', 'expected_subject'),
+        [(True, 'kbc_at_whole_stack'), (False, None)],
+        ids=['read_only_scope_resolves_through_parent', 'writable_scope_resolves_through_bearer'],
+    )
+    @pytest.mark.asyncio
+    async def test_read_only_scope_resolves_through_parent_token(
+        self, tool_name, tool_read_only, arguments, expected_projects, read_only, expected_subject
+    ) -> None:
+        # A read-only scope keeps its read-only scoped token as the Storage Bearer, so Connection
+        # enforces read-only too, and hands the auth-bridge only the writable parent as the subject.
+        scope = SessionScope(project_ids=[11, 22], read_only=read_only, scoped_token='kbc_at_scoped', confirmed=True)
+        context, state = self._ctx(scope, tool_name, read_only=tool_read_only, arguments=dict(arguments))
+        state[KeboolaClient.STATE_KEY] = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='legacy-project-11-token',
+            bearer_token='kbc_at_whole_stack',
+        )
+        seen: list = []
+
+        async def fake_client_for_project(_ss, _url, token, pid, ro, resolution_subject=None):
+            seen.append((pid, token, ro, resolution_subject))
+            return f'client-{pid}'
+
+        async def call_next(_):
+            return self._result('rows')
+
+        with (
+            patch.object(MultiProjectMiddleware, 'client_for_project', AsyncMock(side_effect=fake_client_for_project)),
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+        ):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        assert seen == [(pid, 'kbc_at_scoped', read_only, expected_subject) for pid in expected_projects]
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'tool_read_only', 'arguments'),
+        [
+            ('update_config', False, {'project_id': '22'}),  # non-active project
+            ('update_config', False, {'project_id': '11'}),  # active project
+            ('get_tables', True, {}),  # fan-out
+        ],
+        ids=['non_active_write', 'active_write', 'fan_out_read'],
+    )
+    @pytest.mark.asyncio
+    async def test_read_only_scope_with_real_clients_refuses_writes_and_never_bridges_the_read_only_token(
+        self, tool_name, tool_read_only, arguments
+    ) -> None:
+        scope = SessionScope(project_ids=[11, 22], read_only=True, scoped_token='kbc_at_readonly', confirmed=True)
+        context, state = self._ctx(scope, tool_name, read_only=tool_read_only, arguments=dict(arguments))
+        state[KeboolaClient.STATE_KEY] = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='legacy-project-11-token',
+            bearer_token='kbc_at_whole_stack',
+        )
+        resolver = MagicMock()
+        resolver.resolve = AsyncMock(return_value='legacy-token')
+        outcomes: list = []
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(state)
+            if not tool_read_only:
+                with pytest.raises(RuntimeError, match='Forbidden POST operation on a readonly client'):
+                    await client.storage_client.raw_client.post('buckets', data={'name': 'x'})
+                outcomes.append('refused')
+            return self._result('rows')
+
+        with (
+            patch.object(ServerState, 'storage_token_resolver', MagicMock(return_value=resolver)),
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+            patch('httpx.AsyncClient.post', AsyncMock(side_effect=AssertionError('a write reached the network'))),
+        ):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        assert outcomes == ([] if tool_read_only else ['refused'])
+        subjects = {call.kwargs['subject_token'] for call in resolver.resolve.await_args_list}
+        assert subjects == {'kbc_at_whole_stack'}
+        assert resolver.resolve.await_count >= 1
+
+    @pytest.mark.parametrize('read_only', [True, False], ids=['read_only', 'writable'])
+    @pytest.mark.asyncio
+    async def test_client_for_project_passes_the_resolution_subject(self, read_only) -> None:
+        server_state = ServerState(
+            config=Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_x'),
+            runtime_info=ServerRuntimeInfo(transport='stdio'),
+        )
+        with patch.object(KeboolaClient, 'create', AsyncMock(return_value='client')) as create:
+            await MultiProjectMiddleware.client_for_project(
+                server_state,
+                'https://connection.keboola.com',
+                'kbc_at_readonly',
+                22,
+                read_only,
+                resolution_subject='kbc_at_parent',
+            )
+
+        assert create.await_args.kwargs['readonly'] is (True if read_only else None)
+        assert create.await_args.kwargs['storage_token'] == 'kbc_at_readonly'
+        assert create.await_args.kwargs['resolution_subject'] == 'kbc_at_parent'
 
     @pytest.mark.asyncio
     async def test_query_data_targets_single_project_workspace(self) -> None:
@@ -454,7 +566,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -487,7 +599,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -518,7 +630,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -669,7 +781,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -707,7 +819,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -736,7 +848,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -763,7 +875,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -802,7 +914,7 @@ class TestMultiProjectMiddleware:
             patch.object(
                 MultiProjectMiddleware,
                 'client_for_project',
-                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro: f'client-{pid}'),
+                AsyncMock(side_effect=lambda _ss, _url, _token, pid, _ro, **_kw: f'client-{pid}'),
             ),
             patch.object(
                 WorkspaceManager,
@@ -880,7 +992,9 @@ class TestActiveProjectReadOnlyGuard:
         state[WorkspaceManager.STATE_KEY] = WorkspaceManager(MagicMock(spec=KeboolaClient), workspace_id='77')
         swapped_workspace_ids = []
 
-        async def fake_swap(state_, server_state, storage_api_url, base_token, project_id, read_only, workspace_id):
+        async def fake_swap(
+            state_, server_state, storage_api_url, base_token, project_id, read_only, workspace_id, **_kw
+        ):
             new_client = MagicMock(spec=KeboolaClient)
             new_client.readonly = read_only or None
             state_[KeboolaClient.STATE_KEY] = new_client
@@ -939,3 +1053,17 @@ class TestClientForProject:
         )
 
         assert client.legacy_storage_token == 'kbc_at_abc'
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'shown'),
+    [
+        pytest.param({'password': CANARY}, False, id='password'),
+        pytest.param({'ssh_key': CANARY}, False, id='ssh_key'),
+        pytest.param({'password': None, 'ssh_key': None}, True, id='unset'),
+    ],
+)
+def test_failed_project_log_hides_a_plain_named_secret(caplog, arguments: dict, shown: bool) -> None:
+    MultiProjectMiddleware._log_failed_project(1, RuntimeError(f'upstream echoed {CANARY}'), arguments)
+
+    assert (CANARY in formatted_logs(caplog)) is shown

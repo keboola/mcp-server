@@ -1,0 +1,32 @@
+{
+  "storage": {
+    "output": {
+      "tables": [
+        {
+          "source": "sales_daily",
+          "destination": "out.c-sales.sales_daily",
+          "time_partitioning": {
+            "type": "DAY",
+            "field": "report_date",
+            "expiration_ms": "7776000000"
+          },
+          "clustering": {
+            "fields": ["deal_id", "country_code"]
+          }
+        },
+        {
+          "source": "customers",
+          "destination": "out.c-sales.customers",
+          "range_partitioning": {
+            "field": "customer_id",
+            "range": {
+              "start": 0,
+              "end": 100000,
+              "interval": 1000
+            }
+          }
+        }
+      ]
+    }
+  }
+}

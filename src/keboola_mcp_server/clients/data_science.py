@@ -443,6 +443,29 @@ class AppGitRepoResponse(BaseModel):
     )
 
 
+class GitRepositoryChangeResponse(BaseModel):
+    """Result of `POST /v2/apps/{appId}/git-repo/change`: the repository the app uses now. Holds no secret."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    https_url: str | None = Field(validation_alias=AliasChoices('httpsUrl', 'https_url'), default=None)
+    ssh_url: str | None = Field(validation_alias=AliasChoices('sshUrl', 'ssh_url'), default=None)
+    is_managed_git_repo: bool | None = Field(
+        validation_alias=AliasChoices('isManagedGitRepo', 'is_managed_git_repo'), default=None
+    )
+    branch: str | None = None
+    auth_type: str | None = Field(
+        validation_alias=AliasChoices('authType', 'auth_type'),
+        default=None,
+        description='organization, password, sshKey or none; None for a managed repository.',
+    )
+    config_version: str | None = Field(
+        validation_alias=AliasChoices('configVersion', 'config_version'),
+        default=None,
+        description='The configuration version that holds the change.',
+    )
+
+
 class AppGitAccessTokenResponse(BaseModel):
     """A short-lived token for the Git repository of an app cloned through the organization's GitHub connection.
 
@@ -814,18 +837,104 @@ class DataScienceClient(KeboolaServiceClient):
         response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/credentials', data=data)
         return CreatedGitCredentialResponse.model_validate(response)
 
-    async def create_app_git_access_token(self, data_app_id: str) -> AppGitAccessTokenResponse:
+    async def create_app_git_access_token(
+        self, data_app_id: str, *, permissions: str = 'readWrite'
+    ) -> AppGitAccessTokenResponse:
         """
-        Issue a short-lived `readWrite` HTTP token for the repository of an app cloned through the organization's
+        Issue a short-lived HTTP token for the repository of an app cloned through the organization's
         GitHub connection (`supports_access_token` in `get_app_git_repo`).
 
         :param data_app_id: The ID of the data app
+        :param permissions: 'readWrite' (default) or 'readOnly'.
         :return: The token with its username and expiry.
         """
         response = await self.post(
-            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': 'readWrite'}
+            endpoint=f'v2/apps/{data_app_id}/git-repo/access-token', data={'permissions': permissions}
         )
         return AppGitAccessTokenResponse.model_validate(response)
+
+    async def change_app_git_repository(
+        self,
+        data_app_id: str,
+        *,
+        target: Literal['managed', 'external'],
+        repository: str | None = None,
+        branch: str | None = None,
+        entrypoint: str | None = None,
+        auth: dict[str, str] | None = None,
+    ) -> GitRepositoryChangeResponse | None:
+        """
+        Change the Git repository the app's configuration uses. Never copies code and never deploys.
+
+        - Fields left None keep the stored value.
+        - The `auth` dict may hold a secret: never log it.
+
+        :param data_app_id: The ID of the data app
+        :param target: 'managed' or 'external'
+        :param repository: The repository URL, for 'external'
+        :param branch: The branch to deploy from
+        :param entrypoint: The entrypoint file, Streamlit apps only
+        :param auth: `{'type': 'organization' | 'password' | 'sshKey' | 'none', ...}`
+        :return: The repository the app uses now, or None when nothing had to change (204).
+        """
+        data: dict[str, Any] = {'target': target}
+        if repository is not None:
+            data['repository'] = repository
+        if branch is not None:
+            data['branch'] = branch
+        if entrypoint is not None:
+            data['entrypoint'] = entrypoint
+        if auth is not None:
+            data['auth'] = auth
+        response = await self.post(endpoint=f'v2/apps/{data_app_id}/git-repo/change', data=data)
+        return GitRepositoryChangeResponse.model_validate(response) if response else None
+
+    async def list_app_git_branches(self, data_app_id: str) -> list[str]:
+        """
+        List the branches of the app's configured Git repository (`GET /apps/{appId}/git-repo/branches`).
+
+        The platform reads the repository with the credentials it stores, so no credential is needed here.
+
+        :param data_app_id: The ID of the data app
+        :return: The branch names; empty for a repository with no commits.
+        :raises ValueError: When the response has no branch list: it must not read as an empty repository.
+        """
+        response = await self.get(endpoint=f'v2/apps/{data_app_id}/git-repo/branches')
+        branches = response.get('branches') if isinstance(response, dict) else None
+        if not isinstance(branches, list):
+            raise ValueError(  # noqa: TRY004
+                f'Unexpected response from the data-science API branches endpoint of app {data_app_id}.'
+            )
+        return [b['name'] for b in branches if isinstance(b, dict) and isinstance(b.get('name'), str)]
+
+    async def check_git_repository(
+        self, repository: str, *, branch: str | None = None, auth: dict[str, str]
+    ) -> list[str]:
+        """
+        Read the branches of a remote repository (`POST /git/repository`). Changes nothing.
+
+        - The `auth` dict may hold a secret: never log it.
+        - A repository the platform cannot read raises a 400; a token that may not use organization
+          authentication raises a 403.
+
+        :param repository: The repository URL
+        :param branch: Only validated by the platform, it does not filter the answer
+        :param auth: `{'type': 'organization' | 'password' | 'sshKey' | 'none', ...}`
+        :return: The branch names; empty for a repository with no commits.
+        """
+        data: dict[str, Any] = {'repository': repository}
+        if branch is not None:
+            data['branch'] = branch
+        if auth['type'] == 'organization':
+            data['authType'] = 'organization'
+        elif auth['type'] == 'password':
+            data['username'] = auth['username']
+            data['password'] = auth['password']
+        elif auth['type'] == 'sshKey':
+            data['sshKey'] = auth['sshKey']
+        response = await self.post(endpoint='git/repository', data=data)
+        branches = response.get('repository', {}).get('branches', []) if isinstance(response, dict) else []
+        return [b['branch'] for b in branches if isinstance(b, dict) and isinstance(b.get('branch'), str)]
 
     async def get_app_git_repo(self, data_app_id: str) -> AppGitRepoResponse:
         """

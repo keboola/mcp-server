@@ -11,7 +11,7 @@ import dataclasses
 import inspect
 import logging
 import textwrap
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from http import HTTPStatus
 from typing import Any, TypeVar, cast
@@ -118,6 +118,10 @@ DELETED_BRANCH_WRITE_MESSAGE = (
     'anything. Tell the user the changes are in production and that to continue working they should open a new chat '
     'in production: {project_url}'
 )
+READ_ONLY_SCOPE_DENIAL = (
+    'The tool "{tool_name}" modifies data and is not available: the session is scoped read-only. '
+    'Call "set_project_scope" without read_only to change the scope.'
+)
 # The stack URL this session resolved to (header, env or CLI). Kept in the session state because a
 # bootstrap session (no credential yet, see `create_session_state`) has no KeboolaClient to read it
 # from, and `ServerState.config` holds only the server-level value, not the request's.
@@ -135,6 +139,16 @@ WORKSPACE_SCOPE = 'workspace_scope'
 def is_strict_workspace_scope(state: Any) -> bool:
     """Whether the session state belongs to a session with `X-Workspace-Scope: strict`."""
     return isinstance(state, dict) and state.get(WORKSPACE_SCOPE) == WORKSPACE_SCOPE_STRICT
+
+
+async def is_admin_own_token(client: KeboolaClient) -> bool:
+    """Whether the Storage token of the session is an administrator's own token, i.e. it names a user of the project.
+    An integration, data app or Kai token has no `admin` object."""
+    token_info = TOKEN_INFO_VAR.get(None)
+    if not isinstance(token_info, Mapping):
+        token_info = await client.storage_client.verify_token()
+    admin = token_info.get('admin')
+    return isinstance(admin, Mapping) and bool(admin)
 
 
 # The project the current request runs against, stamped on every log record (see
@@ -177,6 +191,8 @@ SEMANTIC_TOOL_NAMES = {
 DATA_APP_BRANCH_GATED_TOOLS = {
     'modify_streamlit_data_app',
     'modify_python_js_data_app',
+    'change_data_app_git_repository',
+    'check_data_app_git_repository',
     'create_python_js_data_app_git_credential',
     'get_data_apps',
     'deploy_data_app',
@@ -1551,10 +1567,17 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         # We use None for the branch id referring to the main/production branch in the KeboolaClient.
         return branch_id is None
 
+    @staticmethod
+    def _is_read_only_scope(state: Any) -> bool:
+        scope = state.get(SCOPE_KEY) if isinstance(state, dict) else None
+        return isinstance(scope, SessionScope) and scope.confirmed and scope.read_only
+
     async def on_list_tools(
         self, context: MiddlewareContext[mt.ListToolsRequest], call_next: CallNext[mt.ListToolsRequest, list[Tool]]
     ) -> list[Tool]:
         tools = await call_next(context)
+        if self._is_read_only_scope(context.fastmcp_context.session.state):
+            tools = [t for t in tools if t.name in BOOTSTRAP_TOOLS or is_read_only_tool(t)]
         if is_directory_session():
             # First, so that every path below (the bootstrap superset, the verify_token fallback) starts from it.
             server = cast(KeboolaMcpServer, context.fastmcp_context.fastmcp)
@@ -1763,6 +1786,9 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         # in on_list_tools and MultiProjectMiddleware.
         if tool.name in BOOTSTRAP_TOOLS:
             return await call_next(context)
+
+        if self._is_read_only_scope(context.fastmcp_context.session.state) and not is_read_only_tool(tool):
+            raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))
 
         try:
             token_info = await self.get_token_info(context.fastmcp_context)

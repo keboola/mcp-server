@@ -8,6 +8,7 @@ from httpx import HTTPStatusError, Request, Response
 from keboola_mcp_server.clients.base import InvalidArgumentError
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.query import QueryServiceClient
+from keboola_mcp_server.utils import next_poll_interval
 from keboola_mcp_server.workspace import (
     GOVERNED_LOGIN_TYPE,
     RLS_FEATURE,
@@ -26,7 +27,7 @@ from keboola_mcp_server.workspace import (
 )
 def test_next_poll_interval_backs_off_over_time(elapsed_seconds: float, expected_interval: float) -> None:
     """Job-status polling interval must back off as the query keeps running."""
-    assert _SnowflakeWorkspace._next_poll_interval(elapsed_seconds) == expected_interval
+    assert next_poll_interval(elapsed_seconds) == expected_interval
 
 
 @pytest.mark.asyncio
@@ -150,7 +151,27 @@ async def test_execute_query_returns_clear_message_when_job_cancelled(terminal_s
 
 
 @pytest.mark.asyncio
-async def test_workspace_creation_cleans_up_config_on_failure():
+@pytest.mark.parametrize(
+    ('status_code', 'token_fields', 'expected_error', 'expected_match'),
+    [
+        (500, {}, HTTPStatusError, 'Workspace creation failed'),
+        # Connection refuses read-only Storage access to a limited token (DMD-3171): a clear error instead of the 403.
+        (403, {'canManageBuckets': False}, InvalidArgumentError, 'canManageBuckets'),
+        (403, {}, InvalidArgumentError, 'canManageBuckets'),
+        # Any other 403 keeps the original error.
+        (
+            403,
+            {'admin': {'id': 1, 'role': 'readOnly'}, 'canManageBuckets': False},
+            HTTPStatusError,
+            'Workspace creation failed',
+        ),
+        (403, {'canManageBuckets': True}, HTTPStatusError, 'Workspace creation failed'),
+    ],
+    ids=['server_error', 'limited_token', 'limited_token_no_flag', 'admin_token', 'can_manage_buckets_token'],
+)
+async def test_workspace_creation_cleans_up_config_on_failure(
+    status_code: int, token_fields: dict, expected_error: type[Exception], expected_match: str
+):
     """Test that WorkspaceManager._create_ws cleans up config when workspace creation fails."""
     mock_client = Mock(spec=KeboolaClient)
     mock_client.branch_id = None
@@ -158,11 +179,11 @@ async def test_workspace_creation_cleans_up_config_on_failure():
     mock_client.storage_client = mock_storage_client
     mock_client.writable_storage_client = mock_storage_client
 
-    mock_storage_client.verify_token.return_value = {'owner': {'defaultBackend': 'snowflake'}}
+    mock_storage_client.verify_token.return_value = {'owner': {'defaultBackend': 'snowflake'}, **token_fields}
     mock_storage_client.configuration_create.return_value = {'id': 'test-config-123', 'name': 'test'}
 
     mock_response = Mock(spec=Response)
-    mock_response.status_code = 500
+    mock_response.status_code = status_code
     mock_response.text = 'Workspace creation failed'
     mock_request = Mock(spec=Request)
     mock_request.url = 'https://connection.keboola.com/v2/storage'
@@ -173,7 +194,7 @@ async def test_workspace_creation_cleans_up_config_on_failure():
 
     manager = WorkspaceManager(mock_client)
 
-    with pytest.raises(HTTPStatusError):
+    with pytest.raises(expected_error, match=expected_match):
         await manager._create_ws()
 
     mock_storage_client.configuration_create.assert_called_once()
@@ -1155,9 +1176,11 @@ async def test_create_ws_refused_governed_login_type_is_not_retried_as_an_ordina
 @pytest.mark.parametrize(
     ('rls_feature', 'existing', 'expected_id'),
     [
-        # no feature: any read-only workspace of the MCP component is reused, as before
+        # no feature: an ordinary read-only workspace of the MCP component is reused ...
         (False, [_wsp(2, True)], 2),
-        (False, [_wsp(2, True, login_type=GOVERNED_LOGIN_TYPE)], 2),
+        # ... and a governed one left from the time the feature was on is skipped, so that an ordinary one is created
+        (False, [_wsp(2, True, login_type=GOVERNED_LOGIN_TYPE)], None),
+        (False, [_wsp(2, True, login_type=GOVERNED_LOGIN_TYPE), _wsp(3, True, login_type='snowflake-person-sso')], 3),
         # the feature is on: an old ordinary Snowflake workspace is skipped so that a governed one is created ...
         (True, [_wsp(2, True), _wsp(3, True, login_type='snowflake-person-sso')], None),
         # ... a governed one is reused, wherever it is in the list
@@ -1168,19 +1191,22 @@ async def test_create_ws_refused_governed_login_type_is_not_retried_as_an_ordina
         (True, [_wsp(2, True, backend='bigquery', login_type='default')], None),
         (True, [_wsp(2, True, backend='bigquery', login_type=GOVERNED_LOGIN_TYPE)], 2),
         (False, [_wsp(2, True, backend='bigquery', login_type='default')], 2),
+        (False, [_wsp(2, True, backend='bigquery', login_type=GOVERNED_LOGIN_TYPE)], None),
     ],
     ids=[
         'no_feature',
         'no_feature_governed',
+        'no_feature_governed_then_ordinary',
         'feature_ordinary',
         'feature_governed',
         'feature_not_readonly',
         'bigquery_feature_ordinary',
         'bigquery_feature_governed',
         'bigquery_no_feature',
+        'bigquery_no_feature_governed',
     ],
 )
-async def test_find_ws_in_branch_requires_a_governed_workspace_with_the_rls_feature(
+async def test_find_ws_in_branch_matches_the_login_type_to_the_rls_feature(
     rls_feature: bool, existing: list[dict], expected_id: int | None
 ):
     mock_client = Mock(spec=KeboolaClient)
@@ -1193,6 +1219,31 @@ async def test_find_ws_in_branch_requires_a_governed_workspace_with_the_rls_feat
     info = await WorkspaceManager(mock_client)._find_ws_in_branch()
 
     assert (info.id if info else None) == expected_id
+
+
+@pytest.mark.asyncio
+async def test_get_workspace_creates_an_ordinary_workspace_when_the_rls_feature_is_off():
+    """With the feature switched off, the governed workspace left in the project is not used and not deleted."""
+    mock_client = Mock(spec=KeboolaClient)
+    mock_client.branch_id = None
+    mock_client.has_feature = AsyncMock(return_value=False)
+    mock_storage_client = AsyncMock()
+    mock_client.storage_client = mock_storage_client
+    mock_client.writable_storage_client = mock_storage_client
+    mock_storage_client.configuration_list.return_value = [{'id': 'cfg-1'}]
+    mock_storage_client.workspace_list_for_config.return_value = [_wsp(2, True, login_type=GOVERNED_LOGIN_TYPE)]
+    mock_storage_client.verify_token.return_value = {'owner': {'defaultBackend': 'snowflake'}}
+    mock_storage_client.configuration_create.return_value = {'id': 'cfg-2', 'name': 'test'}
+    mock_storage_client.workspace_create_for_config.return_value = {'id': 999}
+    mock_storage_client.job_detail.return_value = {'status': 'success', 'results': {'id': 3}}
+    mock_storage_client.workspace_detail.return_value = _wsp(3, True, login_type='snowflake-person-sso')
+
+    workspace = await WorkspaceManager(mock_client)._get_workspace()
+
+    assert workspace.id == 3
+    assert workspace.governed is False
+    assert mock_storage_client.workspace_create_for_config.await_args.kwargs['login_type'] == 'snowflake-person-sso'
+    mock_storage_client.configuration_delete.assert_not_called()
 
 
 @pytest.mark.parametrize(

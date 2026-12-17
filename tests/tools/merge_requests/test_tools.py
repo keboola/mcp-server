@@ -1,3 +1,4 @@
+import json
 from typing import Any
 from unittest.mock import AsyncMock, call
 
@@ -5,8 +6,11 @@ import httpx
 import pytest
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
+from pytest_mock import MockerFixture
 
+from keboola_mcp_server.clients.base import RawKeboolaClient, UnknownOutcomeError
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient
+from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.mcp import TOKEN_INFO_VAR
 from keboola_mcp_server.tools.merge_requests import tools as mr_tools
 from keboola_mcp_server.tools.merge_requests.models import (
@@ -115,6 +119,7 @@ def storage(mcp_context_client: Context, keboola_client: KeboolaClient) -> Async
     sc.merge_requests_list.return_value = [_mr_raw()]
     sc.merge_request_detail.return_value = _mr_raw()
     sc.merge_request_conflicts.return_value = []
+    sc.branch_table_changes.return_value = {'tablesTrackedSince': '2027-01-12T09:30:00+0100', 'tables': []}
     return sc
 
 
@@ -127,6 +132,7 @@ def _n_calls(storage: AsyncMock) -> int:
             'merge_requests_list',
             'merge_request_detail',
             'merge_request_conflicts',
+            'branch_table_changes',
             'merge_request_create',
             'merge_request_update',
             'merge_request_request_review',
@@ -232,8 +238,9 @@ async def test_get_merge_requests_detail(mcp_context_client: Context, storage: A
     # a published merge request is never asked for /conflicts (its source branch is gone; the backend answers 500)
     assert third.status.conflicts == [] and third.status.mergeable is False
     assert storage.merge_request_conflicts.await_count == 2
-    # detail = 2 + N details + conflicts for the two open ones, activity log requested
-    assert _n_calls(storage) == 2 + 3 + 2
+    # detail = 2 + N details + /conflicts and storage changes for the two open ones, activity log requested
+    assert storage.branch_table_changes.await_count == 2
+    assert _n_calls(storage) == 2 + 3 + 2 + 2
     storage.merge_request_detail.assert_has_awaits(
         [call(42, include_activity_log=True), call(43, include_activity_log=True)], any_order=True
     )
@@ -275,9 +282,7 @@ async def test_next_step_never_recommends_a_write_the_session_cannot_do(
 ) -> None:
     keboola_client.bearer_token = bearer_token
     keboola_client.readonly = client_readonly
-    mocker.patch.object(
-        mr_tools.ToolAuthorizationMiddleware, '_get_authorization_config', return_value=(None, None, header_read_only)
-    )
+    mocker.patch.object(mr_tools, 'get_authorization_config', return_value=(None, None, header_read_only))
     storage.verify_token.return_value = {'owner': {'id': 123}, 'admin': {'id': 10, 'role': role}}
     storage.merge_request_detail.return_value = _mr_raw('approved')
 
@@ -320,6 +325,8 @@ async def test_detail_off_the_mr_branch_points_to_the_merge_route(
 
     assert isinstance(result, MergeRequestsDetailOutput)
     assert expected_fragment in result.merge_requests[0].status.next_step
+    # the storage changes are those of the MR's source branch, not of the session's branch
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
 
 
 # ---- create -----------------------------------------------------------------------------------------------
@@ -348,7 +355,7 @@ async def test_create_merge_request_from_session_branch(mcp_context_client: Cont
     assert result.status.mergeable is True
     assert 'merge it' in result.status.next_step
     assert [c.configuration_id for c in result.changed_configurations] == ['cfg-9']  # from the re-read detail
-    assert _n_calls(storage) == 5  # POST + GET detail + /conflicts + branches_list + verify_token
+    assert _n_calls(storage) == 6  # POST + GET detail + /conflicts + storage changes + branches_list + verify_token
 
 
 @pytest.mark.asyncio
@@ -414,17 +421,20 @@ async def test_create_merge_request_passes_other_400s_through(mcp_context_client
 async def test_update_merge_request_sends_only_supplied_keys(mcp_context_client: Context, storage: AsyncMock) -> None:
     storage.merge_request_update.return_value = _mr_raw()  # the update response carries no changeLog
     storage.merge_request_detail.return_value = _mr_raw(
-        changeLog={'configurations': [{'componentId': 'keboola.ex-db', 'configurationId': 'cfg-9', 'isDeleted': False}]}
+        changeLog={
+            'configurations': [{'componentId': 'keboola.ex-db', 'configurationId': 'cfg-9', 'isDeleted': False}]
+        },
+        activityLog=[{'eventType': 'review_requested', 'admin': {'id': 10, 'name': 'Alice'}, 'createdAt': 't1'}],
     )
 
     result = await update_merge_request(mcp_context_client, merge_request_id=42, title='New', auto_merge='none')
 
     storage.merge_request_update.assert_awaited_once_with(42, {'title': 'New', 'autoMergeStrategy': 'none'})
-    assert result.id == 42 and result.activity_log is None
+    assert result.id == 42
+    assert result.activity_log is None  # write tools leave the log out even when the payload has one
     assert [c.configuration_id for c in result.changed_configurations] == ['cfg-9']  # from the re-read detail
-    assert (
-        _n_calls(storage) == 5
-    )  # PUT + GET detail + /conflicts + verify_token + branches_list (names/links); 4 with the token cache
+    # PUT + GET detail + /conflicts + storage changes + verify_token + branches_list (names/links); 5 with the token cache
+    assert _n_calls(storage) == 6
 
 
 @pytest.mark.asyncio
@@ -490,6 +500,33 @@ async def test_backend_403_and_422_map_to_clear_messages(
 
     with pytest.raises(ToolError, match=expected):
         await tool(mcp_context_client, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_unknown_outcome_reaches_the_agent_unchanged(
+    mcp_context_client: Context, storage: AsyncMock, mocker: MockerFixture
+) -> None:
+    """
+    A proxy 503 on approve, through the real storage client and transport: the client's unknown-outcome text passes
+    `_mapped_write_errors` untouched (it is not a 403/422 refusal) and the transition is sent once.
+    """
+    send = mocker.patch.object(
+        httpx.AsyncHTTPTransport, 'handle_async_request', return_value=httpx.Response(503, text='reset before headers')
+    )
+    real_client = AsyncStorageClient(
+        raw_client=RawKeboolaClient(base_api_url='https://api.example.com', api_token='test-token'),
+        branch_id=str(DEV_BRANCH_ID),
+    )
+    storage.merge_request_approve.side_effect = real_client.merge_request_approve
+
+    with pytest.raises(UnknownOutcomeError) as raised:
+        await approve_merge_request(mcp_context_client, merge_request_id=42)
+
+    assert str(raised.value) == (
+        'The outcome of approving merge request 42 is unknown (HTTP 503): the change may or may not have been applied. '
+        "Read the merge request's current state with get_merge_requests before repeating it."
+    )
+    assert send.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -919,7 +956,7 @@ async def test_merge_state_override_drops_server_derived_fields(
     mcp_context_client: Context, storage: AsyncMock, monkeypatch
 ) -> None:
     """After a timeout the local `in_merge` override must win over DMD-1988 fields still saying 'approved'."""
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     monkeypatch.setattr(mr_tools, 'MERGE_JOB_TIMEOUT_SEC', 0)
     storage.merge_request_detail.return_value = _mr_raw(
         'approved', derivedState='approved', allowedActions=['merge'], mergeBlockers=[]
@@ -949,7 +986,7 @@ async def test_merge_reraises_unknown_409(mcp_context_client: Context, storage: 
 async def test_merge_success_awaits_job_and_hands_off(
     mcp_context_client: Context, storage: AsyncMock, monkeypatch
 ) -> None:
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     storage.merge_request_merge.return_value = {'id': 987, 'status': 'waiting'}  # int on the wire
     storage.job_detail.side_effect = [{'id': 987, 'status': 'processing'}, {'id': 987, 'status': 'success'}]
 
@@ -1009,7 +1046,7 @@ async def test_merge_job_failure_rolls_back_to_approved(
     expected_message: str,
     expected_state: str,
 ) -> None:
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     storage.merge_request_detail.side_effect = [_mr_raw('approved'), reread]
     storage.merge_request_merge.return_value = {'id': '988'}
     storage.job_detail.return_value = job
@@ -1032,7 +1069,7 @@ async def test_merge_job_non_success_with_a_merged_mr_reports_the_merge(
     mcp_context_client: Context, storage: AsyncMock, monkeypatch
 ) -> None:
     """The re-read MR, not the job status, decides: a published merge request is reported as merged."""
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     storage.merge_request_detail.side_effect = [_mr_raw('approved'), _mr_raw('published', branch_from=None)]
     storage.merge_request_merge.return_value = {'id': '988'}
     storage.job_detail.return_value = {'id': 988, 'status': 'warning'}
@@ -1051,7 +1088,7 @@ async def test_merge_poll_failure_is_not_a_merge_failure(
     mcp_context_client: Context, storage: AsyncMock, monkeypatch
 ) -> None:
     """The merge is irreversible once the job started: a transient error while polling must not read as failed."""
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     storage.merge_request_merge.return_value = {'id': 990}
     storage.job_detail.side_effect = [
         {'id': 990, 'status': 'processing'},
@@ -1069,7 +1106,7 @@ async def test_merge_poll_failure_is_not_a_merge_failure(
 
 @pytest.mark.asyncio
 async def test_merge_timeout_is_not_a_failure(mcp_context_client: Context, storage: AsyncMock, monkeypatch) -> None:
-    monkeypatch.setattr(mr_tools, '_next_poll_interval', lambda _elapsed: 0.0)
+    monkeypatch.setattr(mr_tools, 'next_poll_interval', lambda _elapsed: 0.0)
     monkeypatch.setattr(mr_tools, 'MERGE_JOB_TIMEOUT_SEC', 0)
     storage.merge_request_merge.return_value = {'id': 989}
     storage.job_detail.return_value = {'id': 989, 'status': 'processing'}
@@ -1128,7 +1165,8 @@ async def test_get_merge_request_conflicts_fans_out(
     storage.configuration_diff.assert_has_awaits(
         [call('keboola.ex-db', 'cfg-1'), call('keboola.ex-db', 'cfg-2')], any_order=True
     )
-    assert _n_calls(storage) == 2 + 2 + 2  # detail + /conflicts + N diffs (+ branches_list + verify_token overhead)
+    # detail + /conflicts + storage changes + N diffs (+ branches_list + verify_token overhead)
+    assert _n_calls(storage) == 3 + 2 + 2
 
 
 @pytest.mark.asyncio
@@ -1233,7 +1271,8 @@ async def test_resolve_conflict_modes(
     assert (expected_warning is None) == (not result.warnings)
     if expected_warning:
         assert expected_warning in result.warnings[0]
-    assert _n_calls(storage) == 5 + 2  # detail + /conflicts guard + /diff + rebase + /conflicts re-check (+ overhead)
+    # detail + /conflicts guard + /diff + rebase + /conflicts re-check + storage changes (+ overhead)
+    assert _n_calls(storage) == 6 + 2
 
 
 @pytest.mark.asyncio
@@ -1375,3 +1414,146 @@ async def test_resolve_conflict_guards_the_conflict_set(mcp_context_client: Cont
 
     storage.configuration_diff.assert_not_called()
     storage.configuration_rebase.assert_not_called()
+
+
+_REMOVED_IN_PRODUCTION_WARNING = (
+    'Table in.c-sales.orders_2024 was pulled from production and later deleted there. The merged configurations '
+    'will not find it in production.'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('state', 'merge_recommended'),
+    [
+        pytest.param('development', True, id='development'),
+        pytest.param('in_review', False, id='in_review'),
+        pytest.param('approved', True, id='approved'),
+    ],
+)
+async def test_detail_reads_the_storage_changes_of_the_source_branch(
+    mcp_context_client: Context, storage: AsyncMock, state: str, merge_recommended: bool
+) -> None:
+    """Every open state reads the source branch's storage changes; the warning leads next_step only on a merge row."""
+    storage.merge_request_detail.return_value = _mr_raw(state)
+    storage.branch_table_changes.return_value = {
+        'tablesTrackedSince': '2027-01-12T09:30:00+0100',
+        'tables': [
+            {'id': 'in.c-sales.orders_2024', 'changeType': 'removedInProduction', 'origin': 'pulled'},
+            {'id': 'in.c-sales.report', 'changeType': 'new', 'origin': 'created'},
+        ],
+    }
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    status = result.merge_requests[0].status
+    assert status.storage_changes is not None and status.storage_changes.available
+    assert status.storage_changes.counts['removedInProduction'] == 1
+    assert status.storage_changes.tables['new'] == ['in.c-sales.report']
+    assert [(w.code, w.table_id, w.message) for w in status.storage_changes.warnings] == [
+        ('TABLE_REMOVED_IN_PRODUCTION', 'in.c-sales.orders_2024', _REMOVED_IN_PRODUCTION_WARNING)
+    ]
+    assert status.next_step.startswith(_REMOVED_IN_PRODUCTION_WARNING) is merge_recommended
+    if merge_recommended:
+        assert status.mergeable is True
+        assert status.next_step.startswith(f'{_REMOVED_IN_PRODUCTION_WARNING} Ready: merge it with merge_merge_request')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['in_merge', 'published', 'canceled'])
+async def test_storage_changes_are_read_only_in_the_open_states(
+    mcp_context_client: Context, storage: AsyncMock, state: str
+) -> None:
+    storage.merge_request_detail.return_value = _mr_raw(state)
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    storage.branch_table_changes.assert_not_awaited()
+    assert result.merge_requests[0].status.storage_changes is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'reason'),
+    [
+        pytest.param(_http_error(404, {'error': 'Route not found'}), 'HTTP 404: Route not found', id='404_older_stack'),
+        pytest.param(_http_error(403, {'error': 'Access denied'}), 'HTTP 403: Access denied', id='403'),
+        pytest.param(
+            _http_error(
+                400,
+                {
+                    'error': 'Table changes are only available in projects with branched storage.',
+                    'code': 'storage.tables.changesRequireBranchedStorage',
+                },
+            ),
+            'Storage Changes apply only to projects with branched storage.',
+            id='project_without_branched_storage',
+        ),
+        pytest.param(httpx.ConnectError('refused'), 'network error: ConnectError', id='network'),
+        pytest.param(
+            json.JSONDecodeError('Expecting value', '<html>proxy</html>', 0),
+            'the response has an unexpected shape',
+            id='non_json_2xx',
+        ),
+    ],
+)
+async def test_unavailable_storage_changes_never_fail_the_status(
+    mcp_context_client: Context, storage: AsyncMock, error: Exception, reason: str
+) -> None:
+    storage.merge_request_detail.return_value = _mr_raw('development')
+    storage.branch_table_changes.side_effect = error
+
+    result = await get_merge_requests(mcp_context_client, merge_request_ids=[42])
+
+    status = result.merge_requests[0].status
+    assert status.storage_changes is not None
+    assert (status.storage_changes.available, status.storage_changes.unavailable_reason) == (False, reason)
+    assert status.next_step.startswith('Ready: merge it with merge_merge_request')
+
+
+_REMOVED_IN_PRODUCTION_RESPONSE = {
+    'tablesTrackedSince': '2027-01-12T09:30:00+0100',
+    'tables': [{'id': 'in.c-sales.orders_2024', 'changeType': 'removedInProduction', 'origin': 'pulled'}],
+}
+
+
+@pytest.mark.asyncio
+async def test_resolving_the_last_conflict_leads_the_merge_with_tables_removed_in_production(
+    mcp_context_client: Context, storage: AsyncMock
+) -> None:
+    """The conflict loop ends in a merge recommendation, so the removed-in-production warning must lead it."""
+    storage.merge_request_conflicts.side_effect = [[_conflict_raw('cfg-1')], []]
+    storage.configuration_diff.return_value = _diff()
+    storage.branch_table_changes.return_value = _REMOVED_IN_PRODUCTION_RESPONSE
+
+    result = await resolve_merge_request_conflict(
+        mcp_context_client, component_id='keboola.ex-db', configuration_id='cfg-1', take='ours'
+    )
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    assert result.remaining_conflicts == []
+    assert result.status.mergeable is True
+    assert result.status.storage_changes is not None
+    assert [w.code for w in result.status.storage_changes.warnings] == ['TABLE_REMOVED_IN_PRODUCTION']
+    assert result.status.next_step.startswith(
+        f'{_REMOVED_IN_PRODUCTION_WARNING} Ready: merge it with merge_merge_request'
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_merge_request_conflicts_reads_the_storage_changes(
+    mcp_context_client: Context, storage: AsyncMock
+) -> None:
+    """The conflicts row keeps its text; the warning is in storage_changes only."""
+    storage.merge_request_conflicts.return_value = [_conflict_raw('cfg-1')]
+    storage.configuration_diff.return_value = _diff()
+    storage.branch_table_changes.return_value = _REMOVED_IN_PRODUCTION_RESPONSE
+
+    result = await get_merge_request_conflicts(mcp_context_client, merge_request_id=42)
+
+    storage.branch_table_changes.assert_awaited_once_with(DEV_BRANCH_ID)
+    assert result.status.storage_changes is not None
+    assert [w.code for w in result.status.storage_changes.warnings] == ['TABLE_REMOVED_IN_PRODUCTION']
+    assert result.status.merge_blockers == ['conflicts']
+    assert not result.status.next_step.startswith('Table ')

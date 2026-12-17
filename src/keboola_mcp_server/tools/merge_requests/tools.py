@@ -25,7 +25,7 @@ from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field, ValidationError
 
-from keboola_mcp_server.authorization import ToolAuthorizationMiddleware
+from keboola_mcp_server.authorization import get_authorization_config
 from keboola_mcp_server.clients.base import NEVER_SENT_ERRORS, JsonDict
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient
 from keboola_mcp_server.errors import tool_errors
@@ -40,11 +40,11 @@ from keboola_mcp_server.mcp import (
 from keboola_mcp_server.scope import ProjectIdArg
 from keboola_mcp_server.tools.constants import MERGE_REQUEST_BRANCH_ONLY_MESSAGE, MERGE_REQUEST_TOOLS_TAG
 from keboola_mcp_server.tools.merge_requests.conflicts import (
-    DIFF_CONTENT_KEYS,
     build_config_conflict,
+    compose_resolution,
     diff_warnings,
-    envelope_holes,
 )
+from keboola_mcp_server.tools.merge_requests.http_errors import error_body
 from keboola_mcp_server.tools.merge_requests.models import (
     ActivityEvent,
     AutoMergeStrategy,
@@ -60,6 +60,7 @@ from keboola_mcp_server.tools.merge_requests.models import (
     MergeResult,
     ResolveConflictResult,
     ResolvedConfiguration,
+    StorageChanges,
     TakeMode,
 )
 from keboola_mcp_server.tools.merge_requests.status import (
@@ -71,8 +72,18 @@ from keboola_mcp_server.tools.merge_requests.status import (
     derive_state,
     same_id,
 )
+from keboola_mcp_server.tools.merge_requests.storage_changes import (
+    UNEXPECTED_RESPONSE_REASON,
+    parse_storage_changes,
+    storage_changes_from_error,
+    storage_changes_unavailable,
+)
+from keboola_mcp_server.utils import next_poll_interval
 
 LOG = logging.getLogger(__name__)
+
+# The raw states in which the source branch exists and is not locked; only then are its storage changes read.
+_STORAGE_CHANGES_STATES: frozenset[str] = frozenset({'development', 'in_review', 'approved'})
 
 MERGE_CONFLICT_CODE = 'storage.mergeRequests.validation'
 MERGE_NOT_READY_CODE = 'storage.mergeRequests.notReadyToMerge'
@@ -245,22 +256,14 @@ async def _load(ctx: Context) -> _MrContext:
     project_id = str(owner.get('id')) if isinstance(owner, Mapping) else await client.storage_client.project_id()
     # Project-level links (no session-branch prefix): a merge request lives on its own source branch.
     links = ProjectLinksManager(base_url=client.storage_api_url, project_id=project_id, branch_id=None)
-    _, _, header_read_only = ToolAuthorizationMiddleware._get_authorization_config()
+    _, _, header_read_only = get_authorization_config()
     return _MrContext(
         client=client, token_info=token_info, branches=branches, links=links, header_read_only=header_read_only
     )
 
 
-def _error_body(exc: httpx.HTTPStatusError) -> dict[str, Any]:
-    try:
-        body = exc.response.json()
-    except ValueError:
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
 def _error_message(exc: httpx.HTTPStatusError) -> str:
-    body = _error_body(exc)
+    body = error_body(exc)
     return str(body.get('error') or body.get('message') or exc)
 
 
@@ -275,7 +278,7 @@ async def _mapped_write_errors() -> AsyncIterator[None]:
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         if status in (403, 422):
-            body = _error_body(exc)
+            body = error_body(exc)
             error = body.get('error') or body.get('message')
             detail = f'The backend refused it: {error} ' if error else ''
             if status == 403:
@@ -298,12 +301,13 @@ def _build_detail(
     *,
     conflicts: Sequence[ConflictRef] | None,
     with_activity_log: bool,
+    storage_changes: StorageChanges | None = None,
 ) -> MergeRequestDetail:
     summary = MergeRequest.from_api(mr, branch_names=c.branch_names, links=c.mr_links(mr))
     activity_log = mr.get('activityLog')
     return MergeRequestDetail(
         **summary.model_dump(),
-        status=build_status(mr, conflicts=conflicts, **c.status_kwargs(mr)),
+        status=build_status(mr, conflicts=conflicts, storage_changes=storage_changes, **c.status_kwargs(mr)),
         changed_configurations=ChangedConfig.list_from_change_log(mr.get('changeLog')),
         activity_log=(
             [ActivityEvent.from_api(e) for e in activity_log if isinstance(e, Mapping)]
@@ -324,8 +328,35 @@ async def _live_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> list[Conflict
     return _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr['id']))
 
 
-async def _detail_with_conflicts(c: _MrContext, mr: Mapping[str, Any]) -> MergeRequestDetail:
-    return _build_detail(c, mr, conflicts=await _live_conflicts(c, mr), with_activity_log=False)
+async def _live_storage_changes(c: _MrContext, mr: Mapping[str, Any]) -> StorageChanges | None:
+    """
+    The storage changes of the MR's source branch, read only while the branch exists and is not locked (the open
+    states). Never fails the status: a project without branched storage, where the comparison does not apply, an
+    older stack (404), a missing permission (403), a network error or a 2xx answer that is not JSON is reported as
+    unavailable with the reason.
+    """
+    branch_from_id = (mr.get('branches') or {}).get('branchFromId')
+    if mr.get('state') not in _STORAGE_CHANGES_STATES or branch_from_id is None:
+        return None
+    try:
+        raw = await c.client.storage_client.branch_table_changes(branch_from_id)
+    except httpx.HTTPError as exc:
+        LOG.info(f'Storage changes of branch {branch_from_id} are unavailable: {exc}')
+        return storage_changes_from_error(exc)
+    except ValueError as exc:  # a 2xx answer that is not JSON (a proxy page, an empty 204 body)
+        LOG.info(f'Storage changes of branch {branch_from_id} returned no JSON: {exc}')
+        return storage_changes_unavailable(UNEXPECTED_RESPONSE_REASON)
+    return parse_storage_changes(raw)
+
+
+async def _detail_with_live_inputs(
+    c: _MrContext, mr: Mapping[str, Any], *, with_activity_log: bool = False
+) -> MergeRequestDetail:
+    """The detail with the live conflicts and the branch's storage changes, read concurrently."""
+    conflicts, storage_changes = await asyncio.gather(_live_conflicts(c, mr), _live_storage_changes(c, mr))
+    return _build_detail(
+        c, mr, conflicts=conflicts, storage_changes=storage_changes, with_activity_log=with_activity_log
+    )
 
 
 def _open_branch_mrs(rows: Sequence[Mapping[str, Any]], branch_id: Any) -> list[JsonDict]:
@@ -424,17 +455,6 @@ def _validate_auto_merge(strategy: str | None, at: str | None) -> None:
         raise ToolError("auto_merge_at is only meaningful with auto_merge='scheduled'.")
 
 
-def _next_poll_interval(elapsed_seconds: float) -> float:
-    """Merge-job polling interval: fast at first, capped at 20 s (the schedule `workspace.py` uses)."""
-    if elapsed_seconds < 10:
-        return 1.0
-    if elapsed_seconds < 30:
-        return 2.0
-    if elapsed_seconds < 120:
-        return 5.0
-    return 20.0
-
-
 async def _await_storage_job(client: KeboolaClient, job_id: str) -> tuple[JsonDict | None, str | None]:
     """
     Polls a Storage job until a terminal status. Returns `(job, None)` when it finished, `(None, None)` on
@@ -453,7 +473,7 @@ async def _await_storage_job(client: KeboolaClient, job_id: str) -> tuple[JsonDi
         elapsed = time.monotonic() - started
         if elapsed >= MERGE_JOB_TIMEOUT_SEC:
             return None, None
-        await asyncio.sleep(min(_next_poll_interval(elapsed), MERGE_JOB_TIMEOUT_SEC - elapsed))
+        await asyncio.sleep(min(next_poll_interval(elapsed), MERGE_JOB_TIMEOUT_SEC - elapsed))
 
 
 def _validate_resolved(resolved: Mapping[str, Any]) -> ResolvedConfiguration:
@@ -515,8 +535,14 @@ async def get_merge_requests(
 
     Without ids: summaries of all merge requests (title, state, who created it, reviewers, source branch).
     With ids: per merge request the status block (`derived_state`, `merge_blockers`, `mergeable`,
-    `allowed_actions`, `viewer`, live `conflicts`, and `next_step` — the single recommended next action),
-    the changed configurations and the review history. Follow `next_step` verbatim when guiding the user.
+    `allowed_actions`, `viewer`, live `conflicts`, `storage_changes`, and `next_step` — the single recommended
+    next action), the changed configurations and the review history. Follow `next_step` verbatim when guiding the
+    user.
+
+    `storage_changes` lists the source branch's tables compared with production (new, modified, deleted in the
+    branch, removed in production) with `warnings` to relay before a merge: a table removed in production will not
+    be found by the merged configurations, and a merge does not delete a table deleted in the branch. It never
+    blocks the merge; `available: false` with `unavailable_reason` when it could not be read.
 
     Usage:
     - "Is there anything to merge?" → list (optionally with `state`), then get the candidates' detail and read
@@ -528,7 +554,7 @@ async def get_merge_requests(
 
         async def _one(mr_id: int) -> MergeRequestDetail:
             mr = await c.client.storage_client.merge_request_detail(mr_id, include_activity_log=True)
-            return _build_detail(c, mr, conflicts=await _live_conflicts(c, mr), with_activity_log=True)
+            return await _detail_with_live_inputs(c, mr, with_activity_log=True)
 
         results = await process_concurrently(list(dict.fromkeys(merge_request_ids)), _one)
         return MergeRequestsDetailOutput(merge_requests=unwrap_results(results, 'Failed to get merge requests'))
@@ -561,7 +587,7 @@ async def approve_merge_request(
     c = await _load(ctx)
     async with _mapped_write_errors():
         mr = await c.client.storage_client.merge_request_approve(merge_request_id)
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -583,7 +609,7 @@ async def request_merge_request_changes(
     c = await _load(ctx)
     async with _mapped_write_errors():
         mr = await c.client.storage_client.merge_request_request_changes(merge_request_id, reason=reason)
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -652,7 +678,7 @@ async def update_merge_request(
         mr = await c.client.storage_client.merge_request_update(merge_request_id, payload)
     # The update response carries no changeLog; the detail does (changed_configurations).
     mr = await c.client.storage_client.merge_request_detail(mr['id'])
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 # ---- Author / promotion — development-branch session only ------------------------------------------------
@@ -725,7 +751,7 @@ async def create_merge_request(
         # Outside the except block so a failure of this lookup does not hide the backend's original error.
         assert duplicate_exc is not None
         try:
-            detail = await _detail_with_conflicts(c, await c.client.storage_client.merge_request_detail(duplicate_of))
+            detail = await _detail_with_live_inputs(c, await c.client.storage_client.merge_request_detail(duplicate_of))
         except Exception:
             raise ToolError(_error_message(duplicate_exc)) from duplicate_exc
         raise ToolError(
@@ -733,7 +759,7 @@ async def create_merge_request(
             f"('{detail.title}', state {detail.derived_state}); a branch can have only one. "
             f'Next step: {detail.status.next_step}'
         ) from duplicate_exc
-    return await _detail_with_conflicts(c, mr)
+    return await _detail_with_live_inputs(c, mr)
 
 
 @tool_errors()
@@ -757,7 +783,7 @@ async def request_merge_request_review(
     mr = await _resolve_branch_mr(c, merge_request_id)
     async with _mapped_write_errors():
         updated = await c.client.storage_client.merge_request_request_review(mr['id'])
-    return await _detail_with_conflicts(c, updated)
+    return await _detail_with_live_inputs(c, updated)
 
 
 def _refused_merge(
@@ -923,7 +949,7 @@ async def merge_merge_request(
             elif exc.response.status_code != 409:
                 raise
             else:
-                body = _error_body(exc)
+                body = error_body(exc)
                 code = body.get('code')
                 message = str(body.get('error') or body.get('message') or exc)
                 if code == MERGE_NOT_READY_CODE:
@@ -1089,7 +1115,10 @@ async def get_merge_request_conflicts(
     c = await _load(ctx)
     mr = await _resolve_branch_mr(c, merge_request_id)
     mr_id = int(mr['id'])
-    refs = _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr_id))
+    raw_refs, storage_changes = await asyncio.gather(
+        c.client.storage_client.merge_request_conflicts(mr_id), _live_storage_changes(c, mr)
+    )
+    refs = _parse_conflicts(raw_refs)
     branch_client = await c.branch_client(mr) if refs else c.client  # /diff is branch-scoped
 
     async def _one(ref: ConflictRef) -> ConfigConflict:
@@ -1097,7 +1126,7 @@ async def get_merge_request_conflicts(
         return build_config_conflict(ref, diff)
 
     conflicts = unwrap_results(await process_concurrently(refs, _one), 'Failed to load configuration diffs')
-    status = build_status(mr, conflicts=refs, **c.status_kwargs(mr))
+    status = build_status(mr, conflicts=refs, storage_changes=storage_changes, **c.status_kwargs(mr))
     return MergeRequestConflictsOutput(merge_request_id=mr_id, conflicts=conflicts, status=status)
 
 
@@ -1173,44 +1202,7 @@ async def resolve_merge_request_conflict(
         )
 
     warnings = list(diff_warnings(diff))
-    body: dict[str, Any]
-    mode: str
-    if custom is not None:
-        body = {
-            'name': custom.name,
-            'description': custom.description,
-            'isDisabled': custom.is_disabled,
-            'configuration': custom.configuration,
-            'rows': custom.rows,
-        }
-        mode = 'custom'
-    elif take == 'delete':
-        body, mode = {}, 'delete'
-    else:
-        side = diff.get('ours') if take == 'ours' else theirs
-        if not isinstance(side, Mapping):
-            # An absent side is not a deletion: never turn it into a tombstone behind the user's back.
-            raise ToolError(
-                f'The diff has no {take} side: the configuration does not exist on that branch. '
-                "Use take='delete' to delete it explicitly, or pass the content as `resolved`."
-            )
-        if side.get('isDeleted'):
-            body, mode = {}, 'delete'  # taking a deleted side IS the delete resolution
-        else:
-            holes = envelope_holes(side)
-            envelope = side.get('diff') or {}
-            if holes or not str(envelope.get('name') or '').strip():
-                raise ToolError(
-                    f"The diff's {take} side carries no {', '.join(holes) or 'name'}; cannot compose the content from "
-                    'it (backend envelope hole). Pass the resolution as `resolved` instead.'
-                )
-            if not isinstance(envelope.get('isDisabled'), bool):
-                raise ToolError(
-                    f"The diff's {take} side carries a non-boolean isDisabled ({envelope.get('isDisabled')!r}). "
-                    'Pass the resolution as `resolved` instead.'
-                )
-            body = {key: envelope[key] for key in DIFF_CONTENT_KEYS if key in envelope}
-            mode = take  # type: ignore[assignment]
+    body, mode = compose_resolution(take, custom, diff)
 
     if body:
         if change_description is not None:
@@ -1226,8 +1218,17 @@ async def resolve_merge_request_conflict(
             component_id, configuration_id, version=int(onto_version), diff=body
         )
 
-    remaining = _parse_conflicts(await c.client.storage_client.merge_request_conflicts(mr_id))
-    status = build_status(mr, conflicts=remaining, remaining_conflicts=remaining, **c.status_kwargs(mr))
+    raw_remaining, storage_changes = await asyncio.gather(
+        c.client.storage_client.merge_request_conflicts(mr_id), _live_storage_changes(c, mr)
+    )
+    remaining = _parse_conflicts(raw_remaining)
+    status = build_status(
+        mr,
+        conflicts=remaining,
+        remaining_conflicts=remaining,
+        storage_changes=storage_changes,
+        **c.status_kwargs(mr),
+    )
     return ResolveConflictResult(
         component_id=component_id,
         configuration_id=str(configuration_id),

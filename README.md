@@ -144,7 +144,12 @@ refuses, `query_data` returns as an error.
   a production stack. An older ordinary MCP workspace is not deleted: it is skipped as soon as the feature is on. With
   the feature on, a `workspace_schema` or `X-Workspace-Id` pin is accepted only for a governed workspace (an ordinary
   one would read around the policies), so a pin to the old workspace, or to a data app's own ordinary workspace, is
-  refused; delete the old one.
+  refused; delete the old one. When the feature is turned off, the workspace this server picks by itself is an ordinary
+  one (an existing one, or a new one it creates). This takes effect in a new session: a running session keeps the
+  workspace it already resolved. A `workspace_schema` or `X-Workspace-Id` pin to a governed workspace is still accepted,
+  and the Query Service still applies the policies there; remove or change the pin to read through an ordinary
+  workspace. The governed workspace is not deleted: it stays in the project and is used again when the feature is
+  turned back on.
 - **Deny by default.** A table that neither an `rls-policy` nor a `cls-policy` covers is refused for an administrator
   (the agent sees `Row-level security does not allow this query`) and reads as no rows for an ordinary reader such as a
   data app end user (a `"*"` rule opens a table to every identified reader). A `cls-policy` alone opens its table: all
@@ -178,7 +183,12 @@ refuses, `query_data` returns as an error.
   governed tables.
 - **Metadata.** The metadata tools show only what the Query Service lets the reader read. `get_tables` and `search`
   (which then does not use the global search, as its counts include the hidden tables) leave out a table the reader may
-  not read, and `get_tables` reports one that was asked for by ID as not found; a table with a column policy shows only
+  not read. For an administrator's own token (the `verify_token` response has an `admin` object), they list the IDs of
+  such tables in `tables_hidden_by_policy`: `get_tables` the hidden tables asked for by ID or in the asked buckets,
+  `search` the hidden tables whose ID or name matches (never their columns or descriptions). The same token lists these
+  tables through the Storage API anyway, and the field tells the agent that a security policy in Project settings >
+  Data access is missing. For any other token `get_tables` reports a hidden table asked for by ID as not found, as no
+  policy can grant it to a reader that is not identified. A table with a column policy shows only
   the columns of the policy (also in its primary key and in what `search` matches). A readable table is shown without
   its number of rows and its size, which count the rows that a row policy hides. `get_buckets` still lists every bucket,
   but without the number of tables and the size, which count the hidden tables. This needs the Query Service endpoint

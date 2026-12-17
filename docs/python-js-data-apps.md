@@ -111,9 +111,47 @@ Note the MCP does not currently verify that the platform-provisioned per-app wor
 
 Turning Storage access off does not deprovision an already-provisioned workspace; it only stops `WORKSPACE_ID` reaching the next deploy. Cleanup of the orphan is the platform's.
 
-Writing `parameters.dataApp.secrets.WORKSPACE_ID` by hand — through the UI or a generic config write — is not supported; `update_config` refuses `keboola.data-apps` outright.
+Writing `parameters.dataApp.secrets.WORKSPACE_ID` by hand — through the UI or a generic config write — is not supported: `update_config` refuses `keboola.data-apps` outright, and the `secrets` argument (see [Custom secrets](#custom-secrets)) refuses `WORKSPACE_ID`. Use `storage_access` instead. Other, custom secrets are written with the `secrets` argument.
 
 Note that the `WORKSPACE_ID` secret is still the mechanism for Streamlit apps: they have no `runtime` block, so the full secret set from the MCP server remains their only way to get Storage access.
+
+### Custom secrets
+
+`modify_python_js_data_app` and `modify_streamlit_data_app` take `secrets: dict[str, str | None]`, on create and on update. The app gets each secret as an environment variable.
+
+**Contract**
+
+- `{NAME: "value"}` sets the secret or replaces it. `{NAME: null}` removes it; removing a name that is not stored does nothing.
+- Secrets not named in the call are kept. The argument never replaces the whole `parameters.dataApp.secrets` block.
+- Without `secrets` (or with `None`), the stored secrets are not touched.
+- The whole request is checked before anything is written. One invalid entry refuses the call and nothing changes (on python-js, not even a Git change in the same call).
+
+**Names**
+
+- A key is `NAME` or `#NAME`; both mean the same secret. `NAME` must match `^[A-Za-z_][A-Za-z0-9_]*$`.
+- Python-js matches names without case (`api_key` replaces a stored `#API_KEY`). Streamlit keeps the case (`#api_key` and `#API_KEY` are two secrets).
+- Two keys in one call that name the same secret (`API_KEY` + `#API_KEY`; on python-js also `api_key` + `API_KEY`) are refused.
+- The platform names `KBC_TOKEN`, `KBC_URL`, `WORKSPACE_ID` and `BRANCH_ID` (in any case) are refused, both to set and to remove. `WORKSPACE_ID` and `BRANCH_ID` stay managed by the MCP server and `storage_access`.
+- A value must be a non-empty string: `""` is refused (use `null` to remove), and so is the `[REDACTED]` placeholder that config reads return. A value that is already a `KBC::` cipher is stored as it is.
+
+**Encryption**
+
+- Every secret is stored as `#NAME` with a `KBC::` cipher, encrypted for the `keboola.data-apps` component and the project.
+- Updates go through the Storage config update, which encrypts every plaintext `#` value and refuses to store plaintext (fail closed).
+- The data-science create call (`POST /apps`) does not encrypt. On create the MCP server encrypts the secrets first; if any value is not a `KBC::` cipher afterwards, the call fails and no app is created.
+
+**Deploy and drafts**
+
+- The app gets a changed secret on the next `deploy_data_app`.
+- A v2 draft copies the prod configuration when it is created, and drafts have no update API. Set secrets on the prod app (`configuration_id` of prod), then create a new draft, or delete and recreate an existing one.
+- A legacy draft (`isDraft` configuration) takes `secrets` on its own `configuration_id`.
+
+**Values never leave the server**
+
+- The output has only the names: `secrets_set` and `secrets_removed` (without `#`, `None` when `secrets` was not given), and a `change_summary` line.
+- Errors name keys, never values.
+- `secrets` is in the redacted tool arguments (`_SECRET_ARGUMENTS` in `redaction.py`), so telemetry events and logs carry neither the argument values nor the failure text of such a call.
+- There is no tool to list or read secret values.
 
 ### Authentication: HTTPS tokens
 
@@ -326,10 +364,25 @@ Rules (mirroring sandboxes-service `GitNode` and `OrganizationRepositoryValidato
 - `git_repository` and `git_auth` go together; only `git_auth='organization'` is supported.
 - The URL must be `https://<host>/<owner>/<repository>[.git]` on `github.com` or a `*.ghe.com` host — no embedded credentials, port, query, fragment or extra path. The stack's own list of GitHub hosts is authoritative; a host the stack has no GitHub App for fails at deploy time with an actionable message.
 - `authType: organization` and explicit credentials (`username`/`#password`/`#sshKey`) are mutually exclusive.
-- **Rebind**: `modify_python_js_data_app(configuration_id=PROD, git_repository=..., git_auth='organization')` rebinds an app that is already on an external repository (e.g. one bound with a personal access token); the stored credentials are dropped. An app on a Keboola-managed repo cannot be rebound (the managed repo is fixed when the app is created and the platform refuses organization auth on it) — create a new app instead. A `branch`-only update repoints the branch as for any external-git app.
+- **Changing the repository, branch or Git auth of an existing app**: always `change_data_app_git_repository` (see **Switch the git repository**), never an edit of the configuration's Git section. It checks that the target repository and branch can be read, handles managed and external apps, and revokes credentials on a repository the app left. `modify_python_js_data_app` on an existing app does the same for `branch`, and for `git_repository` + `git_auth='organization'` on an app already on an external repository: both call the same endpoint, they never write the Git section of the configuration. It refuses to move an app off a Keboola-managed repository (that deletes the repository); `change_data_app_git_repository` does that, and also covers the other auth types, the `managed` target and the Streamlit `entrypoint`.
 - Drafts and their preview links work as on a Keboola-managed repo. `deploy_data_app(mode='dev')` is rejected for every app.
 - `get_data_apps` / `modify_python_js_data_app` report such apps with `git_auth_type='organization'`.
 - When the deploy or the app run fails because the organization is not connected, or the GitHub App is not installed on the repository owner, the error carries the hint: someone who is both a Keboola organization admin and an owner of the GitHub organization installs the Keboola GitHub App first, then connects the GitHub organization, following https://help.keboola.com/management/organization/#connect-github (not a menu path, which most customer admins do not see). When the stack has no GitHub App for the repository's host, the error says so.
+
+---
+
+## Switch the git repository
+
+`change_data_app_git_repository(configuration_id=PROD, target='external'|'managed', repository=..., branch=..., entrypoint=..., auth_type=..., username=..., password=..., ssh_key=...)` calls `POST /v2/apps/{appId}/git-repo/change` of the sandboxes service. It serves every data app type (python-js and Streamlit; `entrypoint` is for Streamlit only). It moves a prod app between a Keboola-managed and an external repository, in both directions, or between two external repositories.
+
+- **It never copies code and never deploys.** To leave a managed repository: push the code to the target repository first, call the tool, then `deploy_data_app`. To go back to `managed`: the repository is new and empty; push the code with `create_python_js_data_app_git_credential`, then deploy.
+- **Close drafts first.** An app with open drafts answers `409 openDrafts`; the tool lists the drafts and asks for `delete_python_js_data_app_draft` on each.
+- **PATCH semantics.** An omitted `repository`, `branch` or `auth_type` keeps the stored value. `auth_type` may be omitted only when `repository` is the stored one.
+- **Auth.** `organization` (HTTPS GitHub URL, no stored credential), `password` (`username` + `password`, HTTPS URL), `ssh_key` (`ssh_key`, SSH URL), `none` (public repository). A URL with embedded credentials is refused locally. Secrets are sent once and are not part of the output or the logs.
+- **Check first.** `check_data_app_git_repository(target=..., configuration_id=..., repository=..., branch=..., auth_type=...)` is read-only and reports every blocker at once (`openDrafts`, `notAdmin`, `noGitHubConnection`, `repositoryNotCovered`, `hostNotSupported`, `targetUnreachable`, `branchNotFound`), each with who can fix it. Call it before asking the user to copy code or to confirm the deletion of a managed repository, and again after a blocker is fixed. An empty repository is not a blocker: the branch is checked at the change. It cannot see whether the GitHub App has write access. `configuration_id` may be omitted for `external` when the app does not exist yet.
+- **Result.** `response='changed'` with the repository, branch, `auth_type` and `config_version`, or `'unchanged'` when the platform answered `204`.
+- **Conflicts.** Each `409` reason (`openDrafts`, `targetUnreachable`, `branchNotFound`, `appBusy`, `configurationChanged`, `configurationNotFound`, `managedRepositoryNotFound`) becomes a message that says what to do. `appBusy` on any POST is first repeated a few times with a short delay. A `400` shows the API's own message.
+- A Keboola-managed repository the app leaves is deleted with its credentials; the hint tells the agent to have the user update every reference to it. An app already on an external repository keeps its stored repository (and credentials) when `repository` / `auth_type` are omitted.
 
 ---
 
@@ -377,7 +430,7 @@ Always call against the **prod** app's configuration ID — the draft has no man
 ### `modify_python_js_data_app(branch=...)`
 
 - **Type**: `Optional[str]`
-- **When valid**: draft create (paired with `parent_configuration_id`), create or rebind with `git_repository` (defaults to `main` there), and update of an external-git app. Rejected on other prod creates.
+- **When valid**: draft create (paired with `parent_configuration_id`) and create with `git_repository` (defaults to `main` there). On update it changes the branch through git-repo/change, like `change_data_app_git_repository(branch=...)`. Rejected on other prod creates.
 - **Semantics**: pins the draft to this branch (`parameters.dataApp.git.branch`). When unset, defaults to a freshly generated `'draft-<6-hex>'` (`_generate_default_draft_branch`), unique per draft. Must not be `main` (reserved for the prod app); must be non-empty and contain no whitespace.
 - **Uniqueness**: the generated default cannot collide. A branch the **agent supplies** still can — a descriptive name like `'add-revenue-filter'` reused across sessions already exists on the repo. That does not fail loudly: a bare `git checkout add-revenue-filter` in a fresh clone resolves to the stale `origin/add-revenue-filter` tip instead of branching off `main`. The tool's `change_summary` therefore instructs the agent to branch explicitly (`git fetch origin && git checkout -B <branch> --no-track origin/main` — `--no-track` so `origin/main` does not become the draft branch's upstream, which would make a bare `git push` target `main`) and, when deliberately resuming a branch, to verify `git rev-list --count <branch>..origin/main` is 0. If the push is then rejected as non-fast-forward, the branch holds unmerged commits from an abandoned draft — `git push --force-with-lease` or delete the remote branch first, never a bare `git checkout`. See **The stale-branch failure mode** below.
 
@@ -438,8 +491,9 @@ The response reports the truth:
   2. The user registers `oidc_callback_url` at the identity provider and gives you the `client_id`.
   3. Update the app with `authentication_type='oidc'` and `oidc`.
   4. The user enters the client secret in the app's Authentication section in the Keboola UI. If the client can open URLs, it is asked to open that page.
-  5. Only if you use `allowed_roles`: update with `'oidc'` once more after the secret is saved.
-  6. Call `deploy_data_app` last.
+  5. Call `deploy_data_app` last.
+
+  `allowed_roles` lists the identity provider groups that may open the app; the UI shows them as "Allowed Roles" and keeps them on save, also on a provider whose form has no roles field (Google, Auth0). The provider must send a `groups` claim (ID token or userinfo), and a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. The tool rejects `allowed_roles` with a Google issuer: Google sends no `groups` claim, so the roles would deny every user (leave `allowed_roles` out, or pass `[]` to remove stored roles). Leave it empty on Auth0: `groups` is a restricted claim there, and the UI has no roles field for it. Without roles (key absent), any user the provider logs in may open the app. Per-provider setup: [Limit sign-in to groups](https://help.keboola.com/data-apps/authentication/#limit-sign-in-to-groups-allowed-roles).
 
   If the output has `oidc_setup_required=true`, the app has no client secret yet and cannot log anyone in; tell the user to follow `change_summary`. In `oidc`, null keeps the stored `logout_url` / `allowed_roles`; `''` or `[]` removes them. The slug stays fixed on OIDC apps. The `oidc` provider is always stored with the id `oidc-1`.
 - **Wire shape**: identical to Streamlit — `authorization.app_proxy.{auth_providers, auth_rules}`. The DSAPI's python-js endpoint accepts this block alongside `useManagedGitRepo: true`.
@@ -471,6 +525,7 @@ The tool surface maps to the underlying APIs as follows. Confirm field names wit
 | `create_python_js_data_app_git_credential` | `POST /apps/{id}/git-repo/credentials` | Request: `{type: 'http_token', permissions: 'readWrite'}`. Response: `{id, type, permissions, secret, ...}`. The one-time `secret` is what we embed (with `kai` as username) into `git_clone_url`. |
 | (clone URL lookup) | `GET /apps/{id}/git-repo` | Response: `{sshUrl, httpsUrl, isManagedGitRepo}`. The MCP server uses `httpsUrl` only. |
 | `storage_access` (create default on; update explicit only) | `POST /apps` / Storage config update | `configuration.runtime.workspace.enabled` (disable also removes a legacy `configuration.parameters.dataApp.secrets.WORKSPACE_ID`) |
+| `secrets` (create and update) | `POST /apps` / Storage config update | `configuration.parameters.dataApp.secrets['#NAME']` = `KBC::` cipher. Create encrypts through the Encryption API before `POST /apps`; update encrypts in the Storage config update. Other stored secrets are kept. |
 | `delete_python_js_data_app_draft` | `DELETE /apps/{id}` + `DELETE /branch/{branch}/components/keboola.data-apps/configs/{cfg}` | Two-call sequence: DSAPI delete first, then Storage delete (without `skip_trash`). |
 | `get_data_app_preview_link` | `POST /apps/{id}/preview-link` | No request body. Response: `{url, linkExpiresAt}`. 400 when the app is not in dev mode or has no URL yet; 503 when the stack has no preview signing keys. |
 | `get_data_apps` drafts lookup | `GET /branch/{branch}/components/keboola.data-apps/configs` | One Storage list call per prod detail fetch; results filtered by `configuration.parameters.dataApp.parentConfigurationId`. |

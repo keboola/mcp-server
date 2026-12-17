@@ -55,6 +55,8 @@ current production version with the chosen content.
 - [create_oauth_url](#create_oauth_url): Generates an OAuth authorization URL for a Keboola component configuration.
 
 ### Other Tools
+- [change_data_app_git_repository](#change_data_app_git_repository): Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
+- [check_data_app_git_repository](#check_data_app_git_repository): Checks, without changing anything, whether `change_data_app_git_repository` would be accepted.
 - [create_python_js_data_app_draft](#create_python_js_data_app_draft): Creates a draft of a python-js data app: its own workload on its own host, serving `git_branch`.
 - [create_python_js_data_app_git_credential](#create_python_js_data_app_git_credential): Mints an HTTPS token for the git repo of a python-js **prod** data app.
 - [delete_python_js_data_app_draft](#delete_python_js_data_app_draft): Deletes a draft of a python-js data app.
@@ -102,6 +104,7 @@ column definitions, lineage references (created/updated by) and links.
 as a new local bucket, so its tables become directly queryable/joinable like any other
 bucket in the project.
 - [update_descriptions](#update_descriptions): Updates the description for a Keboola storage item.
+- [update_table_clustering](#update_table_clustering): Sets or removes the clustering of one typed BigQuery table.
 
 ---
 
@@ -447,6 +450,8 @@ CONSIDERATIONS:
 - When creating a new table within the SQL query (e.g. CREATE TABLE ...): use only the table name with
   delimited identifiers, without the fully qualified path; add the plain table name without delimiters
   to the `created_table_names` list.
+- BigQuery partitioning and clustering of an output table are not set here: after creating the transformation,
+  set them in its output mapping with `update_sql_transformation` before the first run.
 - Unless otherwise specified by user, transformation name and description are generated based on the SQL query
   and user intent.
 - If there are 20 or more SQL transformations in the project, consider organizing them with a folder: existing
@@ -1601,6 +1606,11 @@ IMPORTANT CONSIDERATIONS:
 - SCHEMA CHANGES: Destructive schema changes (removing columns, changing types, renaming columns) require
   manually deleting the output table before running the updated transformation to avoid schema mismatch errors.
   Non-destructive changes (adding columns) typically do not require table deletion.
+- BIGQUERY PARTITIONING AND CLUSTERING: an output table accepts `time_partitioning`, `range_partitioning` and
+  `clustering` (see Example 5). PARTITION BY / CLUSTER BY in the SQL only shape the workspace table; the Storage
+  table gets its layout from these keys. They apply when output mapping creates the table, so set them before
+  the first run; an existing table keeps its layout and its partitioning cannot be changed in place.
+- To change the clustering of an existing BigQuery table use `update_table_clustering`.
 
 WORKFLOW:
 1. Call get_configs to retrieve current transformation structure and identify block_id/code_id values
@@ -1683,6 +1693,33 @@ Example 4 - Update storage mappings:
           {
             "source": "result",
             "destination": "out.c-main.customer_summary"
+          }
+        ]
+      }
+    }
+  )
+
+Example 5 - Partition and cluster a BigQuery output table (storage is a COMPLETE REPLACEMENT: keep every
+existing input and output mapping unchanged and only add the layout keys to the output table):
+  update_sql_transformation(
+    configuration_id="12345",
+    change_description="Partitioned the output by day and clustered it by deal",
+    storage={
+      "input": {
+        "tables": [
+          {
+            "source": "in.c-main.orders",
+            "destination": "orders"
+          }
+        ]
+      },
+      "output": {
+        "tables": [
+          {
+            "source": "sales_daily",
+            "destination": "out.c-main.sales_daily",
+            "time_partitioning": {"type": "DAY", "field": "report_date"},
+            "clustering": {"fields": ["deal_id"]}
           }
         ]
       }
@@ -2119,7 +2156,7 @@ Example 4 - Update storage mappings:
         }
       ],
       "default": null,
-      "description": "Complete storage configuration for transformation input/output table mappings. Only provide if updating storage mappings - this replaces the ENTIRE storage configuration. \n\nWhen to use:\n- Adding/removing input tables for the transformation\n- Modifying output table mappings and destinations\n- Changing table aliases used in SQL\n\nImportant:\n- Must conform to transformation storage schema (input/output tables)\n- Replaces ALL existing storage config - include all mappings you want to keep\n- Use get_configs first to see current storage configuration\n- Leave unfilled to preserve existing storage configuration"
+      "description": "Complete storage configuration for transformation input/output table mappings. Only provide if updating storage mappings - this replaces the ENTIRE storage configuration. \n\nWhen to use:\n- Adding/removing input tables for the transformation\n- Modifying output table mappings and destinations\n- Changing table aliases used in SQL\n\nImportant:\n- Must conform to transformation storage schema (input/output tables)\n- Replaces ALL existing storage config - include all mappings you want to keep\n- Use get_configs first to see current storage configuration\n- Leave unfilled to preserve existing storage configuration\n\nBigQuery partitioning and clustering:\n- The Storage table gets its layout from the output mapping, not from PARTITION BY / CLUSTER BY in the SQL\n- An output table accepts \"time_partitioning\": {\"type\": \"DAY\", \"field\": \"<date column>\"} or \"range_partitioning\", and \"clustering\": {\"fields\": [\"<column>\"]} (1 to 4 columns)\n- Set them before the first run: they apply only when output mapping creates the table"
     },
     "folder": {
       "anyOf": [
@@ -2172,6 +2209,307 @@ Example 4 - Update storage mappings:
 ---
 
 # Other Tools
+<a name="change_data_app_git_repository"></a>
+## change_data_app_git_repository
+**Annotations**: `destructive, idempotent, open-world`
+
+**Tags**: `data-apps`
+
+**Description**:
+
+Switches the git repository a **prod** data app (python-js or Streamlit) deploys from.
+
+- Managed to external, external to managed, or external to another external repository, with a check
+  that the target repository and branch can be read.
+- **It does not copy code and does not deploy.** To leave a managed repository, copy the code first: push
+  the app's code to the (existing) target repository, then call this tool, then `deploy_data_app`. Going
+  back to "managed" gives a new empty repository: push the code with a token from
+  `create_python_js_data_app_git_credential`, then deploy.
+- **Close all drafts first** (`delete_python_js_data_app_draft`): an app with open drafts is refused.
+- A Keboola-managed repository the app leaves is deleted with its credentials: tell the user
+  `message_for_user` in your closing message.
+- Needs an admin token of the project. Give a secret (`password`, `ssh_key`) only when the user supplied
+  it; it is sent once and never shown again. Prefer auth_type "organization" for GitHub.
+- Legacy drafts are rejected. `entrypoint` is for Streamlit apps only.
+
+
+**Input JSON Schema**:
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "configuration_id": {
+      "description": "Storage configuration ID of the **prod** data app.",
+      "type": "string"
+    },
+    "target": {
+      "description": "\"external\": deploy from the customer repository `repository`. \"managed\": deploy from the app's Keboola-managed repository (a new empty one when the app has none; it never takes back a repository the app left).",
+      "enum": [
+        "managed",
+        "external"
+      ],
+      "type": "string"
+    },
+    "repository": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "HTTP(S) or SSH URL of the repository, without credentials. Required with target \"external\" when the app is on a Keboola-managed repository; an app already on an external repository keeps its stored one when this is None."
+    },
+    "branch": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The branch to deploy; it must exist in the repository. None keeps the stored branch."
+    },
+    "auth_type": {
+      "anyOf": [
+        {
+          "enum": [
+            "organization",
+            "password",
+            "ssh_key",
+            "none"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "How the platform reads the external repository. \"organization\": the Keboola organization's GitHub connection (HTTPS GitHub URL). \"password\": `username` + `password` (HTTPS URL). \"ssh_key\": `ssh_key` (SSH URL). \"none\": a public repository (HTTPS URL). None keeps the stored credentials; allowed only when `repository` is the stored one."
+    },
+    "entrypoint": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Streamlit apps only: the entrypoint file in the repository. None keeps the stored one."
+    },
+    "username": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "password": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only: a token or password the user gave you."
+    },
+    "ssh_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"ssh_key\" only: the OpenSSH private key the user gave you."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target Keboola project id for this write. Required when the session is scoped to 2+ projects; optional (defaults to the single scoped project) otherwise."
+    }
+  },
+  "required": [
+    "configuration_id",
+    "target"
+  ],
+  "type": "object"
+}
+```
+
+---
+<a name="check_data_app_git_repository"></a>
+## check_data_app_git_repository
+**Annotations**: `idempotent, open-world, read-only`
+
+**Tags**: `data-apps`
+
+**Description**:
+
+Checks, without changing anything, whether `change_data_app_git_repository` would be accepted.
+
+- **Call it before you ask the user to copy code or to confirm the deletion of a Keboola-managed repository**,
+  and again after the user says a blocker is fixed. Do not ask for the copy or the confirmation while
+  `can_change` is false.
+- It reports every blocker at once, each with who can fix it and how: open drafts (or drafts that could not be
+  read), a user who is not a project
+  admin, no GitHub connection for the repository owner, a repository the Keboola GitHub App does not cover, a
+  host without a GitHub App, a repository that cannot be read, a missing branch.
+- An empty target repository is not a blocker when there is code to copy: it is the normal state before the
+  copy. The branch is then checked when you call `change_data_app_git_repository`. It is a blocker when the
+  app's own managed repository is empty too: the change is refused until the target has a branch.
+- **Tell the user `message_for_user` as it is**: with `can_change` false it holds only the blockers and fixes, so
+  stop there and do not describe the later steps; with `can_change` true it is what to say before the change
+  (to a managed repository, or when leaving one).
+- With target "external" on a python-js app in a Keboola-managed repository, `source_repository_empty` is true
+  when that repository has no branch: there is no code to copy, so do not ask the user to copy anything. It is
+  never set for a Streamlit app: the tool cannot tell whether a Streamlit app is on a managed repository. The
+  `message_for_user` says what happens instead.
+- It cannot see whether the GitHub App has write access: that shows only when the first draft pushes.
+- Read-only. A secret (`password`, `ssh_key`) is sent once to the platform and never shown.
+
+
+**Input JSON Schema**:
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "target": {
+      "description": "The target you would pass to `change_data_app_git_repository`.",
+      "enum": [
+        "managed",
+        "external"
+      ],
+      "type": "string"
+    },
+    "configuration_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Storage configuration ID of the **prod** data app. Required with target \"managed\". None when the app does not exist yet (checks only the repository)."
+    },
+    "repository": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "HTTP(S) or SSH URL of the target repository, without credentials. Required for \"external\"."
+    },
+    "branch": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The branch you would deploy. Checked only when the repository already has branches."
+    },
+    "auth_type": {
+      "default": "organization",
+      "description": "How the platform would read the repository, as in `change_data_app_git_repository`: \"organization\" (the default), \"password\", \"ssh_key\" or \"none\".",
+      "enum": [
+        "organization",
+        "password",
+        "ssh_key",
+        "none"
+      ],
+      "type": "string"
+    },
+    "username": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "password": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"password\" only."
+    },
+    "ssh_key": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "With auth_type \"ssh_key\" only."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target Keboola project id for this write. Required when the session is scoped to 2+ projects; optional (defaults to the single scoped project) otherwise."
+    }
+  },
+  "required": [
+    "target"
+  ],
+  "type": "object"
+}
+```
+
+---
 <a name="create_python_js_data_app_draft"></a>
 ## create_python_js_data_app_draft
 **Annotations**: 
@@ -2243,11 +2581,14 @@ Errors:
 Mints an HTTPS token for the git repo of a python-js **prod** data app.
 
 - Returns `git_clone_url` (token embedded) and the raw `secret`.
+- To **copy** the code to another repository, pass `permissions="readOnly"`: copying needs no write access.
+  Pass `readWrite` (the default) only to push to the app's repository.
 
 - Call it after creating a prod app, or when the token you had is gone. Always pass the prod app's
   `configuration_id`: drafts use branches of the prod app's repo.
-- Keboola-managed repo: the secret is shown only once. Each call mints another `readWrite` token; existing
-  ones stay valid.
+- Keboola-managed repo: the secret is shown only once. Each call mints another token of the requested
+  `permissions`; existing ones stay valid. The token does not expire. It stops working when the app leaves
+  the managed repository.
 - Customer GitHub repo (organization auth): the token expires at `expires_at`, in about an hour. On a push
   that fails with 401 or 403, call this tool again and `git remote set-url origin <new git_clone_url>`.
   Never ask the user for a GitHub token.
@@ -2261,6 +2602,15 @@ Mints an HTTPS token for the git repo of a python-js **prod** data app.
   "properties": {
     "configuration_id": {
       "description": "Storage configuration ID of the python-js data app.",
+      "type": "string"
+    },
+    "permissions": {
+      "default": "readWrite",
+      "description": "\"readWrite\" (the default) to push code. \"readOnly\" to only read the repository, e.g. to copy its code elsewhere.",
+      "enum": [
+        "readOnly",
+        "readWrite"
+      ],
       "type": "string"
     },
     "project_id": {
@@ -2513,6 +2863,8 @@ data app logs to investigate in-app errors. The logs may be updated after openin
   that fails to start, check its `failure_reason`/`failure_message` FIRST — they cover setup-phase
   failures (e.g. invalid secrets, git clone errors, failing setup scripts) that happen before the
   container starts and therefore never appear in the regular logs.
+- `deprecation_notice` (detail path) is set when the app still calls the deprecated Storage API workspace query
+  endpoint; relay it to the user.
 - `repo_url` is set only on the detail path (`configuration_ids`), never in the inventory list.
 - For a python-js **prod** app the detail also lists its `drafts` (with `draft_id`, `git_branch`, `url`,
   `run_state`) and its `legacy_drafts` (separate draft configurations).
@@ -2564,18 +2916,24 @@ Creates or updates a python-js data app.
 - Preview changes in a draft (`create_python_js_data_app_draft`) on a branch; merge an approved branch
   into `main`, then `deploy_data_app` serves it.
 - Update (`configuration_id`) changes name, description, auth, auto-suspend, storage, Storage access,
-  image, slug, and an external-git app's branch; code changes go through git. A legacy draft
-  (`isDraft=true`) can be updated but is no longer created.
+  image and slug; code changes go through git. A legacy draft (`isDraft=true`) can be updated but is no
+  longer created.
+- **Any Git change of an existing app** (repository, branch, Git auth, managed or external) goes through
+  the platform's git-repo change, never an edit of the config's Git section: here with `branch`, or
+  `git_repository` + `git_auth='organization'` for an app already on an external repository. Everything
+  else, including leaving a Keboola-managed repository, is `change_data_app_git_repository`. Neither tool
+  copies code or deploys.
 - **Customer GitHub repository**: pass `git_repository` with `git_auth='organization'` to deploy a prod
-  app from the customer's repo. Code goes there through the user's own GitHub access; such an app has no
+  app from the customer's repo (on update: rebind an app already on an external repository). Code goes there through the user's own GitHub access; such an app has no
   managed repo, no git credential, no drafts and deploys in production mode only.
 - **OIDC** (update of a prod app only): first register every URL in `oidc_callback_urls` (in the result of a create or update) at the
   identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client
-  secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true); with
-  `allowed_roles`, update with `'oidc'` once more after that. Deploy last.
+  secret in the Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
 - **Slug**: the slug is the app URL. A never-deployed app's slug follows its name; a deployed app keeps
   it unless you pass `slug` (with the user's approval). The new URL applies on the next deploy and the old
   one stops working; tell the user. An OIDC app's slug never follows its name; a legacy draft's never changes.
+- **Secrets** (`secrets`): set on the prod app (`configuration_id` of prod). New drafts copy it; an
+  existing draft must be deleted and recreated; prod gets it on `deploy_data_app`. Values are never returned.
 
 
 **Input JSON Schema**:
@@ -2618,7 +2976,7 @@ Creates or updates a python-js data app.
             }
           ],
           "default": null,
-          "description": "The roles that may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [
@@ -2670,7 +3028,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update without it: repoints an external-git app (a legacy draft or an app on an external repository); rejected for a Keboola-managed repo. Redeploy to serve it."
+      "description": "Git branch the app deploys. With `git_repository`: the branch of that repository (default `main`). On update it changes the branch through the platform's git-repo change, like `change_data_app_git_repository`. Redeploy to serve it."
     },
     "git_repository": {
       "anyOf": [
@@ -2682,7 +3040,7 @@ Creates or updates a python-js data app.
         }
       ],
       "default": null,
-      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it rebinds an app already on an external repository; rejected for a managed-repo app."
+      "description": "HTTPS URL of a customer's GitHub repository (`https://github.com/<owner>/<repo>` or a `*.ghe.com` host) a **prod** app deploys from instead of a managed repo; requires `git_auth`. On update it only rebinds an app already on an external repository; for a Keboola-managed repo, or any other auth, use `change_data_app_git_repository`."
     },
     "git_auth": {
       "anyOf": [
@@ -2782,6 +3140,28 @@ Creates or updates a python-js data app.
       "default": null,
       "description": "Folder name to organize this data app in the Keboola UI. Pass an empty string to remove an existing folder assignment. Existing folder names are returned in the response change_summary when no folder is provided and there are 20 or more data apps in the project. If there are 20 or more data apps, you should assign one of the existing folders or create a new one that clearly reflects the data app purpose."
     },
+    "secrets": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Custom secrets exposed to the app as environment variables: `{NAME: value}` sets or replaces, `{NAME: null}` removes, other stored secrets are kept. Stored encrypted as `#NAME`. Redeploy to apply. Values are never returned."
+    },
     "project_id": {
       "anyOf": [
         {
@@ -2830,13 +3210,18 @@ the literal placeholder breaks the app.
 - Write SQL queries so they are compatible with the current workspace backend, you can ensure this by using the
 `query_data` tool to inspect the data in the workspace before using it in the data app.
 - To update an app, pass `configuration_id` and `change_description`.
+- An update replaces the injected `query_data` function with the current Query Service version, so it also
+migrates an app whose function still calls the deprecated Storage API endpoint (see `deprecation_notice` of
+`get_data_apps`).
 - After a create or update, ALWAYS call `deploy_data_app(action="deploy", configuration_id=...)`: without it a
 new app does not start and a running app keeps the previous code.
 - On update, `authentication_type='default'` keeps the existing auth (including OIDC set up elsewhere).
 - **OIDC** (update only): first register every URL in `oidc_callback_urls` (in the result of a create or update) at the
 identity provider, then update with `authentication_type='oidc'` and `oidc`. The user enters the client secret in the
-Keboola UI (see `change_summary` while `oidc_setup_required` is true); with `allowed_roles`, update with
-`'oidc'` once more after that. Deploy last.
+Keboola UI (see `change_summary` while `oidc_setup_required` is true). Deploy last.
+- **Secrets** (`secrets`): the app gets them on `deploy_data_app`. To change only secrets, update with
+`name=''`, `description=''`, `source_code=''` and `packages=[]`: the script, packages, slug, name and
+description are kept. Values are never returned.
 
 SQL & DATA TYPE RULES:
 - Use delimited identifiers for the current SQL dialect for all column names and aliases in SQL.
@@ -2886,7 +3271,7 @@ SQL & DATA TYPE RULES:
             }
           ],
           "default": null,
-          "description": "The roles that may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
+          "description": "The identity provider groups that may open the app (the \"Allowed Roles\" field in the UI). The provider must send a `groups` claim (ID token or userinfo); a user in none of the groups gets 403. Values must match exactly; Entra ID sends group object IDs unless the app registration is set to emit names. Rejected for a Google issuer (no `groups` claim); leave empty on Auth0 (`groups` is a restricted claim there). Without roles (key absent), any user the provider logs in may open the app. Omit it or pass null to keep the stored value. Pass an empty list to remove it."
         }
       },
       "required": [
@@ -2961,6 +3346,28 @@ SQL & DATA TYPE RULES:
       ],
       "default": null,
       "description": "Folder name to organize this data app in the Keboola UI. Pass an empty string to remove an existing folder assignment. Existing folder names are returned in the response change_summary when no folder is provided and there are 20 or more data apps in the project. If there are 20 or more data apps, you should assign one of the existing folders or create a new one that clearly reflects the data app purpose."
+    },
+    "secrets": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Custom secrets exposed to the Streamlit app as environment variables: `{NAME: value}` sets or replaces, `{NAME: null}` removes, other stored secrets are kept. Stored encrypted as `#NAME`. Redeploy to apply. Values are never returned."
     },
     "project_id": {
       "anyOf": [
@@ -4150,8 +4557,14 @@ session (production or branch).
 
 Without ids: summaries of all merge requests (title, state, who created it, reviewers, source branch).
 With ids: per merge request the status block (`derived_state`, `merge_blockers`, `mergeable`,
-`allowed_actions`, `viewer`, live `conflicts`, and `next_step` — the single recommended next action),
-the changed configurations and the review history. Follow `next_step` verbatim when guiding the user.
+`allowed_actions`, `viewer`, live `conflicts`, `storage_changes`, and `next_step` — the single recommended
+next action), the changed configurations and the review history. Follow `next_step` verbatim when guiding the
+user.
+
+`storage_changes` lists the source branch's tables compared with production (new, modified, deleted in the
+branch, removed in production) with `warnings` to relay before a merge: a table removed in production will not
+be found by the merged configurations, and a merge does not delete a table deleted in the branch. It never
+blocks the merge; `available: false` with `unavailable_reason` when it could not be read.
 
 Usage:
 - "Is there anything to merge?" → list (optionally with `state`), then get the candidates' detail and read
@@ -4819,7 +5232,7 @@ which persist the confirmed scope server-side instead -- `scope_token` is null t
     },
     "read_only": {
       "default": false,
-      "description": "If true, mint a read-only scoped token (no write operations in any scoped project).",
+      "description": "If true, the session is read-only: write tools are refused in every scoped project (enforced by this server, and by Connection through a read-only scoped token).",
       "type": "boolean"
     }
   },
@@ -4967,6 +5380,9 @@ HOW IT WORKS:
 - scopes (config-based) narrow matching to specific JSONPath areas within configurations; matching is performed
   against the stringified JSON node content in those areas.
 - config-based always returns all matched paths per item in `match_scopes` (including matched patterns)
+- in a project with row-level security, `tables_hidden_by_policy` lists the IDs of matching tables that exist but
+  no security policy grants to the current user; tell the user that a project administrator can grant them in
+  Project settings > Data access
 
 IMPORTANT:
 - Always use this tool when the user mentions a name but you don't have the exact ID
@@ -5757,6 +6173,9 @@ RETURNS:
 - With `table_ids` and `include_usage`: Full details plus components / transformations that use the tables
   in their input / output mappings. Use only when explicitly needed or evident from context; usage calculation
   might be demanding in big projects.
+- `tables_hidden_by_policy`: In a project with row-level security, tables that exist but no security policy
+  grants to the current user. Only their IDs are shown. Tell the user that a project administrator can grant
+  them in Project settings > Data access.
 
 COLUMN DATA TYPES:
 - database_native_type: The actual type in the storage backend (Snowflake, BigQuery, etc.)
@@ -5979,6 +6398,67 @@ Usage examples (payload uses a list of DescriptionUpdate objects):
   },
   "required": [
     "updates"
+  ],
+  "type": "object"
+}
+```
+
+---
+<a name="update_table_clustering"></a>
+## update_table_clustering
+**Annotations**: `destructive, idempotent`
+
+**Tags**: `storage`
+
+**Description**:
+
+Sets or removes the clustering of one typed BigQuery table.
+
+Runs a Storage job and waits for it to finish. BigQuery applies a new clustering only to data written after the
+change; rows already in the table keep their order until they are rewritten (for example by a full load).
+Storage rejects the change for other backends, aliases, tables in external buckets, unknown or repeated columns
+and more than 4 columns. Read the current clustering with `get_tables` (`table_ids`).
+
+
+**Input JSON Schema**:
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "table_id": {
+      "description": "The ID of the table, e.g. \"in.c-bucket.table\".",
+      "type": "string"
+    },
+    "clustering_fields": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Columns to cluster the table by, 1 to 4 existing column names in clustering order. `null` removes the clustering."
+    },
+    "project_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Target Keboola project id for this write. Required when the session is scoped to 2+ projects; optional (defaults to the single scoped project) otherwise."
+    }
+  },
+  "required": [
+    "table_id",
+    "clustering_fields"
   ],
   "type": "object"
 }

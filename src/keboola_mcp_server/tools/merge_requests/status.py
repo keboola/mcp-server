@@ -17,8 +17,10 @@ from keboola_mcp_server.tools.merge_requests.models import (
     DerivedState,
     DerivedStatus,
     MergeBlocker,
+    StorageChanges,
     Viewer,
 )
+from keboola_mcp_server.tools.merge_requests.storage_changes import removed_in_production_warning
 
 _DERIVED_STATE_BY_RAW: dict[str, DerivedState] = {
     'development': 'in_development',
@@ -188,6 +190,25 @@ class SessionContext:
 LastRefusal = Literal['conflicts', 'not_ready']
 
 
+MAX_REMOVED_IN_PRODUCTION_IN_NEXT_STEP = 3
+
+
+def removed_in_production_lead(storage_changes: StorageChanges | None) -> str:
+    """
+    The sentences a merge recommendation starts with when the branch pulled tables production has deleted since:
+    at most three, in the endpoint's order, then how many more (the full list is in `storage_changes.warnings`).
+    """
+    if storage_changes is None or not storage_changes.available:
+        return ''
+    removed = storage_changes.tables.get('removedInProduction', [])
+    sentences = [removed_in_production_warning(t) for t in removed[:MAX_REMOVED_IN_PRODUCTION_IN_NEXT_STEP]]
+    more = storage_changes.counts.get('removedInProduction', 0) - len(sentences)
+    if more > 0:
+        tables = 'table was' if more == 1 else 'tables were'
+        sentences.append(f'{more} more {tables} removed in production: see storage_changes.warnings.')
+    return ''.join(f'{sentence} ' for sentence in sentences)
+
+
 def build_next_step(
     *,
     state: str,
@@ -206,9 +227,13 @@ def build_next_step(
     merge_request_id: int | None = None,
     branch_url: str | None = None,
     project_url: str | None = None,
+    storage_changes: StorageChanges | None = None,
 ) -> str:
     """
-    The 15-row decision table (RFC "next_step — the deterministic guide"); the first matching row wins.
+    The decision table (RFC "next_step — the deterministic guide"), rows 0-15 plus 10a and 12a; the first matching
+    row wins. Rows 10a (`review_not_requested`) and 12a (`merge_in_progress`) read blockers that only the backend
+    serializes; they are never derived locally. A blocker that can be acted on now (conflicts, approvals, a review
+    to request) wins over waiting for another merge, and waiting wins over the "Ready" rows 13/14.
 
     Handoff rows (1, 5, 13) are written for Kai, where a chat is pinned to one branch and kbc-ui blocks the chat
     in a branch whose merge request is `in_review` / `approved`: from a production session they say "do it from
@@ -218,6 +243,10 @@ def build_next_step(
     branch = f"branch '{branch_from_name}'" if branch_from_name else "the merge request's source branch"
     link = f' ({branch_url})' if branch_url else ''
     mr_arg = f'merge_request_id={merge_request_id}' if merge_request_id is not None else 'the merge request id'
+
+    def merge(text: str) -> str:
+        """A row that recommends merge_merge_request: tables removed in production are warned about first."""
+        return removed_in_production_lead(storage_changes) + text
 
     def ui_read_only_note() -> str:
         """Item K1: a reviewed/approved MR makes its branch read-only in kbc-ui, which switches Kai off there."""
@@ -287,15 +316,49 @@ def build_next_step(
             return f'You already approved; wait for the other reviewers ({names}).'
         if viewer.is_creator is True:  # 8
             return f'Waiting for approval from {names}; you cannot approve your own merge request.'
-        if session.can_write:  # 9
+        # 9: only the review actions the backend allows this caller (allowedActions reflects the project role)
+        can_approve = session.can_write and 'approve' in allowed_actions
+        can_request_changes = session.can_write and 'request_changes' in allowed_actions
+        if can_approve and can_request_changes:
             return 'Approve it (approve_merge_request) or request changes (request_merge_request_changes).'
+        if can_approve:
+            return 'Approve it (approve_merge_request).'
+        if can_request_changes:
+            return (
+                "Waiting for a reviewer's approval; you cannot approve it, but you can request changes "
+                '(request_merge_request_changes).'
+            )
         return "Waiting for a reviewer's approval."  # 10
-    if last_refusal == 'not_ready':  # 11
+    if 'review_not_requested' in merge_blockers:  # 10a: the project requires approvals and none was requested
+        rejected = ''
+        if derived_state == 'rejected':
+            reason = f' ({rejection_reason})' if rejection_reason else ''
+            rejected = f'Changes were requested{reason}; address them on the branch first. '
+        lead = f'{rejected}This project requires approvals before a merge and no review has been requested yet'
+        can_request = session.can_write and 'request_review' in allowed_actions
+        if can_request and session.on_mr_branch:
+            return f'{lead}; request a review (request_merge_request_review).'
+        if can_request and session.on_production:
+            return f'{lead}; request a review from here with request_merge_request_review({mr_arg}).'
+        if can_request:  # from another development branch: hand off
+            return (
+                f'{lead}; request one from a chat on {branch}{link} or from a production chat with '
+                f'request_merge_request_review({mr_arg}). Tell the user, including the link.'
+            )
+        return f'{lead}; ask the author or a project admin to request a review.'
+    # A not_ready refusal while another merge request is being merged is that merge, not missing approvals:
+    # row 12a says to wait instead of requesting a review (which would make the branch read-only in kbc-ui).
+    if last_refusal == 'not_ready' and 'merge_in_progress' not in merge_blockers:  # 11
         backend = f' Backend: {refusal_message}' if refusal_message else ''
         if state == 'development':
+            if session.can_write and 'request_review' in allowed_actions:
+                return (
+                    'This project requires approvals before a merge; request a review (request_merge_request_review).'
+                    + backend
+                )
             return (
-                'This project requires approvals before a merge; request a review (request_merge_request_review).'
-                + backend
+                'This project requires approvals before a merge; ask the author or a project admin to request a '
+                'review.' + backend
             )
         return (
             'The merge was refused as not ready (a merge lock is held or another merge request is being processed); '
@@ -304,21 +367,38 @@ def build_next_step(
     if derived_state == 'rejected':  # 12
         reason = f' ({rejection_reason})' if rejection_reason else ''
         return f'Changes were requested{reason}; address them on the branch, then merge again.'
+    if 'merge_in_progress' in merge_blockers:  # 12a: another merge request of the project is being merged
+        lead = 'Another merge request of this project is being merged'
+        if not (session.can_write and 'merge' in allowed_actions):
+            return f'{lead}; this one can be merged after it finishes.'
+        if session.on_mr_branch:
+            return merge(
+                f'{lead}; wait until it finishes, then merge this one again with merge_merge_request.'
+                f'{ui_read_only_note()}'
+            )
+        if session.on_production:
+            return merge(
+                f'{lead}; wait until it finishes, then merge this one from here with merge_merge_request({mr_arg}).'
+            )
+        return merge(
+            f'{lead}; once it finishes, merge this one from a chat on {branch}{link} or from a production chat with '
+            f'merge_merge_request({mr_arg}). Tell the user, including the link.'
+        )
     if 'merge' in allowed_actions:
         if session.on_mr_branch:
             if session.can_write:  # 14
-                return (
+                return merge(
                     'Ready: merge it with merge_merge_request (irreversible; the source branch is deleted '
                     f'afterwards).{ui_read_only_note()}'
                 )
         elif session.on_production:  # 13, from production: merge by id
             if session.can_write:
-                return (
+                return merge(
                     f'Ready to merge; merge it from here with merge_merge_request({mr_arg}) (irreversible; {branch} '
                     'is deleted afterwards).'
                 )
         else:  # 13, from another branch: hand off
-            return (
+            return merge(
                 f'Ready to merge; tell the user to open a chat on {branch}{link} or in production and merge it there '
                 f'with merge_merge_request({mr_arg}). Include the link.'
             )
@@ -337,6 +417,7 @@ def build_status(
     refusal_message: str | None = None,
     branch_url: str | None = None,
     project_url: str | None = None,
+    storage_changes: StorageChanges | None = None,
 ) -> DerivedStatus:
     """Assembles the derived status of a raw MR payload plus the (optionally fetched) live conflicts."""
     state = mr.get('state') or 'development'
@@ -379,5 +460,7 @@ def build_status(
             merge_request_id=int(mr['id']) if mr.get('id') is not None else None,
             branch_url=branch_url,
             project_url=project_url,
+            storage_changes=storage_changes,
         ),
+        storage_changes=storage_changes,
     )

@@ -19,6 +19,7 @@ from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.query import QueryServiceClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.tools.storage_helpers import has_storage_branches
+from keboola_mcp_server.utils import next_poll_interval
 
 LOG = logging.getLogger(__name__)
 
@@ -35,6 +36,13 @@ GOVERNED_LOGIN_TYPE = 'governed'
 _RLS_SCOPE_MAX_TABLES = 100
 _RLS_SCOPE_MAX_CONCURRENCY = 5
 _RLS_TABLE_KEY_RE = re.compile(r'[A-Za-z0-9_.\-]+\.[A-Za-z0-9_\-]+')
+
+TABLES_HIDDEN_BY_POLICY_DESCRIPTION = (
+    'IDs of tables that exist but are hidden by security policies: the project enforces row-level security and no '
+    'security policy grants these tables to the current user, so the MCP server cannot describe or query them. Tell '
+    'the user that such a table exists and that a project administrator can grant access to it with a security '
+    'policy in Project settings > Data access. There is no other way to read it.'
+)
 
 
 class RlsScopeUnavailableError(ToolError):
@@ -166,17 +174,6 @@ class _Workspace(abc.ABC):
     _CANCELLATION_TIMEOUT = 30.0  # 30 seconds to wait for cancellation
     _SELECTED_ROWS_MSG = 'Returning {rows} of {total} selected rows.'
     _PAGE_SIZE = 1_000
-
-    @staticmethod
-    def _next_poll_interval(elapsed_seconds: float) -> float:
-        """Job-status polling interval for `execute_query`: fast at first, capped at 20s."""
-        if elapsed_seconds < 10:
-            return 1.0
-        if elapsed_seconds < 30:
-            return 2.0
-        if elapsed_seconds < 120:
-            return 5.0
-        return 20.0
 
     def __init__(self, workspace_id: int, client: KeboolaClient) -> None:
         self._workspace_id = workspace_id
@@ -364,7 +361,7 @@ class _Workspace(abc.ABC):
                 # it never overshoots the timeout, though the last status check before the
                 # deadline may still land up to one full interval (max 20s) early.
                 remaining = self._QUERY_TIMEOUT - elapsed_time
-                sleep_for = max(min(self._next_poll_interval(elapsed_time), remaining), 0.0)
+                sleep_for = max(min(next_poll_interval(elapsed_time), remaining), 0.0)
                 await asyncio.sleep(sleep_for)
                 elapsed_time = time.perf_counter() - ts_start
                 if elapsed_time > self._QUERY_TIMEOUT:
@@ -885,9 +882,16 @@ class WorkspaceManager:
                 info = _WspInfo.from_sapi_info(sapi_wsp_info)
                 if not (info.id and info.backend and info.schema and info.readonly):
                     continue
+                governed = await self._is_governed(info.backend)
                 # An old ordinary workspace that the MCP server created before the feature was switched on is skipped,
                 # so that a governed one is created instead.
-                if await self._is_governed(info.backend) and info.login_type != GOVERNED_LOGIN_TYPE:
+                if governed and info.login_type != GOVERNED_LOGIN_TYPE:
+                    continue
+                # A governed workspace left from the time the feature was on is skipped too: Query Service still
+                # enforces the policies in it. `governed` is also false on other backends, which is correct because
+                # only Snowflake and BigQuery have the governed login type. The workspace is not deleted, so that
+                # it is used again when the feature is switched back on.
+                if not governed and info.login_type == GOVERNED_LOGIN_TYPE:
                     continue
                 return info
 
@@ -942,7 +946,7 @@ class WorkspaceManager:
                 async_run=True,
                 read_only_storage_access=True,
             )
-        except Exception:
+        except Exception as e:
             try:
                 await provisioning_client.configuration_delete(component_id, config_id)
             except Exception as cleanup_err:
@@ -951,6 +955,19 @@ class WorkspaceManager:
                     f'after workspace creation failure: {cleanup_err}',
                     exc_info=True,
                 )
+            if (
+                isinstance(e, HTTPStatusError)
+                and e.response.status_code == 403
+                and not token_info.get('admin')
+                and not token_info.get('canManageBuckets')
+            ):
+                # A workspace without read-only access cannot read any Storage table, so there is no useful fallback.
+                raise InvalidArgumentError(
+                    'SQL tools are not available for this Storage API token: the MCP workspace reads the whole '
+                    'Storage, and a token without admin rights and without the "canManageBuckets" permission '
+                    'cannot create a workspace with read-only Storage access. Use an admin token or a token '
+                    'with the "canManageBuckets" permission.'
+                ) from e
             raise
 
         assert 'id' in resp, f'Expected job ID in response: {resp}'

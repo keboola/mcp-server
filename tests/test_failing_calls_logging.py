@@ -96,6 +96,22 @@ class TestFailingCallsThroughFastMcp:
         assert CANARY not in formatted_logs(caplog)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('secret_argument', ['password', 'ssh_key'])
+    async def test_argument_validation_failure_with_a_plain_named_secret_is_not_logged(
+        self, caplog, mcp_server: FastMCP, secret_argument: str
+    ):
+        caplog.set_level(logging.DEBUG)
+
+        async with Client(mcp_server) as client:
+            with pytest.raises(ToolError):
+                await client.call_tool(
+                    'change_data_app_git_repository', arguments={'target': 'external', secret_argument: CANARY}
+                )
+
+        assert any('change_data_app_git_repository' in r.getMessage() for r in caplog.records)
+        assert CANARY not in formatted_logs(caplog)
+
+    @pytest.mark.asyncio
     async def test_prettified_validation_error_showing_a_secret_is_not_logged(self, caplog, mcp_server: FastMCP):
         caplog.set_level(logging.DEBUG)
 

@@ -2,7 +2,8 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime
 from http import HTTPStatus
 from typing import Any, Literal, cast
@@ -11,7 +12,15 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict, KeboolaServiceClient, RawKeboolaClient
+from keboola_mcp_server.clients.base import (
+    RETRY_UNPROCESSED,
+    InvalidArgumentError,
+    JsonDict,
+    KeboolaServiceClient,
+    RawKeboolaClient,
+    UnknownOutcomeError,
+    unclear_outcome,
+)
 from keboola_mcp_server.clients.encryption import (
     REDACTED_SECRET_VALUE,
     EncryptionClient,
@@ -307,6 +316,23 @@ class CreateConfigurationAPIResponse(BaseModel):
     current_version: dict[str, Any] | None = Field(
         description='Metadata about the currently deployed version of the configuration.', alias='currentVersion'
     )
+
+
+_MR_TRANSITION_UNKNOWN_ADVICE = (
+    "the change may or may not have been applied. Read the merge request's current state with get_merge_requests "
+    'before repeating it.'
+)
+
+
+@asynccontextmanager
+async def _unknown_outcome(action: str, advice: str) -> AsyncIterator[None]:
+    """Turns an unclear answer to a sent write into an UnknownOutcomeError that tells the agent what to do next."""
+    try:
+        yield
+    except (httpx.HTTPStatusError, httpx.TransportError) as e:
+        if (reason := unclear_outcome(e)) is None:
+            raise
+        raise UnknownOutcomeError(f'The outcome of {action} is unknown ({reason}): {advice}') from e
 
 
 class AsyncStorageClient(KeboolaServiceClient):
@@ -629,11 +655,27 @@ class AsyncStorageClient(KeboolaServiceClient):
         :param skip_trash: If True, the configuration is deleted without moving to the trash.
             (Technically it means the API endpoint is called twice.)
         :raises httpx.HTTPStatusError: If the (component_id, configuration_id) is not found.
+        :raises UnknownOutcomeError: When a delete may or may not have been applied (502/503/504, lost response).
         """
         endpoint = f'branch/{self._branch_id}/components/{component_id}/configs/{configuration_id}'
-        await self.delete(endpoint=endpoint)
+        label = f'{component_id}/{configuration_id}'
+        # Repeated only when Connection provably did not process it (429, never sent): deleting a configuration that is
+        # already in the trash purges it, so repeating a delete whose response was lost would turn "move to the trash"
+        # into a permanent deletion.
+        async with _unknown_outcome(
+            f'deleting configuration {label}',
+            'the delete may or may not have been applied. Read the configuration\'s current state with get_configs '
+            'before repeating it: repeating a delete that already went through removes the configuration permanently '
+            'instead of moving it to the trash.',
+        ):
+            await self.delete(endpoint=endpoint, retry=RETRY_UNPROCESSED)
         if skip_trash:
-            await self.delete(endpoint=endpoint)
+            async with _unknown_outcome(
+                f'removing configuration {label} from the trash',
+                'it may or may not have been removed. Read the configuration\'s current state with get_configs before '
+                'repeating it.',
+            ):
+                await self.delete(endpoint=endpoint, retry=RETRY_UNPROCESSED)
 
     async def configuration_detail(self, component_id: str, configuration_id: str) -> JsonDict:
         """
@@ -905,6 +947,10 @@ class AsyncStorageClient(KeboolaServiceClient):
         """Returns the live list of conflicting configurations of a merge request (empty when mergeable)."""
         return cast(list[JsonDict], await self.get(endpoint=f'merge-request/{merge_request_id}/conflicts'))
 
+    async def branch_table_changes(self, branch_id: int | str) -> JsonDict:
+        """Storage Changes of a development branch: its tables compared with production, plus `tablesTrackedSince`."""
+        return cast(JsonDict, await self.get(endpoint=f'branch/{branch_id}/changes/tables'))
+
     async def merge_request_create(
         self,
         *,
@@ -940,27 +986,53 @@ class AsyncStorageClient(KeboolaServiceClient):
 
     async def merge_request_request_review(self, merge_request_id: int | str) -> JsonDict:
         """Sends the merge request for review (`development` -> `in_review`, or `approved` when 0 approvals are required)."""
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/request-review'))
+        # Repeated only when Connection provably did not process it (here and in the two transitions below): when the
+        # first attempt succeeds but its response is lost, a repeat is refused from the new state and the successful
+        # transition would be reported as refused.
+        async with _unknown_outcome(
+            f'requesting a review of merge request {merge_request_id}',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
+        ):
+            return cast(
+                JsonDict,
+                await self.put(endpoint=f'merge-request/{merge_request_id}/request-review', retry=RETRY_UNPROCESSED),
+            )
 
     async def merge_request_approve(self, merge_request_id: int | str) -> JsonDict:
         """Adds the caller's approval (valid only in `in_review`)."""
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/approve'))
+        async with _unknown_outcome(
+            f'approving merge request {merge_request_id}',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
+        ):
+            return cast(
+                JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/approve', retry=RETRY_UNPROCESSED)
+            )
 
     async def merge_request_request_changes(self, merge_request_id: int | str, reason: str | None = None) -> JsonDict:
         """Sends the merge request back to `development`; the optional reason lands in the activity log."""
         payload: JsonDict | None = {'reason': reason} if reason is not None else None
-        return cast(
-            JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/request-changes', data=payload)
-        )
+        async with _unknown_outcome(
+            f'requesting changes on merge request {merge_request_id}',
+            _MR_TRANSITION_UNKNOWN_ADVICE,
+        ):
+            return cast(
+                JsonDict,
+                await self.put(
+                    endpoint=f'merge-request/{merge_request_id}/request-changes', data=payload, retry=RETRY_UNPROCESSED
+                ),
+            )
 
     async def merge_request_merge(self, merge_request_id: int | str) -> JsonDict:
         """
         Starts the merge; returns the Storage job (`{id, ...}`) to await. On a 409 the raised
         `httpx.HTTPStatusError` carries the body with `code`, `error` and (for conflicts) `params.errors`.
         """
-        # No retry: the first attempt may start the (irreversible) merge job and then time out; a repeat would get a
-        # 409 "not ready" and the started merge would be misreported as refused.
-        return cast(JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/merge', retry=False))
+        # Repeated only when Connection provably did not process it: the first attempt may start the (irreversible)
+        # merge job and then time out; a repeat would get a 409 "not ready" and the started merge would be misreported
+        # as refused.
+        return cast(
+            JsonDict, await self.put(endpoint=f'merge-request/{merge_request_id}/merge', retry=RETRY_UNPROCESSED)
+        )
 
     # Branch-scoped endpoints of the conflict-resolution flow (the current session branch).
 
@@ -1128,21 +1200,31 @@ class AsyncStorageClient(KeboolaServiceClient):
         description: str | None = None,
         column_descriptions: Mapping[str, str] | None = None,
         is_description_system_managed: bool = False,
+        clustering_fields: Sequence[str] | None = None,
+        remove_clustering: bool = False,
         branch_id: str | None = None,
     ) -> JsonDict:
         """
-        Updates the native description of a table and/or its columns and waits for the Storage job to finish.
+        Updates the native description of a table and/or its columns and/or its clustering and waits for the Storage
+        job to finish.
 
         :param table_id: The id of the table
         :param description: The new table description; None leaves it unchanged.
         :param column_descriptions: Mapping of column names to their new descriptions.
         :param is_description_system_managed: Whether the table description is managed by the system. User edits
             keep it False so that Output Mapping never overwrites them.
+        :param clustering_fields: BigQuery only: 1 to 4 existing columns to cluster the table by, in clustering order.
+        :param remove_clustering: Sends `clustering: null`, which removes the clustering of the table.
         :param branch_id: Optional branch ID override (uses client's branch_id if not specified)
         :return: The finished Storage job as a dictionary; empty if the values already matched the stored ones.
         """
-        if description is None and not column_descriptions:
-            raise ValueError('At least one of the `description` or `column_descriptions` arguments must be provided.')
+        if clustering_fields is not None and remove_clustering:
+            raise ValueError('The `clustering_fields` and `remove_clustering` arguments cannot be used together.')
+        if description is None and not column_descriptions and clustering_fields is None and not remove_clustering:
+            raise ValueError(
+                'At least one of the `description`, `column_descriptions`, `clustering_fields` or `remove_clustering` '
+                'arguments must be provided.'
+            )
 
         payload: dict[str, Any] = {}
         if description is not None:
@@ -1150,6 +1232,10 @@ class AsyncStorageClient(KeboolaServiceClient):
             payload['isDescriptionSystemManaged'] = is_description_system_managed
         if column_descriptions:
             payload['columns'] = [{'name': name, 'description': desc} for name, desc in column_descriptions.items()]
+        if clustering_fields is not None:
+            payload['clustering'] = {'fields': list(clustering_fields)}
+        elif remove_clustering:
+            payload['clustering'] = None
 
         bid = branch_id or self._branch_id
         try:
@@ -1157,7 +1243,10 @@ class AsyncStorageClient(KeboolaServiceClient):
         except httpx.HTTPStatusError as e:
             # Storage answers a request whose values equal the stored ones with a validation error that shares its
             # code with other validation failures, so the stored values are compared before treating it as a no-op.
-            if await self._is_unchanged_rejection(e, table_id, bid, description, column_descriptions):
+            # A request with clustering always creates a job in Storage, so its validation error is never a no-op.
+            if 'clustering' not in payload and await self._is_unchanged_rejection(
+                e, table_id, bid, description, column_descriptions
+            ):
                 return {}
             raise
         return await self._wait_for_job(job)

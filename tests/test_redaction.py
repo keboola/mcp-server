@@ -8,6 +8,7 @@ from keboola_mcp_server.redaction import (
     DETAILS_OMITTED_SECRET,
     DETAILS_OMITTED_UNREADABLE,
     MAX_EXAMINED_LEN,
+    arguments_carry_secret,
     contains_secret,
     exception_text,
 )
@@ -87,6 +88,19 @@ def test_secret_is_detected(value):
 )
 def test_no_secret_is_detected(value):
     assert not contains_secret(value)
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'expected'),
+    [
+        ({'password': 'pw'}, True),
+        ({'ssh_key': 'key'}, True),
+        ({'secrets': {'A': 'b'}}, True),
+        ({'secrets': None, 'password': None, 'name': 'app'}, False),
+    ],
+)
+def test_arguments_carry_secret(arguments, expected):
+    assert arguments_carry_secret(arguments) is expected
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,16 @@
+{
+  "storage": {
+    "output": {
+      "tables": [
+        {
+          "source": "sales_daily",
+          "destination": "out.c-sales.sales_daily",
+          "time_partitioning": {
+            "type": "WEEK",
+            "field": "report_date"
+          }
+        }
+      ]
+    }
+  }
+}

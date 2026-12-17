@@ -48,6 +48,7 @@ from keboola_mcp_server.mcp import (
     _filter_toon_nulls,
     _is_unauthorized,
     install_project_id_log_field,
+    is_admin_own_token,
     is_strict_workspace_scope,
     process_concurrently,
     toon_serializer,
@@ -412,6 +413,40 @@ def test_unwrap_results_all_exceptions():
 
 
 class TestToolsFilteringMiddleware:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('scope', 'tool_name', 'tool_read_only', 'refused'),
+        [
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'update_config', False, True),
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'get_tables', True, False),
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'set_project_scope', False, False),
+            (SessionScope(project_ids=[11], read_only=False, confirmed=True), 'update_config', False, False),
+        ],
+        ids=['write_refused', 'read_allowed', 'bootstrap_allowed', 'writable_scope_allowed'],
+    )
+    async def test_read_only_scope_refuses_write_tools(self, scope, tool_name, tool_read_only, refused) -> None:
+        tool = MagicMock()
+        tool.name = tool_name
+        tool.annotations = MagicMock(read_only_hint=True) if tool_read_only else None
+        ctx = MagicMock()
+        ctx.session = SimpleNamespace(state={SCOPE_KEY: scope})
+        ctx.fastmcp.get_tool = AsyncMock(return_value=tool)
+        context = SimpleNamespace(message=SimpleNamespace(name=tool_name), fastmcp_context=ctx)
+        middleware = ToolsFilteringMiddleware()
+        # Past the scope check the middleware needs a project; stop there so only the scope gate is exercised.
+        middleware.get_token_info = AsyncMock(side_effect=RuntimeError('past the scope gate'))
+        call_next = AsyncMock()
+
+        if refused:
+            with pytest.raises(ToolError, match='scoped read-only'):
+                await middleware.on_call_tool(context, call_next)
+        elif tool_name == 'set_project_scope':
+            await middleware.on_call_tool(context, call_next)
+            call_next.assert_awaited_once()
+        else:
+            with pytest.raises(RuntimeError, match='past the scope gate'):
+                await middleware.on_call_tool(context, call_next)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ('bearer_token', 'listed_branch_id', 'branch_detail', 'expect_filtered'),
@@ -2628,9 +2663,13 @@ class TestDirectoryToolProfile:
         'create_project',
         'create_python_js_data_app_git_credential',
         'modify_python_js_data_app',
+        'change_data_app_git_repository',
+        'check_data_app_git_repository',
         'create_python_js_data_app_draft',
         'delete_python_js_data_app_draft',
         'get_data_app_preview_link',
+        # A new write tool goes into the directory only after its own review (DMD-3043).
+        'update_table_clustering',
     )
     # Generic executors by OpenAI's review: any component, configured with free-form parameters, and their discovery.
     EXCLUDED_GENERIC_CONFIG_TOOLS = (
@@ -2993,6 +3032,14 @@ class TestDirectoryToolProfile:
         assert storage_access_answer is (
             directory_profile and component_id == DATA_APP_COMPONENT_ID and runtime is not None
         )
+        secrets_answer = "To set a data app's secrets, use the `secrets` argument of " + (
+            '`modify_streamlit_data_app`.'
+            if directory_profile
+            else '`modify_python_js_data_app` / `modify_streamlit_data_app`.'
+        )
+        assert (secrets_answer in str(error.value)) is (
+            component_id == DATA_APP_COMPONENT_ID and not storage_access_answer
+        )
 
     @pytest.mark.parametrize('sql_dialect', ['', 'Snowflake', 'BigQuery'])
     def test_the_directory_instructions_name_only_directory_tools(self, sql_dialect: str) -> None:
@@ -3233,3 +3280,29 @@ def test_function_tool_keeps_whole_docstring(tool_cls: type) -> None:
     description = tool_cls.from_function(my_tool).description
 
     assert description == 'Does a thing.\n\nEXAMPLES:\n- do it'
+
+
+@pytest.mark.parametrize(
+    ('token_info', 'expected'),
+    [
+        ({'owner': {'id': 1}, 'admin': {'id': 10, 'role': 'admin'}}, True),
+        ({'owner': {'id': 1}, 'admin': {'id': 10, 'role': 'readOnly'}}, True),
+        # an integration, data app or Kai token names no user of the project
+        ({'owner': {'id': 1}}, False),
+        ({'owner': {'id': 1}, 'admin': {}}, False),
+        ({'owner': {'id': 1}, 'admin': None}, False),
+    ],
+)
+@pytest.mark.parametrize('published_by_middleware', [True, False])
+@pytest.mark.asyncio
+async def test_is_admin_own_token(
+    keboola_client: KeboolaClient, token_info: dict[str, Any], expected: bool, published_by_middleware: bool
+) -> None:
+    keboola_client.storage_client.verify_token = AsyncMock(return_value=token_info)
+    token = TOKEN_INFO_VAR.set(token_info if published_by_middleware else None)
+    try:
+        assert await is_admin_own_token(keboola_client) is expected
+    finally:
+        TOKEN_INFO_VAR.reset(token)
+
+    assert keboola_client.storage_client.verify_token.await_count == (0 if published_by_middleware else 1)

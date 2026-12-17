@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from keboola_mcp_server.clients.auth_bridge import (
+    READ_ONLY_CREDENTIAL_REFUSED,
     OAuthSessionExchanger,
     OAuthTokenExchangeError,
     StorageTokenExchangeError,
@@ -111,6 +112,28 @@ async def test_resolve_passes_through_client_errors(
     assert exc.value.status_code == int(status)
     assert not any(r.levelname == 'ERROR' for r in caplog.records)
     assert any(r.levelname == 'WARNING' and 'Auth-bridge token exchange failed' in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ('status', 'body', 'expected_code'),
+    [
+        (
+            HTTPStatus.FORBIDDEN,
+            {'code': READ_ONLY_CREDENTIAL_REFUSED},
+            READ_ONLY_CREDENTIAL_REFUSED,
+        ),
+        (HTTPStatus.FORBIDDEN, {'error': 'nope'}, None),
+        (HTTPStatus.FORBIDDEN, ['not', 'a', 'dict'], None),
+        (HTTPStatus.UNAUTHORIZED, {'code': READ_ONLY_CREDENTIAL_REFUSED}, None),
+    ],
+    ids=['forbidden_with_code', 'forbidden_without_code', 'forbidden_non_dict_body', 'code_only_read_on_403'],
+)
+@pytest.mark.asyncio
+async def test_resolve_carries_the_403_error_code(sa_token_file: Path, status, body, expected_code) -> None:
+    resolver = _resolver(sa_token_file, lambda rq: httpx.Response(status, json=body))
+    with pytest.raises(StorageTokenExchangeError) as exc:
+        await resolver.resolve(subject_token='kbc_pat_abc', project_id=1)
+    assert exc.value.code == expected_code
 
 
 @pytest.mark.parametrize('status', [HTTPStatus.INTERNAL_SERVER_ERROR, HTTPStatus.BAD_GATEWAY, HTTPStatus.NOT_FOUND])

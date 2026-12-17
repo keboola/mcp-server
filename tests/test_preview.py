@@ -1032,6 +1032,13 @@ class TestPreviewConfigDiff:
         [
             pytest.param({'authentication_type': 'default'}, 'updated-data-app', {}, None, id='default_auth'),
             pytest.param(
+                {'authentication_type': 'default', 'secrets': {'API_KEY': 'plain-value-xyz', 'FOO': None}},
+                'updated-data-app',
+                {},
+                None,
+                id='custom_secrets',
+            ),
+            pytest.param(
                 {
                     'authentication_type': 'oidc',
                     'oidc': {'client_id': 'my-client', 'issuer_url': 'https://login.example.com'},
@@ -1105,8 +1112,12 @@ class TestPreviewConfigDiff:
         async def mock_config_detail(**kwargs):
             return copy.deepcopy(original_config_data)
 
-        async def mock_encrypt(*args, **kwargs):
-            return args[0]
+        async def mock_encrypt(config, **kwargs):
+            secrets = config['parameters']['dataApp']['secrets']
+            for key in secrets:
+                if key.startswith('#'):
+                    secrets[key] = 'KBC::ProjectSecure::cipher'
+            return config
 
         mock_client.storage_client.configuration_detail = mocker.AsyncMock(side_effect=mock_config_detail)
         mock_client.storage_client.project_id = mocker.AsyncMock(return_value='test-project')
@@ -1196,6 +1207,16 @@ class TestPreviewConfigDiff:
         # Check original config
         assert result['originalConfig'] == mock_data_app.model_dump()
 
+        assert 'plain-value-xyz' not in response.text
+        expected_secrets = {'FOO': 'old', 'KEEP': 'x', 'BRANCH_ID': '456', 'WORKSPACE_ID': '123'}
+        if 'secrets' in auth_params:
+            expected_secrets = {
+                'KEEP': 'x',
+                'BRANCH_ID': '456',
+                'WORKSPACE_ID': '123',
+                '#API_KEY': 'KBC::ProjectSecure::cipher',
+            }
+
         # Check updated config
         updated_config_no_script = copy.deepcopy(result['updatedConfig'])
         set_nested_value(updated_config_no_script, 'configuration.parameters.script', [])
@@ -1208,12 +1229,7 @@ class TestPreviewConfigDiff:
                 'parameters': {
                     'dataApp': {
                         'slug': expected_slug,
-                        'secrets': {
-                            'FOO': 'old',
-                            'KEEP': 'x',
-                            'BRANCH_ID': '456',
-                            'WORKSPACE_ID': '123',
-                        },
+                        'secrets': expected_secrets,
                     },
                     'script': [],
                     'packages': ['httpx', 'pandas', 'streamlit'],

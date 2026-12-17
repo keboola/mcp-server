@@ -36,6 +36,7 @@ _RESOLVE_ENDPOINT = 'manage/internal/auth-bridge/resolve-storage-token'
 _EXCHANGE_OAUTH_ENDPOINT = 'manage/internal/auth-bridge/exchange-oauth-token'
 # Resolver statuses passed through to the client verbatim; anything else (incl. 5xx,
 # timeouts, network failures) is mapped to 502 Bad Gateway.
+READ_ONLY_CREDENTIAL_REFUSED = 'manage.authBridge.readOnlyCredentialRefused'
 _PASS_THROUGH_STATUSES = frozenset(
     {int(HTTPStatus.BAD_REQUEST), int(HTTPStatus.UNAUTHORIZED), int(HTTPStatus.FORBIDDEN)}
 )
@@ -61,11 +62,13 @@ class StorageTokenExchangeError(RuntimeError):
 
     :ivar status_code: The client-facing HTTP status (resolver 400/401/403 pass through;
         5xx/timeout/network map to 502).
+    :ivar code: The resolver's error code from the response body, when it sent one.
     """
 
-    def __init__(self, message: str, status_code: int) -> None:
+    def __init__(self, message: str, status_code: int, code: str | None = None) -> None:
         super().__init__(message, status_code)
         self.status_code = status_code
+        self.code = code
 
     def __str__(self) -> str:
         return self.args[0]
@@ -129,6 +132,16 @@ class StorageTokenResolver:
             await self._http.aclose()
             self._http = None
 
+    @staticmethod
+    def _error_code(response: httpx.Response) -> str | None:
+        """The resolver's error code, or None when the body is not the expected JSON."""
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        code = body.get('code') if isinstance(body, dict) else None
+        return code if isinstance(code, str) else None
+
     async def resolve(self, *, subject_token: str, project_id: int) -> str:
         """
         Exchanges ``subject_token`` for the legacy Storage token of ``project_id``.
@@ -169,6 +182,7 @@ class StorageTokenResolver:
             raise StorageTokenExchangeError(
                 f'Auth-bridge token exchange was rejected (resolver status {status}).',
                 status_code=mapped,
+                code=self._error_code(response) if status == HTTPStatus.FORBIDDEN else None,
             )
 
         body = cast(dict, response.json())

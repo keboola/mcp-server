@@ -72,6 +72,8 @@ class TestServer:
         assert sorted(tool.name for tool in tools) == [
             'add_config_row',
             'approve_merge_request',
+            'change_data_app_git_repository',
+            'check_data_app_git_repository',
             'create_conditional_flow',
             'create_config',
             'create_flow',
@@ -126,6 +128,7 @@ class TestServer:
             'update_merge_request',
             'update_project_description',
             'update_sql_transformation',
+            'update_table_clustering',
             'validate_semantic_query',
         ]
 
@@ -527,6 +530,7 @@ TOOL_ANNOTATIONS = [
     ('get_buckets', True, False, True, False, {STORAGE_TOOLS_TAG}),
     ('get_tables', True, False, True, False, {STORAGE_TOOLS_TAG}),
     ('update_descriptions', False, True, True, False, {STORAGE_TOOLS_TAG}),
+    ('update_table_clustering', False, True, True, False, {STORAGE_TOOLS_TAG}),
     ('get_shared_buckets', True, False, True, False, {STORAGE_TOOLS_TAG}),
     ('link_shared_bucket', False, False, False, False, {STORAGE_TOOLS_TAG}),
     # streams
@@ -574,6 +578,8 @@ TOOL_ANNOTATIONS = [
     # data apps
     ('modify_streamlit_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG, CONFIG_DIFF_PREVIEW_TAG}),
     ('modify_python_js_data_app', False, True, False, False, {DATA_APP_TOOLS_TAG}),
+    ('change_data_app_git_repository', False, True, True, True, {DATA_APP_TOOLS_TAG}),
+    ('check_data_app_git_repository', True, False, True, True, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_draft', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('create_python_js_data_app_git_credential', False, False, False, False, {DATA_APP_TOOLS_TAG}),
     ('delete_python_js_data_app_draft', False, True, False, False, {DATA_APP_TOOLS_TAG}),
@@ -584,6 +590,7 @@ TOOL_ANNOTATIONS = [
 
 # The tools a `readonly` token role sees (filtered by readOnlyHint); changing this set changes that role's access.
 READ_ONLY_TOOLS = {
+    'check_data_app_git_repository',
     'docs_query',
     'find_component_id',
     'get_accessible_projects',
