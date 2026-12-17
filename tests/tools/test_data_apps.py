@@ -2193,6 +2193,15 @@ async def test_modify_python_js_data_app_create_prod_derives_or_honors_slug(
     assert serialized['parameters']['dataApp']['slug'] == expected_slug
 
 
+_CUSTOM_CALLBACK = 'https://apps.example.com/_proxy/callback'
+_HUB_CALLBACK = 'https://my-app-app-1.hub.test.keboola.com/_proxy/callback'
+_NEW_HUB_CALLBACK = 'https://new-slug-app-1.hub.test.keboola.com/_proxy/callback'
+
+
+def _slug_config(slug: str, **block: Any) -> dict:
+    return {'parameters': {'dataApp': {'slug': slug, **block}}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
@@ -2204,20 +2213,21 @@ async def test_modify_python_js_data_app_create_prod_derives_or_honors_slug(
         'stored_oidc',
         'kwargs',
         'expected_slug',
+        'custom_callbacks',
     ),
     [
         # Never deployed, generic slug from the UI → the slug follows the new name.
-        ('New App', 'new-app', False, 'notDeployed', None, None, {'name': 'Sales Dashboard'}, 'sales-dashboard'),
+        ('New App', 'new-app', False, 'notDeployed', None, None, {'name': 'Sales Dashboard'}, 'sales-dashboard', None),
         # Never deployed and already renamed once → it keeps following.
-        ('Sales Dashboard', 'sales-dashboard', False, 'notDeployed', None, None, {'name': 'Revenue'}, 'revenue'),
+        ('Sales Dashboard', 'sales-dashboard', False, 'notDeployed', None, None, {'name': 'Revenue'}, 'revenue', None),
         # A UI-derived slug that kept repeated hyphens still counts as following the name.
-        ('Sales & Ops', 'sales---ops', False, 'notDeployed', None, None, {'name': 'Ops Board'}, 'ops-board'),
+        ('Sales & Ops', 'sales---ops', False, 'notDeployed', None, None, {'name': 'Ops Board'}, 'ops-board', None),
         # First deploy in progress → the URL is being served, the slug stays.
-        ('New App', 'new-app', False, 'starting', 'dep-1', None, {'name': 'Sales'}, 'new-app'),
+        ('New App', 'new-app', False, 'starting', 'dep-1', None, {'name': 'Sales'}, 'new-app', None),
         # Deployed before → a rename keeps the slug.
-        ('New App', 'new-app', False, 'suspended', 'dep-1', None, {'name': 'Sales'}, 'new-app'),
+        ('New App', 'new-app', False, 'suspended', 'dep-1', None, {'name': 'Sales'}, 'new-app', None),
         # A custom slug that never followed the name → a rename keeps it.
-        ('Sales Dashboard', 'sales', False, 'notDeployed', None, None, {'name': 'Revenue'}, 'sales'),
+        ('Sales Dashboard', 'sales', False, 'notDeployed', None, None, {'name': 'Revenue'}, 'sales', None),
         # Drafts never change their slug on rename.
         (
             'New App',
@@ -2228,13 +2238,14 @@ async def test_modify_python_js_data_app_create_prod_derives_or_honors_slug(
             None,
             {'name': 'Sales'},
             'new-app-draft-a1b2c3',
+            None,
         ),
         # Same name → nothing to follow.
-        ('New App', 'new-app', False, 'notDeployed', None, None, {'name': 'New App'}, 'new-app'),
+        ('New App', 'new-app', False, 'notDeployed', None, None, {'name': 'New App'}, 'new-app', None),
         # An explicit slug on a deployed prod app is written.
-        ('Sales', 'sales', False, 'running', 'dep-1', None, {'name': 'Sales', 'slug': 'kpis'}, 'kpis'),
+        ('Sales', 'sales', False, 'running', 'dep-1', None, {'name': 'Sales', 'slug': 'kpis'}, 'kpis', None),
         # The callback URL contains the slug, so a rename keeps it on an OIDC app...
-        ('New App', 'new-app', False, 'notDeployed', None, _OIDC_WITH_SECRET, {'name': 'Sales'}, 'new-app'),
+        ('New App', 'new-app', False, 'notDeployed', None, _OIDC_WITH_SECRET, {'name': 'Sales'}, 'new-app', None),
         # ...and on an app that is switched to OIDC by this update...
         (
             'New App',
@@ -2249,6 +2260,7 @@ async def test_modify_python_js_data_app_create_prod_derives_or_honors_slug(
                 'oidc': OidcAuthConfig(client_id='c', issuer_url='https://i'),
             },
             'new-app',
+            None,
         ),
         # ...but not on an app that is switched away from OIDC.
         (
@@ -2260,12 +2272,35 @@ async def test_modify_python_js_data_app_create_prod_derives_or_honors_slug(
             _OIDC_WITH_SECRET,
             {'name': 'Sales', 'authentication_type': 'basic-auth'},
             'sales',
+            None,
         ),
         # An explicit slug still moves an OIDC app.
-        ('Sales', 'sales', False, 'running', 'dep-1', _OIDC_WITH_SECRET, {'name': 'Sales', 'slug': 'kpis'}, 'kpis'),
+        (
+            'Sales',
+            'sales',
+            False,
+            'running',
+            'dep-1',
+            _OIDC_WITH_SECRET,
+            {'name': 'Sales', 'slug': 'kpis'},
+            'kpis',
+            None,
+        ),
         # A retry after the secret page: the first round already wrote the explicit slug, yet the
         # IdP warning must still reach the agent.
-        ('Sales', 'kpis', False, 'running', 'dep-1', _OIDC_NO_SECRET, {'name': 'Sales', 'slug': 'kpis'}, 'kpis'),
+        ('Sales', 'kpis', False, 'running', 'dep-1', _OIDC_NO_SECRET, {'name': 'Sales', 'slug': 'kpis'}, 'kpis', None),
+        # An OIDC app with a custom domain: the hint lists the custom callback and the .hub one of the NEW slug.
+        (
+            'Sales',
+            'sales',
+            False,
+            'running',
+            'dep-1',
+            _OIDC_WITH_SECRET,
+            {'name': 'Sales', 'slug': 'new-slug'},
+            'new-slug',
+            [_CUSTOM_CALLBACK],
+        ),
     ],
 )
 async def test_modify_python_js_data_app_update_slug(
@@ -2279,12 +2314,16 @@ async def test_modify_python_js_data_app_update_slug(
     stored_oidc: dict | None,
     kwargs: dict,
     expected_slug: str,
+    custom_callbacks: list[str] | None,
 ) -> None:
     """Update path: a rename moves a name-following slug until first deploy; then only an explicit slug.
 
     An OIDC app keeps its slug on a rename, because the callback URL registered at the IdP contains it.
     """
     keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.data_science_client.get_custom_domain_callbacks = mocker.AsyncMock(
+        return_value=CustomDomainCallbacks(urls=custom_callbacks or [])
+    )
     data_app_block: dict = {'slug': stored_slug}
     if is_draft:
         data_app_block |= {'isDraft': True, 'parentConfigurationId': 'cfg-prod'}
@@ -2326,9 +2365,11 @@ async def test_modify_python_js_data_app_update_slug(
         assert expected_phrase in result.change_summary
     callback_url = f'https://{expected_slug}-app-1.hub.test.keboola.com/_proxy/callback'
     assert result.oidc_callback_url == (None if is_draft else callback_url)
+    assert result.oidc_callback_urls == (None if is_draft else [*(custom_callbacks or []), callback_url])
     assert (callback_url in (result.change_summary or '')) is register_at_idp
     if register_at_idp:
         assert 'at the identity provider before you redeploy' in result.change_summary
+        assert f'({", ".join([*(custom_callbacks or []), callback_url])})' in result.change_summary
 
 
 @pytest.mark.asyncio
@@ -2896,6 +2937,8 @@ async def test_modify_streamlit_data_app_update_oidc_output(
     written = streamlit_client.storage_client.configuration_update.await_args.kwargs['configuration']
     # The rename keeps the slug: the callback URL registered at the IdP contains it.
     assert written['parameters']['dataApp']['slug'] == 'my-app'
+    # Streamlit apps cannot have custom domains: no lookup, `.hub` callback only.
+    streamlit_client.data_science_client.get_custom_domain_callbacks.assert_not_awaited()
     _assert_oidc_output(
         result,
         written,
@@ -3012,9 +3055,6 @@ def _git_update_setup(mocker, mcp_context_client: Context, workspace_manager, ex
     keboola_client.data_science_client = mocker.AsyncMock()
     keboola_client.data_science_client.get_custom_domain_callbacks = mocker.AsyncMock(
         return_value=CustomDomainCallbacks()
-    )
-    keboola_client.data_science_client.get_app_git_repo = mocker.AsyncMock(
-        return_value=AppGitRepoResponse(ssh_url=None, https_url=None, is_managed_git_repo=False)
     )
     keboola_client.encryption_client = mocker.AsyncMock()
     mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_update_metadata', mocker.AsyncMock())
@@ -7718,21 +7758,12 @@ async def test_modify_python_js_data_app_secrets_never_leak(
     assert CANARY not in formatted_logs(caplog)
 
 
-_CUSTOM_CALLBACK = 'https://apps.example.com/_proxy/callback'
-_HUB_CALLBACK = 'https://my-app-app-1.hub.test.keboola.com/_proxy/callback'
-_NEW_HUB_CALLBACK = 'https://new-slug-app-1.hub.test.keboola.com/_proxy/callback'
-
-
-def _slug_config(slug: str, **block: Any) -> dict:
-    return {'parameters': {'dataApp': {'slug': slug, **block}}}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('slug', 'domains', 'api_error', 'expected_url', 'expected_urls'),
+    ('slug', 'domains', 'api_error', 'expected_url', 'expected_urls', 'block', 'lookup', 'expected_calls'),
     [
         # no custom domains
-        ('my-app', CustomDomainCallbacks(), None, _HUB_CALLBACK, [_HUB_CALLBACK]),
+        ('my-app', CustomDomainCallbacks(), None, _HUB_CALLBACK, [_HUB_CALLBACK], {}, True, 1),
         # custom domain is primary: it wins; .hub is listed after it
         (
             'my-app',
@@ -7740,6 +7771,9 @@ def _slug_config(slug: str, **block: Any) -> dict:
             None,
             _CUSTOM_CALLBACK,
             [_CUSTOM_CALLBACK, _HUB_CALLBACK],
+            {},
+            True,
+            1,
         ),
         # pending domain while .hub is primary: the single URL stays .hub, both are listed
         (
@@ -7748,6 +7782,9 @@ def _slug_config(slug: str, **block: Any) -> dict:
             None,
             _HUB_CALLBACK,
             [_CUSTOM_CALLBACK, _HUB_CALLBACK],
+            {},
+            True,
+            1,
         ),
         # the .hub callback follows the configuration's slug, not the API's
         (
@@ -7756,8 +7793,11 @@ def _slug_config(slug: str, **block: Any) -> dict:
             None,
             _CUSTOM_CALLBACK,
             [_CUSTOM_CALLBACK, _NEW_HUB_CALLBACK],
+            {},
+            True,
+            1,
         ),
-        ('new-slug', CustomDomainCallbacks(), None, _NEW_HUB_CALLBACK, [_NEW_HUB_CALLBACK]),
+        ('new-slug', CustomDomainCallbacks(), None, _NEW_HUB_CALLBACK, [_NEW_HUB_CALLBACK], {}, True, 1),
         # every failure leaves only the formula
         (
             'my-app',
@@ -7765,6 +7805,9 @@ def _slug_config(slug: str, **block: Any) -> dict:
             httpx.HTTPStatusError('404', request=MagicMock(), response=MagicMock(status_code=404)),
             _HUB_CALLBACK,
             [_HUB_CALLBACK],
+            {},
+            True,
+            1,
         ),
         (
             'my-app',
@@ -7772,82 +7815,46 @@ def _slug_config(slug: str, **block: Any) -> dict:
             httpx.HTTPStatusError('503', request=MagicMock(), response=MagicMock(status_code=503)),
             _HUB_CALLBACK,
             [_HUB_CALLBACK],
+            {},
+            True,
+            1,
         ),
-        ('my-app', None, httpx.ReadTimeout('slow'), _HUB_CALLBACK, [_HUB_CALLBACK]),
-        ('my-app', None, ValueError('bad json'), _HUB_CALLBACK, [_HUB_CALLBACK]),
+        ('my-app', None, httpx.ReadTimeout('slow'), _HUB_CALLBACK, [_HUB_CALLBACK], {}, True, 1),
+        ('my-app', None, ValueError('bad json'), _HUB_CALLBACK, [_HUB_CALLBACK], {}, True, 1),
+        # no lookup: the app is new, or cannot have custom domains
+        ('my-app', None, None, _HUB_CALLBACK, [_HUB_CALLBACK], {}, False, 0),
+        # a draft has no OIDC callbacks and makes no call
+        ('my-app', None, None, None, None, {'isDraft': True}, True, 0),
     ],
 )
 async def test_oidc_callbacks(
-    keboola_client: KeboolaClient, mocker, slug, domains, api_error, expected_url, expected_urls
+    keboola_client: KeboolaClient,
+    mocker,
+    caplog,
+    slug,
+    domains,
+    api_error,
+    expected_url,
+    expected_urls,
+    block,
+    lookup,
+    expected_calls,
 ) -> None:
-    keboola_client.data_science_client.get_custom_domain_callbacks = mocker.AsyncMock(
-        return_value=domains, side_effect=api_error
-    )
+    caplog.set_level(logging.DEBUG)
+    lookup_mock = mocker.AsyncMock(return_value=domains, side_effect=api_error)
+    keboola_client.data_science_client.get_custom_domain_callbacks = lookup_mock
 
-    result = await _oidc_callbacks(keboola_client, 'app-1', _slug_config(slug))
+    result = await _oidc_callbacks(keboola_client, 'app-1', _slug_config(slug, **block), lookup=lookup)
 
     assert result.url == expected_url
     assert result.urls == expected_urls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('configuration', 'lookup', 'expected_calls'),
-    [
-        (_slug_config('my-app', isDraft=True), True, 0),
-        (_slug_config('my-app'), False, 0),
-        (_slug_config('my-app'), True, 1),
-    ],
-)
-async def test_oidc_callbacks_api_calls(
-    keboola_client: KeboolaClient, mocker, configuration, lookup, expected_calls
-) -> None:
-
-    result = await _oidc_callbacks(keboola_client, 'app-1', configuration, lookup=lookup)
-
-    assert keboola_client.data_science_client.get_custom_domain_callbacks.await_count == expected_calls
-    if configuration is not None and 'isDraft' in configuration['parameters']['dataApp']:
-        assert (result.url, result.urls) == (None, None)
+    assert lookup_mock.await_count == expected_calls
+    records = [r for r in caplog.records if 'Custom-domain callback URLs' in r.getMessage()]
+    if api_error is None:
+        assert records == []
     else:
-        assert result.urls == [_HUB_CALLBACK]
-
-
-@pytest.mark.asyncio
-async def test_modify_python_js_data_app_slug_change_lists_every_callback(mocker, mcp_context_client: Context) -> None:
-    """An OIDC app with a custom domain: the hint lists the custom callback and the .hub one of the NEW slug."""
-    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
-    keboola_client.data_science_client.get_custom_domain_callbacks = mocker.AsyncMock(
-        return_value=CustomDomainCallbacks(primary_url=None, urls=[_CUSTOM_CALLBACK])
-    )
-    existing = DataApp(
-        name='Sales',
-        component_id=DATA_APP_COMPONENT_ID,
-        configuration_id='cfg-1',
-        data_app_id='app-1',
-        project_id='proj-1',
-        branch_id='branch-1',
-        config_version='2',
-        type='python-js',
-        configuration={
-            'parameters': {'autoSuspendAfterSeconds': 900, 'dataApp': {'slug': 'sales'}},
-            'authorization': _stored(_OIDC_WITH_SECRET),
-        },
-        state='running',
-        desired_deployment_id='dep-1',
-    )
-    mocker.patch(
-        'keboola_mcp_server.tools.data_apps._fetch_data_app',
-        mocker.AsyncMock(side_effect=[existing, existing.model_copy(update={'config_version': '3'})]),
-    )
-    keboola_client.storage_client.configuration_update = mocker.AsyncMock(return_value={})
-    mocker.patch('keboola_mcp_server.tools.data_apps.set_cfg_update_metadata', mocker.AsyncMock())
-    mocker.patch('keboola_mcp_server.tools.data_apps.apply_configuration_folder', mocker.AsyncMock(return_value=None))
-
-    result = await modify_python_js_data_app(
-        ctx=mcp_context_client, description='', configuration_id='cfg-1', name='Sales', slug='new-slug'
-    )
-
-    new_hub = 'https://new-slug-app-1.hub.test.keboola.com/_proxy/callback'
-    assert result.oidc_callback_url == new_hub
-    assert result.oidc_callback_urls == [_CUSTOM_CALLBACK, new_hub]
-    assert f'({_CUSTOM_CALLBACK}, {new_hub})' in result.change_summary
+        # the expected 404 is quiet; anything else is logged with its traceback
+        not_found = isinstance(api_error, httpx.HTTPStatusError) and api_error.response.status_code == 404
+        assert [(r.levelno, bool(r.exc_info)) for r in records] == [
+            (logging.DEBUG, False) if not_found else (logging.WARNING, True)
+        ]

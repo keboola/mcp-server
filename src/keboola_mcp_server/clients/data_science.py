@@ -689,7 +689,9 @@ class DataScienceClient(KeboolaServiceClient):
 
     async def get_custom_domain_callbacks(self, data_app_id: str) -> 'CustomDomainCallbacks':
         """
-        Get the OAuth/OIDC callback URLs of the custom domains of a data app (best effort, no retries).
+        Get the OAuth/OIDC callback URLs of the custom domains of a data app (best effort).
+
+        A request that was sent is never retried; only the connect is, by the transport.
 
         :param data_app_id: The ID of the data app
         :return: The callbacks; empty while custom domains are off for the stack.

@@ -1268,7 +1268,7 @@ async def modify_streamlit_data_app(
                 deprecation_hint = new_deprecation_notice
             if _oidc_setup_required(written_authorization):
                 offer_url(_OIDC_SECRET_PAGE_MESSAGE, config_link)
-            callbacks = await _oidc_callbacks(client, data_app_pre.data_app_id, updated_config)
+            callbacks = await _oidc_callbacks(client, data_app_pre.data_app_id, updated_config, lookup=False)
             return ModifiedDataAppOutput(
                 response=response,
                 change_summary='\n'.join(
@@ -4372,7 +4372,8 @@ async def _oidc_callbacks(
     - The `.hub` callback always comes from the configuration's slug: the API's one follows the pinned
       config version, which is behind right after a slug change.
     - The custom domains are best effort: any failure leaves the `.hub` callback alone.
-    - `lookup=False` skips the API call, for an app that has just been created and so has no domain.
+    - `lookup=False` skips the API call: for an app that has just been created and so has no domain, and for a
+      Streamlit app, which cannot have custom domains.
     """
     slug = _config_slug(configuration)
     if not slug or _is_draft_config(configuration):
@@ -4387,6 +4388,7 @@ async def _oidc_callbacks(
             LOG.log(
                 logging.DEBUG if not_found else logging.WARNING,
                 f'Custom-domain callback URLs of data app {data_app_id} are unavailable: {e!r}',
+                exc_info=not not_found,
             )
     return _OidcCallbacks(custom.primary_url or hub, [*custom.urls, hub])
 

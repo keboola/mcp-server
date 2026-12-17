@@ -61,7 +61,6 @@ def keboola_client(mocker) -> KeboolaClient:
     client.jobs_queue_client.api_client = mocker.AsyncMock(RawKeboolaClient)
     client.ai_service_client.api_client = mocker.AsyncMock(RawKeboolaClient)
 
-    # No custom domains unless a test sets some.
     client.data_science_client.get_custom_domain_callbacks = mocker.AsyncMock(return_value=CustomDomainCallbacks())
 
     return client
