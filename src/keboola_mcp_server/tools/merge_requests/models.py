@@ -39,6 +39,7 @@ ReviewerStatus = str  # 'approved' | 'rejected' | 'pending'
 TakeMode = Literal['ours', 'theirs', 'delete']
 ChangedBy = Literal['ours', 'theirs', 'both']
 MergeRefusal = Literal['conflicts', 'not_ready']
+StorageChangeWarningCode = Literal['TABLE_REMOVED_IN_PRODUCTION', 'TABLE_DELETED_IN_BRANCH', 'BRANCH_NOT_TRACKED']
 ResolutionMode = Literal['ours', 'theirs', 'delete', 'custom']
 
 
@@ -103,6 +104,45 @@ class ConflictRef(BaseModel):
         return f'{self.component_id}/{self.configuration_id}'
 
 
+class StorageChangeWarning(BaseModel):
+    code: StorageChangeWarningCode = Field(
+        description="'TABLE_REMOVED_IN_PRODUCTION', 'TABLE_DELETED_IN_BRANCH' or 'BRANCH_NOT_TRACKED'."
+    )
+    table_id: str | None = Field(description='The table the warning is about; None for BRANCH_NOT_TRACKED.')
+    message: str = Field(description='The warning in one sentence; relay it to the user.')
+
+
+class StorageChanges(BaseModel):
+    """
+    The storage changes of the merge request's source branch (Storage Changes of the branch). Read-only guidance:
+    it never blocks the merge and does not change `mergeable`.
+    """
+
+    available: bool = Field(
+        description='False when the storage changes could not be read (an older stack, missing permission, network).'
+    )
+    unavailable_reason: str | None = Field(description='Why the storage changes are unavailable; None when available.')
+    tables_tracked_since: str | None = Field(
+        description=(
+            'Since when the branch records tables it pulled, created or deleted; None for a branch created before '
+            'that tracking, which reports no tables removed in the branch or in production.'
+        )
+    )
+    counts: dict[str, int] = Field(
+        description=(
+            "Number of tables per change type: 'new', 'modified', 'deleted' (removed in the branch), "
+            "'removedInProduction' (pulled from production and deleted there since); unknown types are kept."
+        )
+    )
+    tables: dict[str, list[str]] = Field(
+        description='Table ids per change type, at most 20 per type (`counts` has the full numbers).'
+    )
+    truncated: bool = Field(description='True when a table list was cut at 20 ids.')
+    warnings: list[StorageChangeWarning] = Field(
+        description='What a merge will not do or will not find, one per table within the cap; relay them to the user.'
+    )
+
+
 class DerivedStatus(BaseModel):
     """What the merge request is waiting on and what to do next. Server-first polyfill for DMD-1988."""
 
@@ -122,6 +162,13 @@ class DerivedStatus(BaseModel):
         description='The live list of conflicting configurations when fetched; None when not fetched.'
     )
     next_step: str = Field(description='The single recommended next action, in one sentence.')
+    storage_changes: StorageChanges | None = Field(
+        default=None,
+        description=(
+            "The storage changes of the merge request's source branch; None when not fetched (the merge request "
+            'is merged or canceled, or the tool did not read them).'
+        ),
+    )
 
 
 class ChangedConfig(BaseModel):

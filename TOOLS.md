@@ -4557,8 +4557,14 @@ session (production or branch).
 
 Without ids: summaries of all merge requests (title, state, who created it, reviewers, source branch).
 With ids: per merge request the status block (`derived_state`, `merge_blockers`, `mergeable`,
-`allowed_actions`, `viewer`, live `conflicts`, and `next_step` — the single recommended next action),
-the changed configurations and the review history. Follow `next_step` verbatim when guiding the user.
+`allowed_actions`, `viewer`, live `conflicts`, `storage_changes`, and `next_step` — the single recommended
+next action), the changed configurations and the review history. Follow `next_step` verbatim when guiding the
+user.
+
+`storage_changes` lists the source branch's tables compared with production (new, modified, deleted in the
+branch, removed in production) with `warnings` to relay before a merge: a table removed in production will not
+be found by the merged configurations, and a merge does not delete a table deleted in the branch. It never
+blocks the merge; `available: false` with `unavailable_reason` when it could not be read.
 
 Usage:
 - "Is there anything to merge?" → list (optionally with `state`), then get the candidates' detail and read
