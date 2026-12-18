@@ -36,8 +36,10 @@ ceiling, any change in Connection.
 - The value is stored in the new nullable column `oauth_sessions.kbc_refresh_expires_at` (migration `0008`), exposed as
   `OAuthSession.kbc_refresh_expires_at` and carried to the request on `ProxyAccessToken`.
 - `mcp.SessionExpiryNoticeMiddleware` (outermost tool middleware) appends the notice to `ToolResult.content`.
-- `oauth.ExpiredSessionMiddleware` rewrites only the description of an `invalid_token` 401 that answers a request with an
-  `Authorization` header. The cause (ended vs revoked vs unknown) is not distinguishable at that point, so the text covers all.
+- `oauth.ExpiredSessionMiddleware` rewrites only the description of the SDK's generic `invalid_token` 401
+  ("Authentication required") that answers a request with an `Authorization` header; a 401 with a specific description is
+  untouched. Status, error code and the other challenge parameters stay, and the body is replaced once, at the last chunk of
+  the original. The cause (ended vs revoked vs unknown) is not distinguishable at that point, so the text covers all.
 - The migration job must run before the new code, as for every earlier migration.
 
 ## Scope
