@@ -121,6 +121,10 @@ class Config:
     """What an OAuth token bound to another RFC 8707 resource than this server does: `log` (the default when unset)
     logs and counts the mismatch and lets the request through, `enforce` refuses it (`invalid_target` at `/authorize`
     and `/token`, 401 at `/mcp`). Deployment-level only."""
+    oauth_session_expiry_warning_days: str | None = None
+    """How many days (a non-negative integer) before the Keboola session behind an OAuth connector reaches its fixed
+    lifetime ceiling tool results start to carry a "reconnect the connector" notice. Unset means 7; 0 turns the notice
+    off. Deployment-level only."""
     stack_key: str | None = None
     """This stack's key in the global MCP router's stack table (e.g. `kbc-eu-central-1`, ChatGPT plugin). With `router_url` it
     turns on the flows the router sends here: their codes and tokens carry this key as a prefix, so the router knows

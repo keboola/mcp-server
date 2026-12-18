@@ -25,10 +25,11 @@ import time
 import urllib.parse
 import webbrowser
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import ClassVar, cast
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -47,6 +48,11 @@ _AUTHORIZE_PATH = 'admin/auth/pkce/authorize'
 _TOKEN_PATH = 'v1/auth/pkce/token'
 _REFRESH_PATH = 'v1/auth/token/refresh'
 _INTROSPECT_PATH = 'v1/auth/token/introspect'
+_SESSIONS_PATH = 'v1/auth/sessions'
+# The session list is newest sign-in first and every call to it is audited by Connection, so the
+# lookup of the caller's own session reads a few big pages at most.
+_SESSIONS_PAGE_LIMIT = 200
+_SESSIONS_MAX_PAGES = 5
 _PROVISION_PATH = 'manage/programmatic-projects'
 _EXCHANGE_PATH = 'v1/auth/pat/exchange'
 _SUDO_PATH = 'v1/auth/sudo'
@@ -134,6 +140,43 @@ def parse_token_response(body: dict, *, now: float | None = None) -> TokenSet:
         expires_at=now + float(expires_in or 0),
         session_id=cast('str | None', body.get('sessionId')),
     )
+
+
+async def fetch_refresh_expiry(
+    storage_api_url: str,
+    *,
+    access_token: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> datetime | None:
+    """When Connection stops accepting the refresh token of the session `access_token` belongs to.
+
+    Read from `GET /v1/auth/sessions` (`refreshTokenExpiresAt` of the entry flagged `isCurrent`); the
+    token refresh and introspection responses do not carry it. Connection fixes the value at sign-in
+    and refresh never moves it, so one lookup per session is enough.
+
+    :return: None when the current session is not on the first pages of the list.
+    """
+    after: str | None = None
+    async with httpx.AsyncClient(timeout=_AUTH_TIMEOUT, transport=transport) as client:
+        for _ in range(_SESSIONS_MAX_PAGES):
+            params = {'page[limit]': str(_SESSIONS_PAGE_LIMIT)}
+            if after is not None:
+                params['page[after]'] = after
+            response = await client.get(
+                f'{_base_url(storage_api_url)}/{_SESSIONS_PATH}',
+                params=params,
+                headers={'Authorization': f'Bearer {access_token}'},
+            )
+            response.raise_for_status()
+            body = cast(dict, response.json())
+            for item in body.get('data', []):
+                if item.get('isCurrent') and item.get('refreshTokenExpiresAt'):
+                    return datetime.fromisoformat(item['refreshTokenExpiresAt'])
+            next_link = (body.get('links') or {}).get('next')
+            after = parse_qs(urlparse(next_link).query).get('page[after]', [None])[0] if next_link else None
+            if after is None:
+                return None
+    return None
 
 
 @dataclass(frozen=True)

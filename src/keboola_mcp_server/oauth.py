@@ -46,6 +46,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from keboola_mcp_server.auth_login import (
     TokenSet,
     exchange_scoped_token,
+    fetch_refresh_expiry,
     introspect_token,
     parse_token_response,
     refresh_tokens,
@@ -797,6 +798,9 @@ class ProxyAccessToken(AccessToken):
     # so duplicating the longer-lived refresh token onto them would needlessly widen its exposure.
     kbc_access_token: str
     session_id: str | None = None
+    # When Connection stops accepting the session's refresh token; None while not yet known. Carried for the
+    # "reconnect soon" notice in `mcp.py`.
+    kbc_refresh_expires_at: datetime | None = None
 
     # The multi-project scope persisted on the oauth_sessions row (see SessionStore.update_scope),
     # carried here so mcp.py can rebuild a SessionScope without a second DB round-trip -- the row is
@@ -861,6 +865,74 @@ _GUARDED_OAUTH_PATHS = frozenset({'/authorize', '/register', '/token', '/revoke'
 # guarded too: their trailing-slash form gets the same Host-derived 307 as the OAuth routes.
 _GUARDED_OAUTH_PATH_PREFIX = '/.well-known/'
 _DEFAULT_PORTS = {'http': 80, 'https': 443}
+
+
+RECONNECT_MESSAGE = (
+    'The Keboola session behind this connector has ended: Keboola sessions have a fixed maximum lifetime, and one can '
+    'also be revoked. Reconnect the Keboola connector in your MCP client to sign in again.'
+)
+
+
+class ExpiredSessionMiddleware:
+    """Explains a 401 for a presented-but-rejected bearer token.
+
+    The SDK answers any rejected token with `invalid_token` / "Authentication required", which for a connector whose
+    Keboola session reached its lifetime ceiling reads like a transient glitch. The status and the `WWW-Authenticate`
+    challenge stay as they are, because that 401 is what makes an MCP client restart the OAuth flow; only the
+    description changes. A request without a token keeps the SDK's text: that is the normal first contact, not an
+    ended session.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http' or 'authorization' not in Headers(scope=scope):
+            await self._app(scope, receive, send)
+            return
+
+        held_start: dict | None = None
+
+        async def rewriting_send(message: dict) -> None:
+            nonlocal held_start
+            if message['type'] == 'http.response.start' and message['status'] == 401:
+                challenge = Headers(raw=message['headers']).get('www-authenticate', '')
+                if 'error="invalid_token"' in challenge:
+                    held_start = message
+                    return
+            if held_start is not None and message['type'] == 'http.response.body':
+                start, held_start = held_start, None
+                body = json.dumps({'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}).encode()
+                headers = [
+                    (name, value)
+                    for name, value in start['headers']
+                    if name.lower() not in (b'content-length', b'www-authenticate')
+                ]
+                headers.append((b'content-length', str(len(body)).encode()))
+                headers.append(
+                    (
+                        b'www-authenticate',
+                        f'Bearer error="invalid_token", error_description="{RECONNECT_MESSAGE}"'.encode()
+                        + self._challenge_tail(Headers(raw=start['headers']).get('www-authenticate', '')),
+                    )
+                )
+                await send({**start, 'headers': headers})
+                await send({'type': 'http.response.body', 'body': body})
+                return
+            await send(message)
+
+        await self._app(scope, receive, rewriting_send)
+
+    @staticmethod
+    def _challenge_tail(challenge: str) -> bytes:
+        """The parameters after `error_description` (e.g. `resource_metadata`), which clients use to find the OAuth
+        server and must survive the rewrite."""
+        marker = 'error_description="'
+        start = challenge.find(marker)
+        if start < 0:
+            return b''
+        end = challenge.find('"', start + len(marker))
+        return challenge[end + 1 :].encode() if end >= 0 else b''
 
 
 def _origin(url: str) -> tuple[str, str, int] | None:
@@ -1499,6 +1571,7 @@ class SimpleOAuthProvider(OAuthProvider):
             Middleware(UntrustedAuthorizeRedirectMiddleware, trusted_origins=self.trusted_redirect_origins),
             *([limit] if (limit := self.authorize_rate_limit_middleware()) else []),
             Middleware(DatabaseUnavailableMiddleware),
+            Middleware(ExpiredSessionMiddleware),
             *super().get_middleware(),
         ]
 
@@ -2063,10 +2136,29 @@ class SimpleOAuthProvider(OAuthProvider):
             f'[exchange_authorization_code] OAuth session created: session_id={session.id}, '
             f'client_id={_sanitize_client_id_for_log(client.client_id)}, resource={_sanitize_for_log(resource or "")!r}'
         )
+        await self._record_refresh_expiry(session.id, token_set.access_token)
         await self._auto_confirm_project_scope(session.id, token_set.access_token)
         if authorization_code.router:
             access_token, refresh_token = self._prefixed(access_token), self._prefixed(refresh_token)
         return self._oauth_token(access_token, refresh_token, authorization_code.scopes)
+
+    async def _record_refresh_expiry(self, session_id: str, access_token: str) -> datetime | None:
+        """Stores when Connection stops accepting the session's refresh token, for the notice that asks the user to
+        reconnect before that happens.
+
+        Best-effort: without the date the session simply carries no notice, so a failure here never fails the sign-in
+        or the request that triggered it.
+        """
+        try:
+            expires_at = await fetch_refresh_expiry(self._storage_api_url, access_token=access_token)
+            if expires_at is not None:
+                await self._session_store.set_kbc_refresh_expires_at(session_id, expires_at)
+        except (httpx.HTTPError, ValueError, DatabaseUnavailableError) as e:
+            LOG.warning(f'Could not record the refresh expiry of session {session_id}: {e}', exc_info=True)
+            return None
+        if expires_at is None:
+            LOG.warning(f'Connection did not list session {session_id} among the active sessions.')
+        return expires_at
 
     async def _auto_confirm_project_scope(self, session_id: str, subject_token: str) -> None:
         """The league consent screen (`/oauth/consent`) already makes the user pick "all projects"
@@ -2173,6 +2265,15 @@ class SimpleOAuthProvider(OAuthProvider):
                     LOG.info(
                         f'[load_access_token] Lazily refreshed near-expiry Keboola session: session_id={session.id}'
                     )
+                    if session.kbc_refresh_expires_at is None:
+                        # A session from before the date was recorded; the refresh is the once-an-hour moment to
+                        # look it up, so a failing lookup is retried at most that often.
+                        session = dataclasses.replace(
+                            session,
+                            kbc_refresh_expires_at=await self._record_refresh_expiry(
+                                session.id, token_set.access_token
+                            ),
+                        )
 
         proxy_token = ProxyAccessToken(
             token=token,
@@ -2182,6 +2283,7 @@ class SimpleOAuthProvider(OAuthProvider):
             resource=session.resource,
             kbc_access_token=session.kbc_access_token,
             session_id=session.id,
+            kbc_refresh_expires_at=session.kbc_refresh_expires_at,
             scope_project_ids=session.scope_project_ids,
             scope_read_only=session.scope_read_only,
             scope_confirmed=session.scope_confirmed,
@@ -2278,7 +2380,10 @@ class SimpleOAuthProvider(OAuthProvider):
                 kbc_access_expires_at=datetime.fromtimestamp(token_set.expires_at, tz=timezone.utc),
             )
         elif await self._session_store.get_by_refresh_token(self._unprefixed(refresh_token.token)) is None:
-            raise TokenError(error='invalid_grant', error_description='Failed to refresh token: status=401')
+            raise TokenError(
+                error='invalid_grant',
+                error_description=f'Failed to refresh token: status=401. {RECONNECT_MESSAGE}',
+            )
         # else: a concurrent request rotated the Keboola credentials first; they are fresh, so only the
         # opaque pair is renewed below.
         new_access_token, new_refresh_token = await self._session_store.rotate_opaque_tokens(refresh_token.session_id)
