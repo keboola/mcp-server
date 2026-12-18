@@ -13,6 +13,7 @@ import logging
 import textwrap
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Any, TypeVar, cast
 from unittest.mock import MagicMock
@@ -1508,6 +1509,53 @@ class DirectoryProfileMiddleware(fmw.Middleware):
                         f'{", ".join(values)}.'
                     )
         return await call_next(context)
+
+
+DEFAULT_SESSION_EXPIRY_WARNING_DAYS = 7
+SESSION_EXPIRY_NOTICE = (
+    'Notice: the Keboola session behind this connector ends on {date} (in {days} day(s)). Reconnect the Keboola '
+    'connector in your MCP client before then, otherwise scheduled or unattended runs will start failing.'
+)
+
+
+class SessionExpiryNoticeMiddleware(fmw.Middleware):
+    """Appends a "reconnect the connector" notice to a tool result when the Keboola session behind an OAuth session is
+    close to the fixed lifetime ceiling Connection puts on it.
+
+    The notice is one more text block; `structured_content` is left alone, because an output schema rejects a result
+    without it. An unattended run that nobody reads still gets it in the model's context.
+
+    :param warning_days: Length of the warning window; 0 disables the notice.
+    """
+
+    def __init__(self, warning_days: int) -> None:
+        if warning_days < 0:
+            raise ValueError(f'The session expiry warning window must not be negative, got {warning_days}.')
+        self._warning = timedelta(days=warning_days)
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        result = await call_next(context)
+        if not self._warning or (notice := self._notice()) is None:
+            return result
+        result.content = [*result.content, mt.TextContent(type='text', text=notice)]
+        return result
+
+    def _notice(self) -> str | None:
+        http_rq = get_http_request_or_none()
+        user = http_rq.scope.get('user') if http_rq is not None else None
+        token = user.access_token if isinstance(user, AuthenticatedUser) else None
+        if not isinstance(token, ProxyAccessToken) or token.kbc_refresh_expires_at is None:
+            return None
+        remaining = token.kbc_refresh_expires_at - datetime.now(timezone.utc)
+        if remaining > self._warning:
+            return None
+        return SESSION_EXPIRY_NOTICE.format(
+            date=token.kbc_refresh_expires_at.date().isoformat(), days=max(remaining.days, 0)
+        )
 
 
 class ToolsFilteringMiddleware(fmw.Middleware):

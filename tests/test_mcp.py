@@ -15,7 +15,7 @@ import pytest
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import MiddlewareContext
-from fastmcp.tools import Tool
+from fastmcp.tools import Tool, ToolResult
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
@@ -40,6 +40,7 @@ from keboola_mcp_server.mcp import (
     KeboolaMcpServer,
     PlainFunctionTool,
     ServerState,
+    SessionExpiryNoticeMiddleware,
     SessionStateMiddleware,
     ToolsFilteringMiddleware,
     ToonCompactFunctionTool,
@@ -1080,6 +1081,60 @@ class TestToolsFilteringMiddleware:
             call_next.assert_not_awaited()
         else:
             assert await ToolsFilteringMiddleware().on_call_tool(context, call_next) == 'result'
+
+
+class TestSessionExpiryNoticeMiddleware:
+    @staticmethod
+    def _oauth_request(refresh_expires_in: timedelta | None) -> SimpleNamespace:
+        token = ProxyAccessToken(
+            token='opaque',
+            client_id='claude.ai',
+            scopes=[],
+            expires_at=None,
+            kbc_access_token='kbc_at_x',
+            kbc_refresh_expires_at=(datetime.now(timezone.utc) + refresh_expires_in) if refresh_expires_in else None,
+        )
+        return SimpleNamespace(scope={'user': AuthenticatedUser(token)})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('warning_days', 'refresh_expires_in', 'has_oauth_user', 'notice'),
+        [
+            (7, timedelta(days=3, hours=1), True, True),
+            (7, timedelta(days=-1), True, True),
+            (7, timedelta(days=20), True, False),
+            (7, None, True, False),
+            (0, timedelta(days=1), True, False),
+            (7, timedelta(days=1), False, False),
+        ],
+        ids=['within_window', 'past_ceiling', 'outside_window', 'date_unknown', 'disabled', 'not_an_oauth_session'],
+    )
+    async def test_appends_a_notice_only_near_the_ceiling(
+        self,
+        warning_days: int,
+        refresh_expires_in: timedelta | None,
+        has_oauth_user: bool,
+        notice: bool,
+    ) -> None:
+        result = ToolResult(content='tool output', structured_content={'a': 1})
+        http_rq = self._oauth_request(refresh_expires_in) if has_oauth_user else SimpleNamespace(scope={})
+
+        with patch('keboola_mcp_server.mcp.get_http_request_or_none', return_value=http_rq):
+            out = await SessionExpiryNoticeMiddleware(warning_days).on_call_tool(
+                MagicMock(), AsyncMock(return_value=result)
+            )
+
+        assert out.structured_content == {'a': 1}
+        assert out.content[0].text == 'tool output'
+        if notice:
+            assert len(out.content) == 2
+            assert 'Reconnect the Keboola connector' in out.content[1].text
+        else:
+            assert len(out.content) == 1
+
+    def test_the_warning_window_must_not_be_negative(self) -> None:
+        with pytest.raises(ValueError, match='must not be negative'):
+            SessionExpiryNoticeMiddleware(-1)
 
 
 class TestServerStateStorageTokenResolver:

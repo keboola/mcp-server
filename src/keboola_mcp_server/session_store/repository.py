@@ -86,6 +86,9 @@ class OAuthSession:
     oauth_projectless: bool
     # The RFC 8707 resource the session's tokens were issued for; None when the client named none.
     resource: str | None = None
+    # When Connection stops accepting the session's refresh token, as reported by Connection
+    # (`refreshTokenExpiresAt`). None for a session created before this was recorded, until the next refresh fills it.
+    kbc_refresh_expires_at: datetime | None = None
 
 
 class LockedSession:
@@ -188,6 +191,11 @@ class SessionStore(Protocol):
         scoped_expires_at: datetime | None,
     ) -> None: ...
 
+    async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
+        """Records when Connection stops accepting the session's refresh token. The ceiling is fixed at sign-in
+        and refresh does not extend it, so this is written once per session."""
+        ...
+
     async def revoke(self, session_id: str) -> None: ...
 
     async def revoke_if_kbc_refresh_token(self, session_id: str, kbc_refresh_token: str) -> bool:
@@ -246,6 +254,7 @@ class PostgresSessionStore:
             scope_scoped_expires_at=row['scope_scoped_expires_at'],
             oauth_projectless=row['oauth_projectless'],
             resource=row['resource'],
+            kbc_refresh_expires_at=row['kbc_refresh_expires_at'],
         )
 
     @guard_db_errors
@@ -382,6 +391,15 @@ class PostgresSessionStore:
             confirmed,
             crypto.encrypt(scoped_token.encode('utf-8'), self._key) if scoped_token is not None else None,
             scoped_expires_at,
+        )
+
+    @guard_db_errors
+    async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            'UPDATE oauth_sessions SET kbc_refresh_expires_at = $2, updated_at = now() WHERE id = $1',
+            session_id,
+            expires_at,
         )
 
     @guard_db_errors
