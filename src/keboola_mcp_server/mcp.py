@@ -303,11 +303,18 @@ async def project_has_semantic_models(client: KeboolaClient) -> bool:
     Fails closed: if the metastore call raises (e.g. the project is not provisioned for the
     semantic layer, or the API returns a 5xx), we treat it as "no semantic models" so the tools
     stay hidden. This preserves the previous default-off behavior.
+
+    A 401 is the exception: it says the caller's token has expired, not that the project has no
+    models. Hiding the tools then would drop them from a client's tool list for the rest of its
+    session; keeping them lets the call itself fail with the session-expired message instead.
     """
     try:
         objects = await client.metastore_client.list_objects(SEMANTIC_MODEL_OBJECT_TYPE, limit=1)
         return bool(objects)
     except Exception as e:
+        if _is_unauthorized(e):
+            LOG.info(f'Cannot detect semantic models with an expired token, keeping the semantic tools: {e}')
+            return True
         LOG.debug(f'Failed to detect semantic models, assuming none are available: {e}')
         return False
 
