@@ -196,7 +196,7 @@ class TestConfig:
             'oauth_client_id=None, oauth_client_secret=None, '
             'oauth_server_url=None, oauth_scope=None, mcp_server_url=None, '
             "jwt_secret=None, postgres_dsn='****', session_encryption_key='****', "
-            'bearer_token=None, conversation_id=None, project_id=None, oauth_validate_rate_limit=None, oauth_dynamic_client_approval=None, oauth_dynamic_client_approval_daily_limit=None, oauth_validate_fleet_rate_limit=None, oauth_authorize_rate_limit_per_ip=None, oauth_trusted_proxy_hops=None, oauth_resource_binding=None, stack_key=None, router_url=None, allow_anonymous_provisioning=None)'
+            'bearer_token=None, conversation_id=None, project_id=None, oauth_validate_rate_limit=None, oauth_dynamic_client_approval=None, oauth_dynamic_client_approval_daily_limit=None, oauth_validate_fleet_rate_limit=None, oauth_authorize_rate_limit_per_ip=None, oauth_trusted_proxy_hops=None, oauth_resource_binding=None, oauth_session_expiry_warning_days=None, stack_key=None, router_url=None, allow_anonymous_provisioning=None)'
         )
 
     def test_workspace_id_must_be_numeric(self) -> None:
@@ -254,6 +254,7 @@ class TestReplaceByHeaders:
             {'X-Oauth-Validate-Fleet-Rate-Limit': '100000'},
             {'X-Oauth-Authorize-Rate-Limit-Per-Ip': '100000'},
             {'X-Oauth-Trusted-Proxy-Hops': '0'},
+            {'X-Oauth-Session-Expiry-Warning-Days': '0'},
         ],
         ids=[
             'jwt_secret_bare',
@@ -273,6 +274,7 @@ class TestReplaceByHeaders:
             'oauth_validate_fleet_rate_limit',
             'oauth_authorize_rate_limit_per_ip',
             'oauth_trusted_proxy_hops',
+            'oauth_session_expiry_warning_days',
         ],
     )
     def test_deployment_level_fields_are_unreachable(self, headers: Mapping[str, str]) -> None:
