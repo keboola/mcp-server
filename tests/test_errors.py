@@ -16,11 +16,17 @@ from fastmcp.server.context import FastMCPRequestContext
 from fastmcp.tools import FunctionTool
 from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams
 
-from keboola_mcp_server.clients.base import InvalidArgumentError
+from keboola_mcp_server.clients.base import InvalidArgumentError, RawKeboolaClient
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
-from keboola_mcp_server.errors import MAX_ARG_VALUE_LEN, NotFoundError, RedactedToolError, tool_errors
+from keboola_mcp_server.errors import (
+    MAX_ARG_VALUE_LEN,
+    SUDO_REQUIRED_MARKER,
+    NotFoundError,
+    RedactedToolError,
+    tool_errors,
+)
 from keboola_mcp_server.mcp import AggregateError, ServerState
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.tools.storage.tools import TableColumnInfo
@@ -351,6 +357,43 @@ class TestPydanticValidationErrors:
     async def foo(_ctx: Context):
         # raises PydanticValidationError for missing quoted_name field
         TableColumnInfo.model_validate({'name': 'bar', 'database_native_type': 'text', 'nullable': False})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('body', 'expected_code', 'terminal'),
+        [
+            ({'error': 'Step-up required.', 'code': 'auth.sudo.required'}, 'auth.sudo.required', False),
+            ({'error': 'Step-up impossible.', 'code': 'auth.sudo.notPossible'}, 'auth.sudo.notPossible', True),
+        ],
+    )
+    async def test_sudo_required_marker_reaches_the_client(
+        self, mocker, mcp_server: FastMCP, body: dict, expected_code: str, terminal: bool
+    ):
+        """The text an MCP client receives starts with the marker, whatever middleware sits between."""
+        mocker.patch(
+            'keboola_mcp_server.clients.base.KeboolaServiceClient.get',
+            return_value={'owner': {'id': '123'}},
+        )
+        mocker.patch.object(AsyncStorageClient, 'trigger_event', return_value={})
+        request = httpx.Request('POST', 'https://connection.keboola.com/v2/storage/tokens')
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            RawKeboolaClient._raise_for_status(httpx.Response(403, json=body, request=request))
+        mocker.patch.object(AsyncStorageClient, 'token_create', side_effect=raised.value)
+
+        async with Client(mcp_server) as client:
+            result = await client.call_tool(
+                'create_oauth_url',
+                arguments={'component_id': 'keboola.ex-gmail', 'config_id': 'cfg-1'},
+                raise_on_error=False,
+            )
+
+        assert result.is_error
+        text = result.content[0].text
+        assert text.startswith(f'{SUDO_REQUIRED_MARKER} ')
+        payload = json.loads(text.removeprefix(f'{SUDO_REQUIRED_MARKER} '))
+        assert set(payload) == {'code', 'message'}
+        assert payload['code'] == expected_code
+        assert ('Do not retry' in payload['message']) is terminal
 
     @pytest.mark.asyncio
     async def test_error_inside_tool_call(self, caplog, mocker, mcp_server: FastMCP):
