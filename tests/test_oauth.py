@@ -224,6 +224,46 @@ class TestDatabaseUnavailableMiddleware:
             assert response.json()['error_description'] == 'Authentication required'
             assert response.headers['www-authenticate'] == challenge
 
+    @pytest.mark.parametrize(
+        ('description', 'rewritten'),
+        [
+            ('Authentication required', True),
+            # a rejection that already says something specific is left alone
+            ('The token is bound to another resource', False),
+        ],
+        ids=['sdk_generic', 'specific_description'],
+    )
+    def test_expired_session_middleware_handles_a_multi_chunk_401_body(self, description: str, rewritten: bool) -> None:
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import StreamingResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        challenge = f'Bearer error="invalid_token", error_description="{description}"'
+        original = json.dumps({'error': 'invalid_token', 'error_description': description})
+
+        async def endpoint(request):
+            async def chunks():
+                for i in range(0, len(original), 10):
+                    yield original[i : i + 10].encode()
+
+            return StreamingResponse(
+                chunks(), status_code=401, media_type='application/json', headers={'WWW-Authenticate': challenge}
+            )
+
+        app = Starlette(routes=[Route('/mcp', endpoint)], middleware=[Middleware(ExpiredSessionMiddleware)])
+        response = TestClient(app).get('/mcp', headers={'Authorization': 'Bearer dead-token'})
+
+        assert response.status_code == 401
+        if rewritten:
+            # one replacement body, exactly as long as its content-length says: no original chunk follows it
+            assert response.json() == {'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}
+            assert int(response.headers['content-length']) == len(response.content)
+        else:
+            assert response.content.decode() == original
+            assert response.headers['www-authenticate'] == challenge
+
     @pytest.mark.asyncio
     async def test_translates_database_unavailable_error_to_503(self) -> None:
         from starlette.applications import Starlette

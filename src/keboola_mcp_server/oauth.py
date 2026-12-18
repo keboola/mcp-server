@@ -873,14 +873,19 @@ RECONNECT_MESSAGE = (
 )
 
 
+_SDK_REJECTION_DESCRIPTION = 'error_description="Authentication required"'
+
+
 class ExpiredSessionMiddleware:
     """Explains a 401 for a presented-but-rejected bearer token.
 
     The SDK answers any rejected token with `invalid_token` / "Authentication required", which for a connector whose
-    Keboola session reached its lifetime ceiling reads like a transient glitch. The status and the `WWW-Authenticate`
-    challenge stay as they are, because that 401 is what makes an MCP client restart the OAuth flow; only the
-    description changes. A request without a token keeps the SDK's text: that is the normal first contact, not an
-    ended session.
+    Keboola session reached its lifetime ceiling reads like a transient glitch. The status stays 401 and the
+    `WWW-Authenticate` challenge keeps its `invalid_token` error and its other parameters (`resource_metadata`),
+    because that 401 is what makes an MCP client restart the OAuth flow; only the description changes.
+
+    It acts only on the SDK's generic description, so a 401 that already says something specific is untouched, and a
+    request without a token keeps the SDK's text: that is the normal first contact, not an ended session.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -897,10 +902,16 @@ class ExpiredSessionMiddleware:
             nonlocal held_start
             if message['type'] == 'http.response.start' and message['status'] == 401:
                 challenge = Headers(raw=message['headers']).get('www-authenticate', '')
-                if 'error="invalid_token"' in challenge:
+                # Only the SDK's own generic rejection: a 401 that already carries a specific description (e.g. a
+                # refused RFC 8707 resource) is left exactly as it is.
+                if 'error="invalid_token"' in challenge and _SDK_REJECTION_DESCRIPTION in challenge:
                     held_start = message
                     return
             if held_start is not None and message['type'] == 'http.response.body':
+                if message.get('more_body', False):
+                    # The replacement body is sent once, with the last chunk of the original; earlier chunks are
+                    # dropped so nothing follows a recomputed content-length.
+                    return
                 start, held_start = held_start, None
                 body = json.dumps({'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}).encode()
                 headers = [
