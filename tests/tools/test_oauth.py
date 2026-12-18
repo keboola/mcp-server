@@ -140,6 +140,10 @@ async def test_create_oauth_url_sudo_required(
     assert payload['code'] == expected_code
     assert ('Do not retry' in payload['message']) is terminal
     assert 'step-up' in payload['message']
+    assert 'Keboola UI' in payload['message']
+    if not terminal:
+        # A client other than the Keboola UI cannot make a UI step-up reach its own session, so no retry is advised.
+        assert 'retry' not in payload['message'].lower()
     assert is_caller_error(exc_info.value.__cause__)
 
 

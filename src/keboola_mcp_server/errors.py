@@ -53,8 +53,8 @@ _MAX_CAUSE_DEPTH = 5
 SUDO_REQUIRED_MARKER = 'KBC_SUDO_REQUIRED:'
 
 _SUDO_REQUIRED_MESSAGE = (
-    'This action needs a step-up (sudo) verification of the Keboola session. Ask the user to complete the step-up '
-    'in the Keboola UI, then retry the call.'
+    'This action needs a recent step-up that this client cannot perform. '
+    'Do it in the Keboola UI (create the OAuth authorization there).'
 )
 _SUDO_NOT_POSSIBLE_MESSAGE = (
     'This action needs a step-up (sudo) verification of the Keboola session, but the user cannot complete it. '
