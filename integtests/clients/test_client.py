@@ -2,6 +2,7 @@ import logging
 
 import pytest
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import ProjectDef, TableDef
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient, GlobalSearchResponse
@@ -70,8 +71,4 @@ class TestAsyncStorageClient:
             detail = await storage_client.configuration_detail(_TEST_COMPONENT_ID, configuration_id)
             assert detail['folder'] is None
         finally:
-            await storage_client.configuration_delete(
-                component_id=_TEST_COMPONENT_ID,
-                configuration_id=configuration_id,
-                skip_trash=True,
-            )
+            await purge_configuration(storage_client, _TEST_COMPONENT_ID, configuration_id)

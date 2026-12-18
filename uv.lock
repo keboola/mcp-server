@@ -1163,7 +1163,7 @@ wheels = [
 
 [[package]]
 name = "keboola-mcp-server"
-version = "1.129.0"
+version = "1.129.1"
 source = { editable = "." }
 dependencies = [
     { name = "asyncpg" },

@@ -26,6 +26,7 @@ async def purge_configuration(
     for attempt in range(max_requests):
         try:
             await storage_client.configuration_delete(component_id, configuration_id)
+            continue  # applied: the next DELETE needs no pause, only a failed one does
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 return

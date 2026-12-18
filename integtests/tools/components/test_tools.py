@@ -8,6 +8,7 @@ import toon_format
 from fastmcp import Client, Context
 from pydantic import TypeAdapter
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import ConfigDef, ProjectDef
 from keboola_mcp_server.clients.client import KeboolaClient, get_metadata_property
 from keboola_mcp_server.config import MetadataField
@@ -242,11 +243,7 @@ async def test_create_config(
 
     finally:
         # Clean up: Delete the configuration
-        await client.storage_client.configuration_delete(
-            component_id=component_id,
-            configuration_id=created_config.configuration_id,
-            skip_trash=True,
-        )
+        await purge_configuration(client.storage_client, component_id, created_config.configuration_id)
 
 
 @pytest_asyncio.fixture
@@ -268,10 +265,8 @@ async def initial_cmpconf(
         yield ConfigToolOutput.model_validate(tool_result.structured_content)
     finally:
         # Clean up: Delete the configuration
-        await keboola_client.storage_client.configuration_delete(
-            component_id=configs[0].component_id,
-            configuration_id=tool_result.structured_content['configuration_id'],
-            skip_trash=True,
+        await purge_configuration(
+            keboola_client.storage_client, configs[0].component_id, tool_result.structured_content['configuration_id']
         )
 
 
@@ -505,11 +500,7 @@ async def test_add_config_row(
 
     finally:
         # Delete the configuration (this will also delete the rows)
-        await client.storage_client.configuration_delete(
-            component_id=component_id,
-            configuration_id=root_config.configuration_id,
-            skip_trash=True,
-        )
+        await purge_configuration(client.storage_client, component_id, root_config.configuration_id)
 
 
 @pytest_asyncio.fixture
@@ -772,10 +763,8 @@ async def test_create_sql_transformation(mcp_context: Context, keboola_project: 
 
     finally:
         # Clean up: Delete the configuration
-        await client.storage_client.configuration_delete(
-            component_id=created_transformation.component_id,
-            configuration_id=created_transformation.configuration_id,
-            skip_trash=True,
+        await purge_configuration(
+            client.storage_client, created_transformation.component_id, created_transformation.configuration_id
         )
 
 
@@ -797,10 +786,10 @@ async def initial_sqltrfm(
         yield ConfigToolOutput.model_validate(tool_result.structured_content)
     finally:
         # Clean up: Delete the configuration
-        await keboola_client.storage_client.configuration_delete(
-            component_id=tool_result.structured_content['component_id'],
-            configuration_id=tool_result.structured_content['configuration_id'],
-            skip_trash=True,
+        await purge_configuration(
+            keboola_client.storage_client,
+            tool_result.structured_content['component_id'],
+            tool_result.structured_content['configuration_id'],
         )
 
 
@@ -1099,8 +1088,4 @@ async def test_apply_configuration_folder_returns_hint_with_existing_folders(
             assert folder in hint, f'Existing folder "{folder}" missing from hint: {hint}'
     finally:
         for configuration_id in created_ids:
-            await storage_client.configuration_delete(
-                component_id=PYTHON_TRANSFORMATION_ID,
-                configuration_id=configuration_id,
-                skip_trash=True,
-            )
+            await purge_configuration(storage_client, PYTHON_TRANSFORMATION_ID, configuration_id)

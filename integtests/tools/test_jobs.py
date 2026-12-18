@@ -4,6 +4,7 @@ import logging
 import pytest
 from fastmcp import Context
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import ConfigDef, ProjectDef
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.links import Link
@@ -261,6 +262,4 @@ async def test_run_job_with_newly_created_config(
     finally:
         # Clean up: Delete the configuration
         client = KeboolaClient.from_state(mcp_context.session.state)
-        await client.storage_client.configuration_delete(
-            component_id=component_id, configuration_id=new_config.configuration_id, skip_trash=True
-        )
+        await purge_configuration(client.storage_client, component_id, new_config.configuration_id)

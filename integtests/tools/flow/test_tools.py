@@ -9,6 +9,7 @@ import yaml
 from fastmcp import Client, Context
 from pydantic import ValidationError
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import ConfigDef, ProjectDef
 from keboola_mcp_server.clients.client import (
     CONDITIONAL_FLOW_COMPONENT_ID,
@@ -140,11 +141,7 @@ async def test_create_and_retrieve_conditional_flow(mcp_context: Context, config
         assert MetadataField.CREATED_BY_MCP in metadata_dict
         assert metadata_dict[MetadataField.CREATED_BY_MCP] == 'true'
     finally:
-        await client.storage_client.configuration_delete(
-            component_id=CONDITIONAL_FLOW_COMPONENT_ID,
-            configuration_id=flow_id,
-            skip_trash=True,
-        )
+        await purge_configuration(client.storage_client, CONDITIONAL_FLOW_COMPONENT_ID, flow_id)
 
 
 @pytest.mark.asyncio
@@ -820,11 +817,7 @@ async def test_flow_lifecycle_integration(mcp_context: Context, configs: list[Co
         # Step 5: Clean up - delete all created flows, even if an assertion above failed
         for flow_type, flow_id in created_flows:
             try:
-                await client.storage_client.configuration_delete(
-                    component_id=flow_type,
-                    configuration_id=flow_id,
-                    skip_trash=True,
-                )
+                await purge_configuration(client.storage_client, flow_type, flow_id)
                 LOG.info(f'Successfully deleted {flow_type} flow {flow_id}')
             except Exception as e:
                 LOG.warning(f'Failed to delete {flow_type} flow {flow_id}: {e}')

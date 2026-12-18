@@ -29,9 +29,10 @@ async def test_purge_configuration_repeats_an_unclear_delete_until_404(
         side_effect=[failure, httpx.Response(204), httpx.Response(204), httpx.Response(404, json={'error': 'gone'})],
     )
     mocker.patch('httpx_retries.Retry.asleep', new=AsyncMock())
-    mocker.patch('integtests.cleanup.asyncio.sleep', new=AsyncMock())
+    pause = mocker.patch('integtests.cleanup.asyncio.sleep', new=AsyncMock())
     raw_client = RawKeboolaClient(base_api_url='https://api.example.com', api_token='test-token')
 
     await purge_configuration(AsyncStorageClient(raw_client=raw_client, branch_id='123'), 'c', '1')
 
     assert send.await_count == 4
+    assert pause.await_count == 1  # only after the failed DELETE

@@ -4,6 +4,7 @@ from typing import Any, cast
 import pytest
 from fastmcp import Client
 
+from integtests.cleanup import purge_configuration
 from integtests.conftest import ConfigDef
 from keboola_mcp_server.clients.client import CONDITIONAL_FLOW_COMPONENT_ID, KeboolaClient
 from keboola_mcp_server.tools.flow.model import GetFlowsDetailOutput
@@ -147,12 +148,10 @@ async def test_scheduler_lifecycle(mcp_context, configs, keboola_client) -> None
         if scheduler_id:
             try:
                 await remove_schedule(client=keboola_client, schedule_config_id=scheduler_id)
-                await remove_schedule(client=keboola_client, schedule_config_id=scheduler_id)
-                await keboola_client.storage_client.configuration_delete(
-                    component_id=SCHEDULER_COMPONENT_ID, configuration_id=scheduler_id, skip_trash=True
-                )
             except Exception:
                 LOG.info('Schedule cleanup error; schedule already removed.')
+            # Outside the try: the configuration must go even when the schedule itself is already removed.
+            await purge_configuration(keboola_client.storage_client, SCHEDULER_COMPONENT_ID, scheduler_id)
 
 
 @pytest.mark.asyncio
@@ -269,9 +268,7 @@ async def test_scheduler_lifecycle_tooling(
         if schedule_id:
             try:
                 await remove_schedule(client=keboola_client, schedule_config_id=schedule_id)
-                await remove_schedule(client=keboola_client, schedule_config_id=schedule_id)
-                await keboola_client.storage_client.configuration_delete(
-                    component_id=SCHEDULER_COMPONENT_ID, configuration_id=schedule_id, skip_trash=True
-                )
             except Exception:
                 LOG.info('Schedule cleanup error; schedule already removed.')
+            # Outside the try: the configuration must go even when the schedule itself is already removed.
+            await purge_configuration(keboola_client.storage_client, SCHEDULER_COMPONENT_ID, schedule_id)
