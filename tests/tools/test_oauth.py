@@ -1,12 +1,17 @@
 """Tests for OAuth URL generation tools."""
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
+import httpx
 import pytest
 from fastmcp import Context
+from fastmcp.exceptions import ToolError
 
+from keboola_mcp_server.clients.base import RawKeboolaClient
 from keboola_mcp_server.clients.client import KeboolaClient
+from keboola_mcp_server.errors import SUDO_REQUIRED_MARKER, is_caller_error
 from keboola_mcp_server.tools.oauth import create_oauth_url
 
 
@@ -98,6 +103,61 @@ async def test_create_oauth_url_token_creation_failure(
         await create_oauth_url(
             component_id='keboola.ex-google-analytics-v4', config_id='config-123', ctx=mcp_context_client
         )
+
+
+def _token_create_error(status: int, body: dict[str, Any]) -> httpx.HTTPStatusError:
+    """Builds the exception exactly as the real client raises it (via `_raise_for_status`)."""
+    request = httpx.Request('POST', 'https://connection.test.keboola.com/v2/storage/tokens')
+    response = httpx.Response(status, json=body, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        RawKeboolaClient._raise_for_status(response)
+    return exc_info.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('body', 'expected_code', 'terminal'),
+    [
+        ({'error': 'Step-up required.', 'code': 'auth.sudo.required'}, 'auth.sudo.required', False),
+        ({'error': 'Step-up impossible.', 'code': 'auth.sudo.notPossible'}, 'auth.sudo.notPossible', True),
+    ],
+)
+async def test_create_oauth_url_sudo_required(
+    mcp_context_client: Context, body: dict[str, Any], expected_code: str, terminal: bool
+) -> None:
+    """A step-up 403 becomes a tool error with the stable marker and a JSON `{code, message}`."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.storage_client.token_create.side_effect = _token_create_error(403, body)
+
+    with pytest.raises(ToolError) as exc_info:
+        await create_oauth_url(
+            component_id='keboola.ex-google-analytics-v4', config_id='config-123', ctx=mcp_context_client
+        )
+
+    text = str(exc_info.value)
+    assert text.startswith(f'{SUDO_REQUIRED_MARKER} ')
+    payload = json.loads(text.removeprefix(f'{SUDO_REQUIRED_MARKER} '))
+    assert payload['code'] == expected_code
+    assert ('Do not retry' in payload['message']) is terminal
+    assert 'step-up' in payload['message']
+    assert is_caller_error(exc_info.value.__cause__)
+
+
+@pytest.mark.asyncio
+async def test_create_oauth_url_unrelated_403_keeps_error(mcp_context_client: Context) -> None:
+    """A 403 without a sudo code is raised as before, without the marker."""
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.storage_client.token_create.side_effect = _token_create_error(
+        403, {'error': 'Access denied.', 'code': 'storage.accessDenied'}
+    )
+
+    with pytest.raises(httpx.HTTPStatusError, match='Access denied') as exc_info:
+        await create_oauth_url(
+            component_id='keboola.ex-google-analytics-v4', config_id='config-123', ctx=mcp_context_client
+        )
+
+    assert SUDO_REQUIRED_MARKER not in str(exc_info.value)
+    assert type(exc_info.value) is httpx.HTTPStatusError
 
 
 @pytest.mark.asyncio

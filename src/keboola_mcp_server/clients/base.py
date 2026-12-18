@@ -105,6 +105,24 @@ class InvalidArgumentError(ValueError):
     """An argument was rejected locally, before any request was made."""
 
 
+# Body `code` values of a 403 that says the session needs a step-up (sudo) before it may make the call.
+SUDO_REQUIRED_CODE: Final = 'auth.sudo.required'
+# The user cannot step up (for example, no second factor is available), so retrying will not help.
+SUDO_NOT_POSSIBLE_CODE: Final = 'auth.sudo.notPossible'
+SUDO_CODES: Final = (SUDO_REQUIRED_CODE, SUDO_NOT_POSSIBLE_CODE)
+
+
+class SudoRequiredError(httpx.HTTPStatusError):
+    """
+    A 403 whose body `code` is `auth.sudo.required` or `auth.sudo.notPossible`: the call needs a recently
+    step-up-verified session. It stays an `httpx.HTTPStatusError`, so it is still a caller error.
+    """
+
+    def __init__(self, message: str, *, code: str, request: httpx.Request, response: httpx.Response) -> None:
+        super().__init__(message, request=request, response=response)
+        self.code = code
+
+
 class RawKeboolaClient:
     """
     Raw async client for Keboola services.
@@ -180,6 +198,7 @@ class RawKeboolaClient:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
             message_parts = [str(e)]
+            sudo_code: str | None = None
 
             try:
                 error_data = response.json()
@@ -194,6 +213,9 @@ class RawKeboolaClient:
                         'exception_id': error_data.get('exceptionId'),
                     },
                 )
+
+                if response.status_code == HTTPStatus.FORBIDDEN and error_data.get('code') in SUDO_CODES:
+                    sudo_code = error_data['code']
 
                 if error_msg := error_data.get('exception'):
                     # Query Service error message
@@ -237,6 +259,10 @@ class RawKeboolaClient:
                     'cause of a 401 here and does not necessarily mean the credential itself is invalid.'
                 )
 
+            if sudo_code:
+                raise SudoRequiredError(
+                    '\n'.join(message_parts), code=sudo_code, request=response.request, response=response
+                ) from e
             raise httpx.HTTPStatusError('\n'.join(message_parts), request=response.request, response=response) from e
 
     async def get(
