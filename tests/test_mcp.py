@@ -80,6 +80,15 @@ class NestedModel(BaseModel):
     field2: list[str] | None = None
 
 
+def _semantic_models_lookup(has_semantic_models: bool | int) -> AsyncMock:
+    """`metastore_client.list_objects` answering a bool, or failing with that HTTP status."""
+    if isinstance(has_semantic_models, bool):
+        return AsyncMock(return_value=[MagicMock()] if has_semantic_models else [])
+    request = httpx.Request('GET', 'https://metastore.test/api/v1/repository/semantic-model')
+    response = httpx.Response(has_semantic_models, request=request)
+    return AsyncMock(side_effect=httpx.HTTPStatusError('metastore error', request=request, response=response))
+
+
 def _tool(name: str, read_only: bool = False, tags: set[str] | None = None) -> MagicMock:
     tool = MagicMock()
     tool.name = name
@@ -748,6 +757,9 @@ class TestToolsFilteringMiddleware:
             (False, 'validate_semantic_query', 'kbc_at_abc', '558', True),
             (True, 'validate_semantic_query', 'kbc_at_abc', '558', False),
             (False, 'validate_semantic_query', 'kbc_at_abc', None, False),
+            (401, 'search_semantic_context', None, None, False),
+            (401, 'validate_semantic_query', 'kbc_at_abc', '558', False),
+            (500, 'search_semantic_context', None, None, True),
         ],
         ids=[
             'no_models_search',
@@ -757,12 +769,15 @@ class TestToolsFilteringMiddleware:
             'programmatic_project_scoped_no_models',
             'programmatic_project_scoped_with_models',
             'programmatic_pre_scope_no_models',
+            'expired_token_keeps_search',
+            'programmatic_expired_token_keeps_validate',
+            'metastore_error_hides_search',
         ],
     )
     async def test_list_tools_filters_semantic_tools_by_models(
         self,
         mcp_context_client,
-        has_semantic_models: bool,
+        has_semantic_models: bool | int,
         tool_name: str,
         bearer_token: str | None,
         project_id: str | None,
@@ -772,9 +787,7 @@ class TestToolsFilteringMiddleware:
         keboola_client.bearer_token = bearer_token
         keboola_client.project_id = project_id
         keboola_client.storage_client.verify_token = AsyncMock(return_value={'owner': {'features': []}, 'admin': {}})
-        keboola_client.metastore_client.list_objects = AsyncMock(
-            return_value=[MagicMock()] if has_semantic_models else []
-        )
+        keboola_client.metastore_client.list_objects = _semantic_models_lookup(has_semantic_models)
 
         tools = [
             _tool('search_semantic_context', tags={'semantic'}),
@@ -809,6 +822,7 @@ class TestToolsFilteringMiddleware:
             (True, 'search_semantic_context', {'semantic'}, False),
             (True, 'get_semantic_schema', {'semantic'}, False),
             (False, 'other_tool', set(), False),
+            (401, 'search_semantic_context', {'semantic'}, False),
         ],
         ids=[
             'no_models_search_tool',
@@ -816,21 +830,20 @@ class TestToolsFilteringMiddleware:
             'with_models_search_tool',
             'with_models_schema_tool',
             'no_models_non_semantic_tool',
+            'expired_token_search_tool',
         ],
     )
     async def test_call_tool_blocks_semantic_tools_by_models(
         self,
         mcp_context_client,
-        has_semantic_models: bool,
+        has_semantic_models: bool | int,
         tool_name: str,
         tool_tags: set[str],
         expect_error: bool,
     ) -> None:
         keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
         keboola_client.storage_client.verify_token = AsyncMock(return_value={'owner': {'features': []}, 'admin': {}})
-        keboola_client.metastore_client.list_objects = AsyncMock(
-            return_value=[MagicMock()] if has_semantic_models else []
-        )
+        keboola_client.metastore_client.list_objects = _semantic_models_lookup(has_semantic_models)
 
         tool = _tool(tool_name, tags=tool_tags)
         mcp_context_client.fastmcp = SimpleNamespace(get_tool=AsyncMock(return_value=tool))
