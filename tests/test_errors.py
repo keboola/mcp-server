@@ -467,9 +467,7 @@ class TestPydanticValidationErrors:
         ({'error': 'Step-up impossible.', 'code': 'auth.sudo.notPossible'}, 'auth.sudo.notPossible', True),
     ],
 )
-async def test_sudo_required_marker_reaches_the_client(
-    mocker, body: dict, expected_code: str, terminal: bool
-) -> None:
+async def test_sudo_required_marker_reaches_the_client(mocker, body: dict, expected_code: str, terminal: bool) -> None:
     """The text an MCP client receives starts with the marker, whatever middleware sits between."""
     config = Config.from_dict(
         {
