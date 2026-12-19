@@ -22,16 +22,19 @@ _GO_TIMESTAMP_RE = re.compile(
 # problem as with TIMESTAMP applies, so these are padded to a fixed fraction width too.
 _GO_DATETIME_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+))?$')
 
+# Go trims trailing zeros, so one column can mix "03:04:05", "03:04:05.5" and "03:04:05.123456", and
+# pd.to_datetime infers the format from the first value, turning differently shaped ones into NaT.
+# Go renders at most nanoseconds, so padding every fraction to nine digits makes the width uniform
+# without dropping precision.
+_FRACTION_DIGITS = 9
+
 
 def _normalize_timestamp_value(value):
     if isinstance(value, str):
         match = _GO_TIMESTAMP_RE.match(value)
         if match:
             date, time_part, fraction, sign, hours, minutes = match.groups()
-            # Go trims trailing zeros, so one column can mix "03:04:05", "03:04:05.5" and
-            # "03:04:05.123456", and pd.to_datetime infers the format from the first value, turning the
-            # differently shaped ones into NaT. Always emit exactly six fraction digits.
-            fraction = (fraction or '').ljust(6, '0')[:6]
+            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')
             return f'{date}T{time_part}.{fraction}{sign}{hours}:{minutes}'
     return value
 
@@ -41,11 +44,18 @@ def _normalize_datetime_value(value):
         match = _GO_DATETIME_RE.match(value)
         if match:
             date, time_part, fraction = match.groups()
-            # civil.DateTime.String() omits the fraction for whole seconds and emits nine digits
-            # otherwise; always emit exactly six fraction digits, like for TIMESTAMP.
-            fraction = (fraction or '').ljust(6, '0')[:6]
+            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')
             return f'{date}T{time_part}.{fraction}'
     return value
+
+
+# Keyed by the column type the Query Service reports. BigQuery reports exactly TIMESTAMP and DATETIME;
+# Snowflake reports TIMESTAMP_NTZ/LTZ/TZ, which are left alone. Text columns are never rewritten, even
+# when their values look like timestamps.
+_COLUMN_NORMALIZERS = {
+    'TIMESTAMP': _normalize_timestamp_value,
+    'DATETIME': _normalize_datetime_value,
+}
 
 
 def query_data(query: str) -> pd.DataFrame:
@@ -106,6 +116,7 @@ def query_data(query: str) -> pd.DataFrame:
         statement_id = statements[0]['id']
 
         columns: list[str] = []
+        column_types: list[str] = []
         all_rows: list[list[str]] = []
         offset = 0
         total_rows = None
@@ -124,6 +135,7 @@ def query_data(query: str) -> pd.DataFrame:
 
             if not columns:
                 columns = [col['name'] for col in results.get('columns', [])]
+                column_types = [str(col.get('type') or '').upper() for col in results.get('columns', [])]
                 total_rows = results.get('numberOfRows')
 
             page_rows = results.get('data', [])
@@ -139,8 +151,12 @@ def query_data(query: str) -> pd.DataFrame:
             elif len(page_rows) < _RESULTS_PAGE_SIZE:
                 break
 
+        normalizers = [_COLUMN_NORMALIZERS.get(column_type) for column_type in column_types]
         data_rows = [
-            {key: _normalize_datetime_value(_normalize_timestamp_value(value)) for key, value in zip(columns, row)}
+            {
+                name: normalizer(value) if normalizer else value
+                for name, normalizer, value in zip(columns, normalizers, row)
+            }
             for row in all_rows
         ]
         return pd.DataFrame(data_rows)
