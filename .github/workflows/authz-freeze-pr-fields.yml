@@ -21,7 +21,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -u
-          body="$(printf '%s\n' "$PR_BODY" | tr -d '\r')"
+          # HTML comments are not part of the visible description, so the template's own
+          # guidance lines must not satisfy a field; an unterminated comment hides the rest.
+          body="$(printf '%s\n' "$PR_BODY" | tr -d '\r' | perl -0777 -pe 's/<!--.*?(?:-->|\z)//gs')"
           class_re='^Class:[[:space:]]*([ABC])([[:space:]]|$)'
           switch_re='^Switch:[[:space:]]*[^[:space:]]'
           tests_re='^Tests:[[:space:]]*[^[:space:]]'
