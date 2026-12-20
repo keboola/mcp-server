@@ -24,9 +24,9 @@ _GO_DATETIME_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d+
 
 # Go trims trailing zeros, so one column can mix "03:04:05", "03:04:05.5" and "03:04:05.123456", and
 # pd.to_datetime infers the format from the first value, turning differently shaped ones into NaT.
-# Go renders at most nanoseconds, so padding every fraction to nine digits makes the width uniform
-# without dropping precision.
-_FRACTION_DIGITS = 9
+# Fixing every fraction at six digits makes the width uniform and keeps the value parseable by
+# datetime.strptime('%f'), which accepts at most six; sub-microsecond digits are dropped.
+_FRACTION_DIGITS = 6
 
 
 def _normalize_timestamp_value(value):
@@ -34,7 +34,7 @@ def _normalize_timestamp_value(value):
         match = _GO_TIMESTAMP_RE.match(value)
         if match:
             date, time_part, fraction, sign, hours, minutes = match.groups()
-            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')
+            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')[:_FRACTION_DIGITS]
             return f'{date}T{time_part}.{fraction}{sign}{hours}:{minutes}'
     return value
 
@@ -44,7 +44,7 @@ def _normalize_datetime_value(value):
         match = _GO_DATETIME_RE.match(value)
         if match:
             date, time_part, fraction = match.groups()
-            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')
+            fraction = (fraction or '').ljust(_FRACTION_DIGITS, '0')[:_FRACTION_DIGITS]
             return f'{date}T{time_part}.{fraction}'
     return value
 

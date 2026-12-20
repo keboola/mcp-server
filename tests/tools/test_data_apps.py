@@ -568,8 +568,8 @@ def test_query_service_query_data_stops_on_short_page_without_total_count(mocker
     ('column_type', 'values', 'expected'),
     [
         # BigQuery TIMESTAMP arrives as Go-formatted text, which pd.to_datetime turns into NaT. It is
-        # rewritten to ISO 8601 with a uniform nine-digit fraction (Go trims trailing zeros, and
-        # pd.to_datetime infers the format from the first value); nanoseconds are kept, not truncated.
+        # rewritten to ISO 8601 with a uniform six-digit fraction (Go trims trailing zeros, and
+        # pd.to_datetime infers the format from the first value); nanosecond digits are truncated.
         (
             'TIMESTAMP',
             [
@@ -581,10 +581,10 @@ def test_query_service_query_data_stops_on_short_page_without_total_count(mocker
                 None,
             ],
             [
-                '2024-01-02T03:04:05.000000000+00:00',
-                '2024-01-02T03:04:05.500000000+00:00',
-                '2024-01-02T03:04:05.123456000-05:00',
-                '2024-01-02T03:04:05.123456789+00:00',
+                '2024-01-02T03:04:05.000000+00:00',
+                '2024-01-02T03:04:05.500000+00:00',
+                '2024-01-02T03:04:05.123456-05:00',
+                '2024-01-02T03:04:05.123456+00:00',
                 'not a timestamp',
                 None,
             ],
@@ -594,14 +594,14 @@ def test_query_service_query_data_stops_on_short_page_without_total_count(mocker
             'DATETIME',
             ['2024-01-02T03:04:05', '2024-01-02T03:04:05.5', '2024-01-02T03:04:05.123456789', 'not a datetime'],
             [
-                '2024-01-02T03:04:05.000000000',
-                '2024-01-02T03:04:05.500000000',
-                '2024-01-02T03:04:05.123456789',
+                '2024-01-02T03:04:05.000000',
+                '2024-01-02T03:04:05.500000',
+                '2024-01-02T03:04:05.123456',
                 'not a datetime',
             ],
         ),
         # The type is matched case-insensitively.
-        ('datetime', ['2024-01-02T03:04:05'], ['2024-01-02T03:04:05.000000000']),
+        ('datetime', ['2024-01-02T03:04:05'], ['2024-01-02T03:04:05.000000']),
         # Text that merely looks like a timestamp is never rewritten, and neither are other types.
         (
             'STRING',
