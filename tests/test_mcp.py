@@ -1128,6 +1128,8 @@ class TestSessionExpiryNoticeMiddleware:
         assert out.content[0].text == 'tool output'
         if notice:
             assert len(out.content) == 2
+            ends_at = http_rq.scope['user'].access_token.kbc_refresh_expires_at
+            assert f'ends on {ends_at.date().isoformat()} ' in out.content[1].text
             assert 'Reconnect the Keboola connector' in out.content[1].text
         else:
             assert len(out.content) == 1
