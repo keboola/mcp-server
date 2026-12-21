@@ -20,6 +20,7 @@ from keboola_mcp_server.auth_login import (
     ensure_access_token,
     exchange_code,
     exchange_scoped_token,
+    fetch_refresh_expiry,
     forget_tokens,
     get_access_token,
     introspect_token,
@@ -226,6 +227,64 @@ async def test_introspect_token_parses_projects() -> None:
     assert captured['auth'] == 'Bearer kbc_at_x'
     assert intro.user_email == 'm@k.com'
     assert [(p.id, p.name, p.role) for p in intro.projects] == [(18, 'A', 'admin'), (83, 'B', 'admin')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('pages', 'expected_after', 'expected'),
+    [
+        # the current session is on the first page
+        (
+            [{'data': [{'isCurrent': True, 'refreshTokenExpiresAt': '2027-01-20T10:00:00+00:00'}], 'links': {}}],
+            [None],
+            '2027-01-20T10:00:00+00:00',
+        ),
+        # it is on the second page, reached through the `next` link of the first
+        (
+            [
+                {
+                    'data': [{'isCurrent': False, 'refreshTokenExpiresAt': '2027-02-01T00:00:00+00:00'}],
+                    'links': {'next': f'{STACK}/v1/auth/sessions?page%5Blimit%5D=200&page%5Bafter%5D=CURSOR1'},
+                },
+                {'data': [{'isCurrent': True, 'refreshTokenExpiresAt': '2027-01-20T10:00:00+00:00'}], 'links': {}},
+            ],
+            [None, 'CURSOR1'],
+            '2027-01-20T10:00:00+00:00',
+        ),
+        # it is not listed at all
+        ([{'data': [{'isCurrent': False}], 'links': {'next': None}}], [None], None),
+        # every call is audited: the walk stops after five pages although `next` keeps going, and the current session
+        # on the sixth page is never reached
+        (
+            [
+                {
+                    'data': [{'isCurrent': False}],
+                    'links': {'next': f'{STACK}/v1/auth/sessions?page%5Blimit%5D=200&page%5Bafter%5D=CURSOR{n}'},
+                }
+                for n in range(1, 6)
+            ]
+            + [{'data': [{'isCurrent': True, 'refreshTokenExpiresAt': '2027-01-20T10:00:00+00:00'}], 'links': {}}],
+            [None, 'CURSOR1', 'CURSOR2', 'CURSOR3', 'CURSOR4'],
+            None,
+        ),
+    ],
+    ids=['first_page', 'second_page', 'not_listed', 'stops_after_five_pages'],
+)
+async def test_fetch_refresh_expiry_reads_the_current_session(
+    pages: list[dict], expected_after: list[str | None], expected: str | None
+) -> None:
+    seen_after: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == '/v1/auth/sessions'
+        assert request.headers['Authorization'] == 'Bearer kbc_at_x'
+        seen_after.append(request.url.params.get('page[after]'))
+        return httpx.Response(200, json=pages[len(seen_after) - 1])
+
+    result = await fetch_refresh_expiry(STACK, access_token='kbc_at_x', transport=httpx.MockTransport(handler))
+
+    assert seen_after == expected_after
+    assert (result.isoformat() if result else None) == expected
 
 
 @pytest.mark.asyncio
