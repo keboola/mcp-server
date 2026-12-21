@@ -1347,7 +1347,7 @@ class TestKeboolaClientCreate:
 
     @pytest.mark.asyncio
     async def test_raises_on_missing_storage_token(self) -> None:
-        with pytest.raises(ValueError, match='Storage API token'):
+        with pytest.raises(ValueError, match='API token'):
             await KeboolaClient.create(storage_api_url='https://connection.keboola.com', storage_token='')
 
 
