@@ -228,10 +228,12 @@ class TestDatabaseUnavailableMiddleware:
         ('description', 'rewritten'),
         [
             ('Authentication required', True),
-            # a rejection that already says something specific is left alone
-            ('The token is bound to another resource', False),
+            # only the two generic texts are rewritten: any other description is left exactly as it is. (A refused
+            # foreign resource gets the generic text from FastMCP; that case runs through the real stack in
+            # `test_expired_session_middleware_on_the_hosted_stack_...`.)
+            ('Some other invalid_token description', False),
         ],
-        ids=['sdk_generic', 'specific_description'],
+        ids=['sdk_generic', 'non_generic_description'],
     )
     def test_expired_session_middleware_handles_a_multi_chunk_401_body(self, description: str, rewritten: bool) -> None:
         from starlette.applications import Starlette
@@ -307,6 +309,76 @@ class TestDatabaseUnavailableMiddleware:
         else:
             assert 'error=' not in challenge
             assert RECONNECT_MESSAGE not in challenge
+
+    @pytest.mark.parametrize(
+        ('session_resource', 'known_token', 'rewritten'),
+        [
+            # a revoked or unknown token: the generic rejection is explained as an ended session
+            (None, False, True),
+            # a live session minted for this server is accepted: no 401 at all
+            ('https://mcp/mcp', True, None),
+            # a live session bound to another resource, refused under `enforce`: FastMCP's generic text stays, the
+            # session has not ended
+            ('https://elsewhere.example/mcp', True, False),
+        ],
+        ids=['unknown_token', 'own_resource', 'foreign_resource_enforced'],
+    )
+    @pytest.mark.asyncio
+    async def test_expired_session_middleware_on_the_hosted_stack_tells_an_ended_session_from_a_foreign_resource(
+        self, session_resource: str | None, known_token: bool, rewritten: bool | None
+    ) -> None:
+        from fastmcp.server.auth.middleware import RequireAuthMiddleware
+        from pydantic import AnyHttpUrl
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        store = FakeSessionStore()
+        provider = SimpleOAuthProvider(
+            storage_api_url='https://sapi',
+            mcp_server_url='https://mcp',
+            callback_endpoint='/callback',
+            client_id='mcp-server-id',
+            client_secret='mcp-server-secret',
+            server_url='https://oauth',
+            scope='scope',
+            jwt_secret=JWT_KEY,
+            session_store=store,
+            resource_binding='enforce',
+        )
+        token = 'unknown-token'
+        if known_token:
+            token, _rt, _session = await store.create(
+                client_id='claude.ai',
+                user_email=None,
+                kbc_access_token='kbc_at_x',
+                kbc_refresh_token='kbc_rt_x',
+                kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                resource=session_resource,
+            )
+
+        async def inner(scope, receive, send):
+            await PlainTextResponse('reached')(scope, receive, send)
+
+        # The middleware stack and the guard the hosted app runs in front of /mcp: the provider's own bearer
+        # authentication decides, FastMCP's RequireAuthMiddleware writes the 401.
+        guarded = RequireAuthMiddleware(
+            inner, [], AnyHttpUrl('https://mcp/.well-known/oauth-protected-resource'), challenge_scopes=['scope']
+        )
+        app = Starlette(routes=[Route('/mcp', guarded)], middleware=provider.get_middleware())
+        response = TestClient(app).get('/mcp', headers={'Authorization': f'Bearer {token}'})
+
+        if rewritten is None:
+            assert response.status_code == 200
+            return
+        assert response.status_code == 401
+        challenge = response.headers['www-authenticate']
+        assert 'error="invalid_token"' in challenge
+        assert (RECONNECT_MESSAGE in challenge) is rewritten
+        assert (response.json()['error_description'] == RECONNECT_MESSAGE) is rewritten
+        if not rewritten:
+            assert 'Authentication failed' in response.json()['error_description']
 
     @pytest.mark.asyncio
     async def test_translates_database_unavailable_error_to_503(self) -> None:

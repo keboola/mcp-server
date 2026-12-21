@@ -881,6 +881,12 @@ _GENERIC_REJECTION_DESCRIPTIONS = (
 )
 
 
+# Per request, set by `ExpiredSessionMiddleware`: the list a token lookup appends to when it refuses a token for a
+# reason other than an ended session, so the middleware leaves that 401 as FastMCP wrote it. The generic challenge
+# FastMCP emits is the same for every rejected token, so the lookup is the only place that knows the reason.
+_NOT_AN_ENDED_SESSION: ContextVar[list[str] | None] = ContextVar('not_an_ended_session', default=None)
+
+
 class ExpiredSessionMiddleware:
     """Explains a 401 for a presented-but-rejected bearer token.
 
@@ -891,7 +897,9 @@ class ExpiredSessionMiddleware:
     because that 401 is what makes an MCP client restart the OAuth flow; only the description changes.
 
     It acts only on those generic descriptions, so a 401 that already says something specific is untouched, and a
-    request without a token keeps the original text: that is the normal first contact, not an ended session.
+    request without a token keeps the original text: that is the normal first contact, not an ended session. A token
+    that `load_access_token` refused for another reason (a still-valid session bound to a foreign resource under
+    `KBC_OAUTH_RESOURCE_BINDING=enforce`) keeps the generic text too, since "the session has ended" would be false.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -903,15 +911,18 @@ class ExpiredSessionMiddleware:
             return
 
         held_start: dict | None = None
+        other_refusals: list[str] = []
 
         async def rewriting_send(message: dict) -> None:
             nonlocal held_start
             if message['type'] == 'http.response.start' and message['status'] == 401:
                 challenge = Headers(raw=message['headers']).get('www-authenticate', '')
-                # Only the generic rejection: a 401 that already carries a specific description (e.g. a
-                # refused RFC 8707 resource) is left exactly as it is.
-                if 'error="invalid_token"' in challenge and any(
-                    d in challenge for d in _GENERIC_REJECTION_DESCRIPTIONS
+                # Only the generic rejection of a token whose session ended: a 401 that already carries a specific
+                # description, or one for a token refused for another reason, is left exactly as it is.
+                if (
+                    not other_refusals
+                    and 'error="invalid_token"' in challenge
+                    and any(d in challenge for d in _GENERIC_REJECTION_DESCRIPTIONS)
                 ):
                     held_start = message
                     return
@@ -940,7 +951,11 @@ class ExpiredSessionMiddleware:
                 return
             await send(message)
 
-        await self._app(scope, receive, rewriting_send)
+        reset_token = _NOT_AN_ENDED_SESSION.set(other_refusals)
+        try:
+            await self._app(scope, receive, rewriting_send)
+        finally:
+            _NOT_AN_ENDED_SESSION.reset(reset_token)
 
     @staticmethod
     def _challenge_tail(challenge: str) -> bytes:
@@ -2251,6 +2266,9 @@ class SimpleOAuthProvider(OAuthProvider):
             and self._refuses_foreign_resource('mcp', session.resource, session.client_id, session_id=session.id)
         ):
             # RFC 8707: a token minted for another resource is not replayed here. No resource is accepted as before.
+            # The session is alive, so the 401 must not be explained as an ended one.
+            if (other_refusals := _NOT_AN_ENDED_SESSION.get()) is not None:
+                other_refusals.append('foreign_resource')
             return None
 
         if session.kbc_access_expires_at.timestamp() <= time.time() + 60:
