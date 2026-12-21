@@ -3051,36 +3051,45 @@ class TestSimpleOAuthProvider:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('lookup', 'expected'),
+        ('preset', 'lookup', 'expected'),
         [
             (
+                None,
                 mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc)),
                 datetime(2027, 1, 20, tzinfo=timezone.utc),
             ),
-            (mock.AsyncMock(side_effect=httpx.ConnectError('boom')), None),
-            (mock.AsyncMock(return_value=None), None),
+            (None, mock.AsyncMock(side_effect=httpx.ConnectError('boom')), None),
+            (None, mock.AsyncMock(return_value=None), None),
+            (
+                datetime(2027, 1, 10, tzinfo=timezone.utc),
+                mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc)),
+                datetime(2027, 1, 10, tzinfo=timezone.utc),
+            ),
         ],
-        ids=['recorded', 'lookup_fails', 'session_not_listed'],
+        ids=['recorded', 'lookup_fails', 'session_not_listed', 'already_recorded_is_not_looked_up_again'],
     )
     async def test_load_access_token_records_a_missing_refresh_expiry_on_refresh(
         self,
         oauth_provider: SimpleOAuthProvider,
         monkeypatch: pytest.MonkeyPatch,
+        preset: datetime | None,
         lookup: mock.AsyncMock,
         expected: datetime | None,
     ):
         # A session from before the date was stored gets it at its next refresh; a failing lookup never fails the
-        # request.
+        # request. A session that already has the date never calls Connection for it again.
         from keboola_mcp_server import oauth as oauth_module
         from keboola_mcp_server.auth_login import TokenSet
 
-        access_token, _rt, _session = await oauth_provider._session_store.create(
+        access_token, _rt, session = await oauth_provider._session_store.create(
             client_id='foo-client-id',
             user_email=None,
             kbc_access_token='kbc_at_stale',
             kbc_refresh_token='kbc_rt_stale',
             kbc_access_expires_at=datetime.now(timezone.utc),
         )
+        if preset is not None:
+            await oauth_provider._session_store.set_kbc_refresh_expires_at(session.id, preset)
 
         async def _fake_refresh_tokens(storage_api_url: str, *, refresh_token: str, transport=None):
             return TokenSet(access_token='kbc_at_fresh', refresh_token='kbc_rt_fresh', expires_at=time.time() + 3600)
@@ -3091,7 +3100,10 @@ class TestSimpleOAuthProvider:
         loaded = await oauth_provider.load_access_token(access_token)
 
         assert loaded is not None
-        assert lookup.await_args.kwargs['access_token'] == 'kbc_at_fresh'
+        if preset is None:
+            assert lookup.await_args.kwargs['access_token'] == 'kbc_at_fresh'
+        else:
+            lookup.assert_not_awaited()
         assert loaded.kbc_refresh_expires_at == expected
         stored = await oauth_provider._session_store.get_by_access_token(access_token)
         assert stored is not None
