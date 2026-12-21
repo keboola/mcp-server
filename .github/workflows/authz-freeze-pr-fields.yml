@@ -31,14 +31,18 @@ jobs:
           # guidance lines must not satisfy a field; an unterminated comment hides the rest.
           body="$(printf '%s\n' "$PR_BODY" | tr -d '\r' | perl -0777 -pe 's/<!--.*?(?:-->|\z)//gs')"
           class_re='^Class:[[:space:]]*([ABC])([[:space:]]|$)'
-          switch_re='^Switch:[[:space:]]*[^[:space:]]'
+          switch_re='^Switch:[[:space:]]*([^[:space:]].*)$'
           tests_re='^Tests:[[:space:]]*[^[:space:]]'
           class=""
           has_switch=0
+          switch_value=""
           has_tests=0
           while IFS= read -r line; do
             if [[ -z "$class" && "$line" =~ $class_re ]]; then class="${BASH_REMATCH[1]}"; fi
-            if [[ "$line" =~ $switch_re ]]; then has_switch=1; fi
+            if [[ "$line" =~ $switch_re ]]; then
+              has_switch=1
+              if [[ -z "$switch_value" ]]; then switch_value="${BASH_REMATCH[1]}"; fi
+            fi
             if [[ "$line" =~ $tests_re ]]; then has_tests=1; fi
           done <<< "$body"
 
@@ -53,6 +57,10 @@ jobs:
           fi
           if [[ "$has_switch" -eq 0 ]]; then
             echo "::error::Add a line 'Switch: <name and default>' (or 'Switch: none' for class A)."
+            failed=1
+          fi
+          if [[ "$class" == "B" && "${switch_value,,}" =~ ^none([^[:alnum:]]|$) ]]; then
+            echo "::error::Class B is behind a switch; name it instead of 'Switch: none' (none is for class A)."
             failed=1
           fi
           if [[ "$class" == "B" && "$has_tests" -eq 0 ]]; then
