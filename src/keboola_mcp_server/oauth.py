@@ -873,19 +873,25 @@ RECONNECT_MESSAGE = (
 )
 
 
-_SDK_REJECTION_DESCRIPTION = 'error_description="Authentication required"'
+# The generic rejection texts: the MCP SDK's own, and the one FastMCP's RequireAuthMiddleware (the layer the hosted app
+# actually runs) substitutes for it in `_send_auth_error`.
+_GENERIC_REJECTION_DESCRIPTIONS = (
+    'error_description="Authentication required"',
+    'error_description="Authentication failed. The provided bearer token is invalid',
+)
 
 
 class ExpiredSessionMiddleware:
     """Explains a 401 for a presented-but-rejected bearer token.
 
-    The SDK answers any rejected token with `invalid_token` / "Authentication required", which for a connector whose
-    Keboola session reached its lifetime ceiling reads like a transient glitch. The status stays 401 and the
+    FastMCP answers any rejected token with `invalid_token` and a generic description ("Authentication failed. The
+    provided bearer token is invalid, expired, ..."; the bare SDK says "Authentication required"), which for a
+    connector whose Keboola session reached its lifetime ceiling reads like a transient glitch. The status stays 401 and the
     `WWW-Authenticate` challenge keeps its `invalid_token` error and its other parameters (`resource_metadata`),
     because that 401 is what makes an MCP client restart the OAuth flow; only the description changes.
 
-    It acts only on the SDK's generic description, so a 401 that already says something specific is untouched, and a
-    request without a token keeps the SDK's text: that is the normal first contact, not an ended session.
+    It acts only on those generic descriptions, so a 401 that already says something specific is untouched, and a
+    request without a token keeps the original text: that is the normal first contact, not an ended session.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -902,9 +908,11 @@ class ExpiredSessionMiddleware:
             nonlocal held_start
             if message['type'] == 'http.response.start' and message['status'] == 401:
                 challenge = Headers(raw=message['headers']).get('www-authenticate', '')
-                # Only the SDK's own generic rejection: a 401 that already carries a specific description (e.g. a
+                # Only the generic rejection: a 401 that already carries a specific description (e.g. a
                 # refused RFC 8707 resource) is left exactly as it is.
-                if 'error="invalid_token"' in challenge and _SDK_REJECTION_DESCRIPTION in challenge:
+                if 'error="invalid_token"' in challenge and any(
+                    d in challenge for d in _GENERIC_REJECTION_DESCRIPTIONS
+                ):
                     held_start = message
                     return
             if held_start is not None and message['type'] == 'http.response.body':
