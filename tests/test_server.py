@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import MagicMock
@@ -27,6 +28,7 @@ from keboola_mcp_server.mcp import (
     DEFAULT_SESSION_EXPIRY_WARNING_DAYS,
     SESSION_EXPIRED_MESSAGE,
     ServerState,
+    SessionExpiryNoticeMiddleware,
     SessionStateMiddleware,
     _SerializingFunctionTool,
     is_read_only_tool,
@@ -1005,6 +1007,16 @@ def test_session_expiry_warning_days(value: str | None, expected: int | type[Val
             _session_expiry_warning_days(value)
     else:
         assert _session_expiry_warning_days(value) == expected
+
+
+def test_create_server_registers_the_session_expiry_notice() -> None:
+    server = create_server(
+        Config(oauth_session_expiry_warning_days='3'), runtime_info=ServerRuntimeInfo(transport='stdio')
+    )
+
+    notices = [m for m in server.middleware if isinstance(m, SessionExpiryNoticeMiddleware)]
+    assert len(notices) == 1
+    assert notices[0]._warning == timedelta(days=3)
 
 
 @pytest.mark.asyncio
