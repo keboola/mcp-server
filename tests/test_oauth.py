@@ -3182,6 +3182,31 @@ class TestSimpleOAuthProvider:
         assert stored.kbc_refresh_expires_at == expected
 
     @pytest.mark.asyncio
+    async def test_load_access_token_without_a_refresh_does_not_look_up_the_refresh_expiry(
+        self, oauth_provider: SimpleOAuthProvider, monkeypatch: pytest.MonkeyPatch
+    ):
+        # The sessions list is audited by Connection: a live token whose date is still unknown must not trigger it on
+        # the /mcp requests that need no refresh; only the hourly refresh looks it up.
+        from keboola_mcp_server import oauth as oauth_module
+
+        access_token, _rt, _session = await oauth_provider._session_store.create(
+            client_id='foo-client-id',
+            user_email=None,
+            kbc_access_token='kbc_at_live',
+            kbc_refresh_token='kbc_rt_live',
+            kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        lookup = mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc))
+        monkeypatch.setattr(oauth_module, 'fetch_refresh_expiry', lookup)
+
+        for _ in range(3):
+            loaded = await oauth_provider.load_access_token(access_token)
+            assert loaded is not None
+            assert loaded.kbc_refresh_expires_at is None
+
+        lookup.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'error',
         [
