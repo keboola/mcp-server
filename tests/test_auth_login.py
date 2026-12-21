@@ -253,8 +253,22 @@ async def test_introspect_token_parses_projects() -> None:
         ),
         # it is not listed at all
         ([{'data': [{'isCurrent': False}], 'links': {'next': None}}], [None], None),
+        # every call is audited: the walk stops after five pages although `next` keeps going, and the current session
+        # on the sixth page is never reached
+        (
+            [
+                {
+                    'data': [{'isCurrent': False}],
+                    'links': {'next': f'{STACK}/v1/auth/sessions?page%5Blimit%5D=200&page%5Bafter%5D=CURSOR{n}'},
+                }
+                for n in range(1, 6)
+            ]
+            + [{'data': [{'isCurrent': True, 'refreshTokenExpiresAt': '2027-01-20T10:00:00+00:00'}], 'links': {}}],
+            [None, 'CURSOR1', 'CURSOR2', 'CURSOR3', 'CURSOR4'],
+            None,
+        ),
     ],
-    ids=['first_page', 'second_page', 'not_listed'],
+    ids=['first_page', 'second_page', 'not_listed', 'stops_after_five_pages'],
 )
 async def test_fetch_refresh_expiry_reads_the_current_session(
     pages: list[dict], expected_after: list[str | None], expected: str | None
