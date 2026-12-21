@@ -24,6 +24,7 @@ from keboola_mcp_server import auth_login, cli
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
 from keboola_mcp_server.mcp import (
+    DEFAULT_SESSION_EXPIRY_WARNING_DAYS,
     SESSION_EXPIRED_MESSAGE,
     ServerState,
     SessionStateMiddleware,
@@ -980,6 +981,30 @@ def test_parse_positive_int(value: str | None, expected: int | type[ValueError] 
             _parse_positive_int('my_setting', value)
     else:
         assert _parse_positive_int('my_setting', value) == expected
+
+
+@pytest.mark.parametrize(
+    ('value', 'expected'),
+    [
+        (None, DEFAULT_SESSION_EXPIRY_WARNING_DAYS),
+        ('', DEFAULT_SESSION_EXPIRY_WARNING_DAYS),
+        ('  ', DEFAULT_SESSION_EXPIRY_WARNING_DAYS),
+        ('0', 0),
+        (' 3 ', 3),
+        ('-1', ValueError),
+        ('abc', ValueError),
+        ('1.5', ValueError),
+    ],
+    ids=['unset', 'empty', 'blank', 'zero_disables', 'padded', 'negative', 'not_a_number', 'not_an_integer'],
+)
+def test_session_expiry_warning_days(value: str | None, expected: int | type[ValueError]) -> None:
+    from keboola_mcp_server.server import _session_expiry_warning_days
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match='KBC_OAUTH_SESSION_EXPIRY_WARNING_DAYS must be a non-negative integer'):
+            _session_expiry_warning_days(value)
+    else:
+        assert _session_expiry_warning_days(value) == expected
 
 
 @pytest.mark.asyncio
