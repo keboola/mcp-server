@@ -264,6 +264,50 @@ class TestDatabaseUnavailableMiddleware:
             assert response.content.decode() == original
             assert response.headers['www-authenticate'] == challenge
 
+    @pytest.mark.parametrize(
+        ('request_headers', 'rewritten'),
+        [
+            ({'Authorization': 'Bearer dead-token'}, True),
+            # no credentials and a non-Bearer scheme are not a rejected token: FastMCP's missing-auth challenge stays
+            ({}, False),
+            ({'Authorization': 'Basic Zm9vOmJhcg=='}, False),
+        ],
+        ids=['rejected_bearer', 'no_token', 'basic_scheme'],
+    )
+    def test_expired_session_middleware_rewrites_the_challenge_fastmcp_emits(
+        self, request_headers: dict[str, str], rewritten: bool
+    ) -> None:
+        from fastmcp.server.auth.middleware import RequireAuthMiddleware
+        from pydantic import AnyHttpUrl
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        async def inner(scope, receive, send):
+            await PlainTextResponse('should not be reached')(scope, receive, send)
+
+        # The same guard FastMCP puts in front of the /mcp endpoint; with no AuthenticationMiddleware in front of it,
+        # every presented bearer token is a rejected one.
+        guarded = RequireAuthMiddleware(
+            inner, [], AnyHttpUrl('https://mcp/.well-known/oauth-protected-resource'), challenge_scopes=['scope']
+        )
+        app = Starlette(routes=[Route('/mcp', guarded)], middleware=[Middleware(ExpiredSessionMiddleware)])
+        response = TestClient(app).get('/mcp', headers=request_headers)
+
+        assert response.status_code == 401
+        challenge = response.headers['www-authenticate']
+        if rewritten:
+            assert response.json() == {'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}
+            assert challenge.startswith(f'Bearer error="invalid_token", error_description="{RECONNECT_MESSAGE}"')
+            assert 'resource_metadata="https://mcp/.well-known/oauth-protected-resource"' in challenge
+            assert 'scope="scope"' in challenge
+            assert int(response.headers['content-length']) == len(response.content)
+        else:
+            assert 'error=' not in challenge
+            assert RECONNECT_MESSAGE not in challenge
+
     @pytest.mark.asyncio
     async def test_translates_database_unavailable_error_to_503(self) -> None:
         from starlette.applications import Starlette
