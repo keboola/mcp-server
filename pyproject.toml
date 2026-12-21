@@ -139,7 +139,7 @@ labels = { cs-fix = ["ruff-fix"], cs = ["ruff"] }
 
 [tool.tox.env_run_base]
 description = "Run tests"
-extras = ["tests"]
+extras = ["tests", "otel"]
 package = "wheel"
 wheel_build_env = ".pkg"
 commands = [

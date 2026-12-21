@@ -666,10 +666,13 @@ async def run_server(args: list[str] | None = None) -> None:
         fastmcp_logger.setLevel(logging.NOTSET)
         logging.config.fileConfig(log_config, disable_existing_loggers=False)
     else:
+        # `force`: under `opentelemetry-instrument` with log correlation the logging instrumentation has already
+        # configured the root logger (at INFO), which would make this call a no-op and ignore `--log-level`.
         logging.basicConfig(
             format='%(asctime)s %(name)s %(levelname)s: %(message)s',
             level=parsed_args.log_level,
             stream=sys.stderr,
+            force=True,
         )
 
     if parsed_args.command == 'login':

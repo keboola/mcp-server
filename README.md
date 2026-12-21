@@ -608,9 +608,11 @@ OTEL_PROPAGATORS=tracecontext OTEL_PYTHON_LOG_CORRELATION=true OTEL_SEMCONV_STAB
 uv run --extra otel opentelemetry-instrument python -m keboola_mcp_server.cli --transport streamable-http
 ```
 
-- Each HTTP request is one trace: the Starlette server span, FastMCP's own span of the MCP method (e.g.
-  `tools/call get_buckets`) and a client span per outbound Keboola API or Postgres call. JSON log lines carry
-  `otelTraceID` / `otelSpanID`.
+- Each HTTP request produces a Starlette server span, FastMCP's own span of the MCP method (e.g.
+  `tools/call get_buckets`) and a client span per outbound Keboola API or Postgres call. Which trace they join is
+  decided by the incoming context: a `traceparent` header makes them part of the caller's trace, and trace context in
+  an MCP request's `_meta` becomes the parent of FastMCP's span (the HTTP span is then kept as a link). Without
+  incoming context each request starts a new trace. JSON log lines carry `otelTraceID` / `otelSpanID`.
 - Without `opentelemetry-instrument` (the default `ENTRYPOINT`, `uvx`, stdio) nothing is traced or exported.
 - `OTEL_EXPORTER_OTLP_TIMEOUT` is in seconds in OpenTelemetry Python.
 - On shutdown the server's and the router's lifespans flush the queued spans (`flush_traces` in `telemetry.py`).
