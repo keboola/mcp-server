@@ -753,19 +753,20 @@ class TestTraceFlushOnShutdown:
 
 
 class TestDefaultLogging:
-    """Without a log config file the server logs to stderr at `--log-level`, also under `opentelemetry-instrument`,
-    whose logging instrumentation has already given the root logger a handler at INFO."""
+    """Without a log config file `--log-level` applies, also under `opentelemetry-instrument`, whose logging
+    instrumentation has already given the root logger a handler: that handler is kept and no stderr handler is added;
+    a root logger without handlers gets one on stderr."""
 
     @pytest.mark.parametrize('existing_handler', [True, False], ids=['handler_present', 'no_handler'])
     def test_log_level_applies(self, existing_handler: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-        from keboola_mcp_server.cli import _configure_default_logging
+        from keboola_mcp_server.cli import configure_default_logging
 
         root = logging.getLogger()
         handler = logging.StreamHandler(io.StringIO())
         monkeypatch.setattr(root, 'handlers', [handler] if existing_handler else [])
         monkeypatch.setattr(root, 'level', logging.INFO)
 
-        _configure_default_logging('DEBUG')
+        configure_default_logging('DEBUG')
 
         assert root.level == logging.DEBUG
         if existing_handler:

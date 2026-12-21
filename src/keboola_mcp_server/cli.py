@@ -645,12 +645,13 @@ async def _run_router(*, host: str, port: int, log_config: pathlib.Path | None) 
     await uvicorn.Server(config).serve()
 
 
-def _configure_default_logging(log_level: str) -> None:
-    """Logs to stderr at `log_level` when no log config file is given.
+def configure_default_logging(log_level: str) -> None:
+    """Configures logging when no log config file is given: sets the root logger's level to `log_level` and adds a
+    stderr handler only when the root logger has no handlers yet.
 
-    `basicConfig` adds its handler only to a root logger without handlers. Under `opentelemetry-instrument` with log
-    correlation the logging instrumentation has already added one at INFO, which is kept, so the level is set
-    explicitly too.
+    Handlers already on the root logger are kept with their destinations and thresholds, e.g. the one that the logging
+    instrumentation adds under `opentelemetry-instrument` with log correlation, which would otherwise leave the level
+    at INFO and ignore `--log-level`.
     """
     logging.basicConfig(format='%(asctime)s %(name)s %(levelname)s: %(message)s', level=log_level, stream=sys.stderr)
     logging.getLogger().setLevel(log_level)
@@ -677,7 +678,7 @@ async def run_server(args: list[str] | None = None) -> None:
         fastmcp_logger.setLevel(logging.NOTSET)
         logging.config.fileConfig(log_config, disable_existing_loggers=False)
     else:
-        _configure_default_logging(parsed_args.log_level)
+        configure_default_logging(parsed_args.log_level)
 
     if parsed_args.command == 'login':
         await _run_login(
