@@ -409,7 +409,7 @@ def create_server(
     mcp = KeboolaMcpServer(
         name='Keboola MCP Server',
         instructions=(
-            'This server supports multi-project mode for stack-wide Keboola Legacy Storage tokens '
+            'This server supports multi-project mode for stack-wide Keboola programmatic tokens '
             '(kbc_at_/kbc_pat_). A session may already be pre-scoped -- e.g. the user chose specific '
             'projects at `login` time, or the token can only reach one project -- in which case data '
             'tools work immediately with no further action needed. Do NOT call "get_accessible_projects" '
