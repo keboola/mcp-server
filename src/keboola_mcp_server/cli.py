@@ -73,7 +73,7 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
             '"eu-central-1", use: https://connection.eu-central-1.keboola.com'
         ),
     )
-    parser.add_argument('--storage-token', metavar='STR', help='Keboola API token. For CI and unattended runs, create one in Settings → API tokens in your project.')
+    parser.add_argument('--storage-token', metavar='STR', help='Keboola Legacy Storage token. For CI and unattended runs, create one in Settings → Legacy Storage tokens in your project.')
     parser.add_argument('--workspace-schema', metavar='STR', help='Keboola Storage API workspace schema.')
     parser.add_argument('--workspace-id', metavar='STR', help='Keboola Storage API workspace ID.')
     parser.add_argument('--host', default='localhost', metavar='STR', help='The host to listen on.')

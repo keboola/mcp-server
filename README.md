@@ -165,7 +165,7 @@ refuses, `query_data` returns as an error.
   `The statement failed. Its error text is not shown for a workspace with row-level security`.
 - **Who is the reader.** The Query Service resolves the reader from the administrator's own token of the project: the
   programmatic token this server forwards (`kbc_at_` / `kbc_pat_`, including the child PAT of a multi-project scope,
-  sent with `X-KBC-ProjectId`) or your own API token. Any other token (an integration, a data
+  sent with `X-KBC-ProjectId`) or your own Legacy Storage token. Any other token (an integration, a data
   app, Kai) names no end user, has no verified identity and reads nothing from a governed table. The administrator's
   subject is `keboola|<adminId>` and the identity carries no groups, so group rules never match.
 - **Bindings.** Without a binding a workspace gets every policy of the project, and this server never creates one. To
@@ -251,7 +251,7 @@ switch to `/mcp` and sign in with the account that now owns it.
 
 #### Authenticating without a browser
 
-For CI and unattended runs where a browser login isn't possible, use a Keboola [API token](https://help.keboola.com/management/project/tokens/) from **Settings → API tokens** in your project. A dedicated token per tool with a description (for example `kbagent - <name>`) is recommended. Set it as `KBC_STORAGE_TOKEN` (env var) or send the `X-StorageAPI-Token` header — together with `KBC_PROJECT_ID` (or the `X-KBC-ProjectId` header) to select the project. On HTTP transports these can be supplied per request as headers, so each request carries its own credentials.
+For CI and unattended runs where a browser login isn't possible, use a Keboola [Legacy Storage token](https://help.keboola.com/management/project/tokens/) from **Settings → Legacy Storage tokens** in your project. A dedicated token per tool with a description (for example `kbagent - <name>`) is recommended. Set it as `KBC_STORAGE_TOKEN` (env var) or send the `X-StorageAPI-Token` header — together with `KBC_PROJECT_ID` (or the `X-KBC-ProjectId` header) to select the project. On HTTP transports these can be supplied per request as headers, so each request carries its own credentials.
 
 ### KBC_WORKSPACE_ID
 
@@ -459,7 +459,7 @@ uvx keboola_mcp_server --transport streamable-http
 
 ### Option D: Using Docker
 
-A container can't open a browser, so for CI and unattended runs authenticate with an API token (see [Authenticating without a browser](#authenticating-without-a-browser)): set `KBC_STORAGE_TOKEN` to a Keboola API token from **Settings → API tokens** and `KBC_PROJECT_ID` to the target project. (Over HTTP you can instead pass `X-StorageAPI-Token` / `X-KBC-ProjectId` headers per request and omit these.)
+A container can't open a browser, so for CI and unattended runs authenticate with a Legacy Storage token (see [Authenticating without a browser](#authenticating-without-a-browser)): set `KBC_STORAGE_TOKEN` to a Keboola Legacy Storage token from **Settings → Legacy Storage tokens** and `KBC_PROJECT_ID` to the target project. (Over HTTP you can instead pass `X-StorageAPI-Token` / `X-KBC-ProjectId` headers per request and omit these.)
 
 ```shell
 docker pull keboola/mcp-server:latest
