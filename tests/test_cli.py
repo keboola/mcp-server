@@ -675,9 +675,13 @@ class TestTraceFlushOnShutdown:
     the SDK's atexit export never runs when uvicorn re-raises SIGTERM and the process dies by the signal."""
 
     @pytest.mark.parametrize('app', ['server', 'router'])
-    @pytest.mark.parametrize('with_sdk', [True, False], ids=['sdk', 'api_only'])
+    @pytest.mark.parametrize(
+        ('with_sdk', 'teardown_fails'),
+        [(True, False), (True, True), (False, False)],
+        ids=['sdk', 'sdk_teardown_fails', 'api_only'],
+    )
     def test_lifespan_exports_queued_spans_after_teardown(
-        self, app: str, with_sdk: bool, monkeypatch: pytest.MonkeyPatch
+        self, app: str, with_sdk: bool, teardown_fails: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import httpx
         from opentelemetry import trace
@@ -710,6 +714,8 @@ class TestTraceFlushOnShutdown:
                 span = tracer.start_span('teardown')
                 span.end()
                 teardown_spans.append(span.get_span_context().span_id)
+                if teardown_fails:
+                    raise RuntimeError('teardown failed')
 
             # Spans ended during each app's own teardown: the server's Keboola lifespan, every one of the router's
             # upstream clients.
@@ -739,10 +745,13 @@ class TestTraceFlushOnShutdown:
                 monkeypatch.setattr(httpx.AsyncClient, 'aclose', tracing_aclose)
                 client = router_client()
 
-            with client:
-                with tracer.start_as_current_span('request'):
-                    assert client.get('/health-check').status_code == 200
-                assert exporter.get_finished_spans() == ()
+            with contextlib.ExitStack() as checks:
+                if teardown_fails:
+                    checks.enter_context(pytest.raises(RuntimeError, match='teardown failed'))
+                with client:
+                    with tracer.start_as_current_span('request'):
+                        assert client.get('/health-check').status_code == 200
+                    assert exporter.get_finished_spans() == ()
 
             exported = exporter.get_finished_spans()
             assert 'request' in [span.name for span in exported]

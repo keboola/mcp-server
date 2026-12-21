@@ -352,10 +352,12 @@ def create_router_app(
         try:
             yield
         finally:
-            await upstream.aclose()
-            for client in mcp_upstreams.values():
-                await client.aclose()
-            flush_traces()
+            try:
+                await upstream.aclose()
+                for client in mcp_upstreams.values():
+                    await client.aclose()
+            finally:
+                flush_traces()
 
     limits: dict[str, int] = {}
     if settings.authorize_rate_limit_per_ip:

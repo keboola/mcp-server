@@ -333,11 +333,13 @@ def build_http_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        async with contextlib.AsyncExitStack() as stack:
-            for _inner_app in mount_paths.values():
-                await stack.enter_async_context(_inner_app.lifespan(_app))
-            yield
-        flush_traces()
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                for _inner_app in mount_paths.values():
+                    await stack.enter_async_context(_inner_app.lifespan(_app))
+                yield
+        finally:
+            flush_traces()
 
     app = Starlette(
         middleware=[
