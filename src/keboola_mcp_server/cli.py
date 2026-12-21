@@ -34,6 +34,7 @@ from keboola_mcp_server.mcp import (
 )
 from keboola_mcp_server.server import CustomRoutes, create_server
 from keboola_mcp_server.session_store import DatabaseUnavailableError
+from keboola_mcp_server.telemetry import flush_traces
 
 LOG = logging.getLogger(__name__)
 
@@ -336,6 +337,7 @@ def build_http_app(
             for _inner_app in mount_paths.values():
                 await stack.enter_async_context(_inner_app.lifespan(_app))
             yield
+        flush_traces()
 
     app = Starlette(
         middleware=[

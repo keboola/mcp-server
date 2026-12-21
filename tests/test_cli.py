@@ -667,6 +667,36 @@ class TestLegacySsePath:
         )
 
 
+class TestTraceFlushOnShutdown:
+    """The server's and the router's lifespans export the queued spans on shutdown, because the SDK's atexit export
+    never runs when uvicorn re-raises SIGTERM and the process dies by the signal."""
+
+    @pytest.mark.parametrize('app', ['server', 'router'])
+    @pytest.mark.parametrize('with_sdk', [True, False], ids=['sdk', 'api_only'])
+    def test_lifespan_flushes_traces(self, app: str, with_sdk: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        from opentelemetry import trace
+        from opentelemetry.trace import NoOpTracerProvider
+
+        from tests.router.helpers import router_client
+
+        # `opentelemetry-instrument` installs the SDK provider (it has `force_flush`); without it the API's no-op
+        # provider has none, and shutting down must still work.
+        provider = NoOpTracerProvider()
+        if with_sdk:
+            provider = MagicMock(wraps=provider)
+            provider.force_flush = MagicMock()
+        monkeypatch.setattr(trace, 'get_tracer_provider', lambda: provider)
+
+        client = _http_client(Config(storage_api_url=STACK)) if app == 'server' else router_client()
+        with client:
+            assert client.get('/health-check').status_code == 200
+            if with_sdk:
+                provider.force_flush.assert_not_called()
+
+        if with_sdk:
+            provider.force_flush.assert_called_once_with()
+
+
 class TestDirectoryToolProfile:
     @pytest.mark.parametrize(
         ('session_resource', 'expect_profile'),
