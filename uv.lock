@@ -1214,6 +1214,7 @@ otel = [
     { name = "opentelemetry-sdk" },
 ]
 tests = [
+    { name = "opentelemetry-sdk" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -1244,6 +1245,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-logging", marker = "extra == 'otel'", specifier = "==0.66b2" },
     { name = "opentelemetry-instrumentation-starlette", marker = "extra == 'otel'", specifier = "==0.66b2" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = "==1.45.2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'tests'", specifier = "==1.45.2" },
     { name = "pydantic", specifier = "~=2.14.0" },
     { name = "pyjwt", specifier = "~=2.13" },
     { name = "pytest", marker = "extra == 'tests'", specifier = "~=9.0" },
