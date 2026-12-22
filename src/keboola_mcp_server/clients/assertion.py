@@ -84,6 +84,8 @@ class Assertion:
     project_id: int
     expires_at: float
     """`time.monotonic()` deadline."""
+    user_id: int | None = None
+    """The person behind the credential; None for a Storage token of no person."""
 
 
 class AssertionExchanger:
@@ -142,6 +144,7 @@ class AssertionExchanger:
             token = answer['access_token']
             expires_in = int(answer['expires_in'])
             bound_project_id = int(answer['projectId'])
+            user_id = int(answer['userId']) if answer.get('userId') else None
             if not isinstance(token, str) or not token.startswith(ASSERTION_PREFIX) or expires_in <= 0:
                 raise ValueError('not an assertion')
             if project_id is not None and bound_project_id != project_id:
@@ -151,7 +154,9 @@ class AssertionExchanger:
                 'Connection answered the credential exchange with an unusable assertion.',
                 status_code=int(HTTPStatus.BAD_GATEWAY),
             ) from None
-        return Assertion(token=token, project_id=bound_project_id, expires_at=requested_at + expires_in)
+        return Assertion(
+            token=token, project_id=bound_project_id, expires_at=requested_at + expires_in, user_id=user_id
+        )
 
     async def _post(self, headers: dict[str, str], body: dict[str, object]) -> httpx.Response:
         """Sends the exchange, repeating it after a transient failure; it changes nothing in Connection."""
@@ -202,6 +207,7 @@ class AssertionBroker:
         self._client_ip = client_ip
         self._assertions: dict[tuple[str, int | None], Assertion] = {}
         self._locks: dict[tuple[str, int | None], asyncio.Lock] = {}
+        self._failures: dict[tuple[str, int | None], tuple[int, AssertionExchangeError]] = {}
 
     @property
     def storage_api_url(self) -> str:
@@ -214,12 +220,21 @@ class AssertionBroker:
 
     async def get(self, credential: str, project_id: int | None) -> Assertion:
         key = (credential, project_id)
+        failures_before, _ = self._failures.get(key, (0, None))
         async with self._locks.setdefault(key, asyncio.Lock()):
             assertion = self._assertions.get(key)
             if assertion is None or assertion.expires_at - time.monotonic() <= RENEW_BEFORE_EXPIRY_SECONDS:
-                assertion = await self._exchanger.exchange(
-                    credential=credential, project_id=project_id, client_ip=self._client_ip
-                )
+                failures, failure = self._failures.get(key, (0, None))
+                # An exchange that failed while this request waited answers it too; a later one tries again.
+                if failure is not None and failures != failures_before:
+                    raise AssertionExchangeError(str(failure), status_code=failure.status_code, code=failure.code)
+                try:
+                    assertion = await self._exchanger.exchange(
+                        credential=credential, project_id=project_id, client_ip=self._client_ip
+                    )
+                except AssertionExchangeError as e:
+                    self._failures[key] = (failures + 1, e)
+                    raise
                 self._assertions[key] = assertion
             return assertion
 

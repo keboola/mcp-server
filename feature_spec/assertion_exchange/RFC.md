@@ -25,7 +25,11 @@ Behind `KEBOOLA_MCP_ASSERTION_ENABLED` (deployment level, off unless set). Off: 
 * A failed exchange ends the call, after a short retry when the connection failed or dropped or Connection answered 502 to
   504. There is no fallback to the credential or to another identity.
 * A Kai scope that cannot be read back refuses every tool but the bootstrap ones; a listing and the preview
-  route send nothing. `tools/list` reads the scope too.
+  route send nothing. `tools/list` reads the scope too, and mints the read-only token of a read-only one. A
+  listing whose client may send nothing keeps the semantic tools: it cannot tell whether there are models.
+* A personal access token in a Kai conversation: introspection refuses it, so its person is the `userId` of its
+  own exchange, and the token goes to no service. Without a person, read tools run and write tools are refused.
+* Requests waiting for an exchange that fails get that failure; a later request tries again.
 * The preview route takes the project from the confirmed scope and refuses one outside it. It does not see a
   scope carried only in `scope_token`: such a preview exchanges the caller's credential on a read-only client.
 * Step-up requests name their one right in `X-KBC-Service-Scope` (`storage:config:create`,

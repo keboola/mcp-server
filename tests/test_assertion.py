@@ -32,7 +32,13 @@ from keboola_mcp_server.clients.assertion import (
 )
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo, assertion_enabled
-from keboola_mcp_server.mcp import ServerState, SessionStateMiddleware, is_read_only_tool, is_semantic_tool
+from keboola_mcp_server.mcp import (
+    SEMANTIC_TOOL_NAMES,
+    ServerState,
+    SessionStateMiddleware,
+    is_read_only_tool,
+    is_semantic_tool,
+)
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import forwarded_address
 from keboola_mcp_server.preview import preview_config_diff
@@ -44,6 +50,7 @@ from keboola_mcp_server.workspace import WorkspaceManager, _SnowflakeWorkspace
 STACK = 'https://connection.test.keboola.com'
 EXCHANGE_URL = f'{STACK}/manage/internal/auth-bridge/assertions/exchange'
 PAT = 'kbc_pat_caller-secret'
+SESSION = 'kbc_at_session-secret'
 SCOPED = 'kbc_at_scoped-secret'
 STORAGE_TOKEN = '123-456-storage-secret'
 SA_JWT = 'sa.jwt.value'
@@ -55,6 +62,8 @@ class _FakeStack:
     expires_in: int = 300
     refuse_with: httpx.Response | None = None
     role: str = 'admin'
+    user_id: str = '42'
+    has_models: bool = False
     requests: list[httpx.Request] = field(default_factory=list)
     issued: list[tuple[str, int, str]] = field(default_factory=list)
     """(credential, project, assertion)"""
@@ -71,8 +80,16 @@ class _FakeStack:
             token = f'kbc_txn_{len(self.issued)}'
             self.issued.append((credential, project_id, token))
             return httpx.Response(
-                200, json={'access_token': token, 'expires_in': self.expires_in, 'projectId': project_id}
+                200,
+                json={
+                    'access_token': token,
+                    'expires_in': self.expires_in,
+                    'projectId': project_id,
+                    'userId': self.user_id,
+                },
             )
+        if self.has_models and request.url.host.startswith('metastore.'):
+            return httpx.Response(200, json={'data': [{'type': 'semantic-model', 'id': 'model-1'}]})
         if url.endswith('/tokens/verify'):
             return httpx.Response(
                 200, json={'owner': {'id': self.project_id, 'features': []}, 'admin': {'role': self.role}}
@@ -342,9 +359,9 @@ def _use_scope(monkeypatch: pytest.MonkeyPatch, scope: SessionScope) -> None:
     monkeypatch.setattr(SessionStateMiddleware, '_read_scope_from_request', classmethod(lambda *_: scope))
 
 
-def _mint(monkeypatch: pytest.MonkeyPatch, *, succeeds: bool) -> None:
+def _mint(monkeypatch: pytest.MonkeyPatch, *, succeeds: bool, parent: str = PAT) -> None:
     async def _exchange_scoped_token(url, *, subject_token, project_ids, read_only):
-        assert (subject_token, read_only) == (PAT, True)
+        assert (subject_token, read_only) == (parent, True)
         if not succeeds:
             raise RuntimeError('refused')
         return type('T', (), {'access_token': SCOPED, 'expires_at': time.time() + 3600, 'read_only': read_only})()
@@ -542,7 +559,8 @@ def _kai(monkeypatch: pytest.MonkeyPatch, *, stored: KaiScope | None, introspect
     monkeypatch.setattr('keboola_mcp_server.tools.project.introspect_token', AsyncMock(return_value=introspection))
 
 
-KAI = {'conversation_id': 'conv-1', 'postgres_dsn': 'postgresql://unused'}
+# Kai sends a session token; introspection refuses a personal access token.
+KAI = {'conversation_id': 'conv-1', 'postgres_dsn': 'postgresql://unused', 'storage_token': SESSION}
 
 
 class TestScopeAndExchangeBounds:
@@ -563,16 +581,89 @@ class TestScopeAndExchangeBounds:
         assert stack.requests == []
 
     @pytest.mark.asyncio
-    async def test_listing_of_a_read_only_kai_conversation_exchanges_no_parent(
-        self, stack, switch_on, monkeypatch
-    ) -> None:
+    @pytest.mark.parametrize('mint_succeeds', [True, False])
+    async def test_listing_of_a_read_only_kai_conversation(self, stack, switch_on, monkeypatch, mint_succeeds) -> None:
+        stack.has_models = True
         _kai(monkeypatch, stored=KaiScope(project_ids=[123], read_only=True, confirmed=True))
-        _mint(monkeypatch, succeeds=True)
+        _mint(monkeypatch, succeeds=mint_succeeds, parent=SESSION)
 
         async with Client(_server(**KAI)) as mcp_client:
-            assert await mcp_client.list_tools()
+            names = {tool.name for tool in await mcp_client.list_tools()}
 
-        assert {credential for credential, _, _ in stack.issued} <= {SCOPED}
+        assert names & SEMANTIC_TOOL_NAMES
+        assert 'update_descriptions' not in names
+        assert {credential for credential, _, _ in stack.issued} == ({SCOPED} if mint_succeeds else set())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('stored_read_only', 'user_id', 'write_refusal', 'read_subject'),
+        [
+            (None, '42', None, PAT),
+            (True, '42', 'scoped read-only', SCOPED),
+            (True, '', 'personal access token', PAT),
+        ],
+        ids=['no_stored_scope', 'stored_read_only', 'person_unknown'],
+    )
+    async def test_personal_access_token_in_a_kai_conversation(
+        self, stack, switch_on, monkeypatch, stored_read_only, user_id, write_refusal, read_subject
+    ) -> None:
+        stack.user_id = user_id
+        store = AsyncMock()
+        store.get.return_value = (
+            None if stored_read_only is None else KaiScope(project_ids=[123], read_only=True, confirmed=True)
+        )
+        monkeypatch.setattr('keboola_mcp_server.server.PostgresKaiScopeStore', lambda *_: store)
+        request = httpx.Request('GET', STACK)
+        monkeypatch.setattr(
+            'keboola_mcp_server.mcp.introspect_token',
+            AsyncMock(
+                side_effect=httpx.HTTPStatusError(
+                    'refused', request=request, response=httpx.Response(403, request=request)
+                )
+            ),
+        )
+        _mint(monkeypatch, succeeds=True)
+
+        async with Client(_server(**{**KAI, 'storage_token': PAT})) as mcp_client:
+            names = {tool.name for tool in await mcp_client.list_tools()}
+            write = await mcp_client.call_tool_mcp(
+                'update_descriptions', {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}]}
+            )
+            written = [r for r in stack.downstream if '/metadata' in r.url.path]
+            stack.requests.clear()
+            read = await mcp_client.call_tool_mcp('get_buckets', {})
+
+        assert ('update_descriptions' in names) is (write_refusal is None)
+        assert bool(written) is (write_refusal is None), write.content[0].text
+        if write_refusal:
+            assert write_refusal in write.content[0].text
+        assert not read.isError, read.content[0].text
+        _assert_only_assertions_of(stack, read_subject)
+        _assert_no_credential(_services(stack), PAT)
+        if user_id:
+            store.get.assert_awaited_with('conv-1', 42)
+
+    @pytest.mark.asyncio
+    async def test_waiting_requests_share_one_failed_exchange(self, stack, sa_token_path, monkeypatch) -> None:
+        monkeypatch.setattr(assertion_module, 'RETRY_DELAYS_SECONDS', (0, 0))
+        sent = []
+
+        async def _fail(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            await asyncio.sleep(0)
+            raise httpx.ConnectError('down', request=request)
+
+        stack.handle = _fail
+        broker = _broker(sa_token_path)
+
+        results = await asyncio.gather(*(broker.get(PAT, 123) for _ in range(3)), return_exceptions=True)
+
+        assert [type(r) for r in results] == [AssertionExchangeError] * 3
+        assert len(sent) == 3
+        # A later request tries again.
+        with pytest.raises(AssertionExchangeError):
+            await broker.get(PAT, 123)
+        assert len(sent) == 6
 
     @pytest.mark.asyncio
     async def test_project_listing_of_a_read_only_scope_only_verifies_with_the_parent(
@@ -645,7 +736,7 @@ class TestScopeAndExchangeBounds:
     @pytest.mark.asyncio
     async def test_preview_of_an_unreadable_kai_scope_is_refused(self, stack, switch_on, monkeypatch) -> None:
         _kai(monkeypatch, stored=None)
-        app = await _preview_app(Config(storage_api_url=STACK, storage_token=PAT, project_id='123', **KAI))
+        app = await _preview_app(Config(storage_api_url=STACK, project_id='123', **KAI))
         app.state.server_state = ServerState(
             config=app.state.server_state.config,
             runtime_info=ServerRuntimeInfo(transport='stdio'),
@@ -698,35 +789,16 @@ class TestScopeAndExchangeBounds:
     async def test_failed_poll_cancels_the_query_only_with_assertions(self, assertions, cancel_fails) -> None:
         workspace = _SnowflakeWorkspace(1, 'schema', Mock(spec=KeboolaClient, uses_assertions=assertions))
         query_client = AsyncMock()
+        query_client.submit_job.return_value = 'job-1'
         query_client.get_job_status.side_effect = AssertionExchangeError('renewal failed', status_code=502)
         if cancel_fails:
             query_client.cancel_job.side_effect = AssertionExchangeError('still down', status_code=502)
         workspace._qsclient = query_client
 
         with pytest.raises(AssertionExchangeError, match='renewal failed'):
-            await workspace._polled_job_status('job-1')
+            await workspace.execute_query('SELECT 1')
 
-        assert query_client.cancel_job.await_count == int(assertions)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(('assertions', 'kept'), [(True, None), (False, 'kbc_at_reminted')])
-    async def test_writable_remint_of_a_read_only_scope(
-        self, stack, sa_token_path, monkeypatch, assertions, kept
-    ) -> None:
-        if assertions:
-            monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
-
-        async def _writable(url, *, subject_token, project_ids, read_only):
-            return type('T', (), {'access_token': 'kbc_at_reminted', 'expires_at': 2.0, 'read_only': False})()
-
-        monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _writable)
-        scope = SessionScope(project_ids=[123], read_only=True, scoped_token=SCOPED, scoped_expires_at=1.0)
-
-        _, refreshed = await SessionStateMiddleware._resolve_local_tokens(
-            Config(storage_api_url=STACK, storage_token=PAT), scope
-        )
-
-        assert refreshed.scoped_token == kept
+        assert [c.args[0] for c in query_client.cancel_job.await_args_list] == (['job-1'] if assertions else [])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('failure', ['connection_error', 502, 503, 504])

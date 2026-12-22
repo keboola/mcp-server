@@ -3,6 +3,7 @@ import dataclasses
 import logging
 from typing import Any, cast
 
+import httpx
 import jsonschema
 import pydantic
 import yaml
@@ -15,6 +16,7 @@ from keboola_mcp_server.clients import KeboolaClient
 from keboola_mcp_server.clients.auth_bridge import caller_credential
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
 from keboola_mcp_server.mcp import (
+    SESSION_EXPIRED_MESSAGE,
     ServerState,
     SessionStateMiddleware,
     ToolsFilteringMiddleware,
@@ -327,9 +329,12 @@ async def preview_config_diff(rq: Request) -> Response:
     if broker is not None:
         parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
         try:
-            scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
+            scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state, broker=broker)
         except KaiScopeUnreadable as e:
             return JSONResponse(status_code=403, content={'message': str(e)})
+        except httpx.HTTPStatusError:
+            # Only an expired or revoked token leaves the scope lookup as a status error.
+            return JSONResponse(status_code=401, content={'message': SESSION_EXPIRED_MESSAGE})
         # As for a tool call, the confirmed scope bounds the project, not the caller's header.
         if scope is not None and scope.project_ids:
             if not config.project_id:

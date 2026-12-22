@@ -477,6 +477,11 @@ class KeboolaClient:
         return self._assertion is not None
 
     @property
+    def assertion_refused(self) -> bool:
+        """True when this client may send nothing."""
+        return self._assertion is not None and self._assertion.refusal is not None
+
+    @property
     def assertion_broker(self) -> AssertionBroker | None:
         """The assertions of the current request, for building further clients of the same caller."""
         return self._assertion.broker if self._assertion else None

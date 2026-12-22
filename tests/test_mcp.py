@@ -1811,6 +1811,106 @@ class TestUnreadableKaiScope:
             assert not [r for r in sent if '/metadata' in r.url.path or r.url.path.endswith('/buckets')]
 
 
+class TestKaiConversationScope:
+    """What a deployed Kai conversation may run, by its stored scope, its token and a resent scope_token."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('token', 'introspection', 'person', 'stored_read_only', 'sent_token', 'write_refusal', 'read_runs'),
+        [
+            # A stored read-only scope wins over an older writable scope_token.
+            ('kbc_at_kai', 200, True, True, True, 'scoped read-only', True),
+            ('kbc_at_kai', 200, True, 'broken', True, 'could not be read', False),
+            ('kbc_at_kai', 200, True, None, True, None, True),
+            # A personal access token, which introspection refuses.
+            ('kbc_pat_kai', 403, True, None, False, None, True),
+            ('kbc_pat_kai', 403, True, True, False, 'scoped read-only', True),
+            ('kbc_pat_kai', 403, False, None, False, 'personal access token', True),
+            ('kbc_pat_kai', 403, False, None, True, 'personal access token', True),
+            ('kbc_pat_kai', 403, True, 'broken', False, 'could not be read', False),
+            # Anything else that fails stays unreadable; an expired token is named.
+            ('kbc_at_kai', 403, True, None, False, 'could not be read', False),
+            ('kbc_at_kai', 401, True, None, False, 'session has expired', False),
+        ],
+    )
+    async def test_tool_calls(
+        self,
+        monkeypatch,
+        tmp_path,
+        token: str,
+        introspection: int,
+        person: bool,
+        stored_read_only: bool | str | None,
+        sent_token: bool,
+        write_refusal: str | None,
+        read_runs: bool,
+    ) -> None:
+        from fastmcp import Client
+
+        from keboola_mcp_server.server import create_server
+        from keboola_mcp_server.session_store.kai_scope import KaiScope
+
+        token_file = tmp_path / 'token'
+        token_file.write_text('sa-jwt')
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', str(token_file))
+        store = AsyncMock()
+        store.get.return_value = None
+        if stored_read_only == 'broken':
+            store.get.side_effect = RuntimeError('database is down')
+        elif stored_read_only is not None:
+            store.get.return_value = KaiScope(project_ids=[18], read_only=stored_read_only, confirmed=True)
+        monkeypatch.setattr('keboola_mcp_server.server.PostgresKaiScopeStore', lambda *_: store)
+
+        async def _introspect(*_, **__):
+            if introspection != 200:
+                request = httpx.Request('GET', 'https://connection.test.keboola.com')
+                httpx.Response(introspection, request=request).raise_for_status()
+            return TestReadPersistedKaiScope._introspection([18])
+
+        monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', _introspect)
+        sent = []
+
+        async def _handle(_transport, request):
+            sent.append(request)
+            if request.url.path.endswith('/tokens/verify'):
+                body = {'owner': {'id': 18}, 'admin': {'role': 'admin'}}
+                if person:
+                    body['callingCredential'] = {'kind': 'pat', 'person': {'id': 42}}
+                return httpx.Response(200, json=body)
+            if request.url.path.endswith('/resolve-storage-token'):
+                return httpx.Response(200, json={'storageToken': 'legacy'})
+            return httpx.Response(200, json=[] if request.method == 'GET' else {})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _handle)
+        config = Config(
+            storage_api_url='https://connection.test.keboola.com',
+            storage_token=token,
+            project_id='18',
+            conversation_id='conv-1',
+            postgres_dsn='postgresql://unused',
+        )
+        server = create_server(config, runtime_info=ServerRuntimeInfo(transport='stdio'))
+        extra = {}
+        if sent_token:
+            older = SessionScope(project_ids=[18], read_only=False, confirmed=True)
+            extra = {'scope_token': older.to_token(resolve_scope_key(config), aad=resolve_scope_binding_aad(token))}
+
+        async with Client(server) as mcp_client:
+            write = await mcp_client.call_tool_mcp(
+                'update_descriptions', {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}], **extra}
+            )
+            sent_by_write = [r for r in sent if '/metadata' in r.url.path]
+            read = await mcp_client.call_tool_mcp('get_buckets', dict(extra))
+
+        assert bool(sent_by_write) is (write_refusal is None), write.content[0].text
+        if write_refusal:
+            assert write.isError
+            assert write_refusal in write.content[0].text
+        assert (not read.isError) is read_runs, read.content[0].text
+        if stored_read_only not in (None, 'broken'):
+            store.get.assert_awaited_with('conv-1', 42)
+
+
 class TestReadPersistedKaiScope:
     """Kai session-scope persistence (pat_token_support/RFC.md, increment 6):
     SessionStateMiddleware._read_persisted_kai_scope."""
@@ -1845,7 +1945,6 @@ class TestReadPersistedKaiScope:
         assert scope.project_ids == [18]
         assert scope.confirmed is True
         store.get.assert_awaited_once_with('conv-1', 42)
-        store.drop.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_database_outage_is_unreadable(self) -> None:
@@ -1879,8 +1978,6 @@ class TestReadPersistedKaiScope:
         with patch('keboola_mcp_server.mcp.introspect_token', introspection), pytest.raises(KaiScopeUnreadable):
             await SessionStateMiddleware._read_persisted_kai_scope(config, store)
 
-        store.drop.assert_not_awaited()
-
     @pytest.mark.asyncio
     async def test_added_projects_do_not_invalidate_the_stored_scope(self) -> None:
         from keboola_mcp_server.session_store.kai_scope import KaiScope
@@ -1898,7 +1995,6 @@ class TestReadPersistedKaiScope:
 
         assert scope is not None
         assert scope.project_ids == [18]
-        store.drop.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_stored_row_returns_none(self) -> None:
@@ -2292,6 +2388,33 @@ class TestResolveLocalTokens:
             _out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         assert out_scope is scope
         assert out_scope.scoped_token == 'kbc_at_stale'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('deployed', [True, False])
+    async def test_writable_remint_is_not_kept_for_a_read_only_scope(self, monkeypatch, deployed: bool) -> None:
+        if deployed:
+            monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        else:
+            monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
+        config = Config(storage_api_url='https://connection.keboola.com', storage_token='kbc_at_parent')
+        scope = SessionScope(
+            project_ids=[18],
+            read_only=True,
+            scoped_token='kbc_at_stale',
+            scoped_expires_at=time.time() - 1,
+            confirmed=True,
+        )
+        minted = SimpleNamespace(access_token='kbc_at_writable', expires_at=time.time() + 3600, read_only=False)
+
+        with (
+            patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
+            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)),
+        ):
+            out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
+
+        assert out_scope.scoped_token is None
+        assert out_scope.read_only is True
+        assert out_config.storage_token == 'kbc_at_parent'
 
     @pytest.mark.asyncio
     async def test_legacy_token_is_noop(self, monkeypatch) -> None:

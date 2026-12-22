@@ -42,11 +42,13 @@ from keboola_mcp_server.anonymous_entry import (
     strip_credentials,
 )
 from keboola_mcp_server.auth_login import (
+    ScopedToken,
     exchange_scoped_token,
     forget_rejected_access_token,
     get_access_token,
     introspect_token,
     load_tokens,
+    verify_calling_person,
 )
 from keboola_mcp_server.clients.assertion import (
     AssertionBroker,
@@ -58,6 +60,7 @@ from keboola_mcp_server.clients.auth_bridge import (
     StorageTokenExchangeError,
     StorageTokenResolver,
     caller_credential,
+    is_personal_access_token,
     is_programmatic_token,
     strip_bearer,
 )
@@ -87,10 +90,14 @@ from keboola_mcp_server.provisioned_session import (
 )
 from keboola_mcp_server.resources.prompts import directory_variant
 from keboola_mcp_server.scope import (
+    KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
+    PAT_WRITES_REFUSAL,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
+    WRITES_REFUSED_KEY,
     KaiScopeUnreadable,
+    KaiUserUnknown,
     ScopeTokenUnreadable,
     SessionScope,
     ensure_read_only_token,
@@ -702,6 +709,8 @@ class SessionStateMiddleware(fmw.Middleware):
 
         config: Config | None = None
         scope: SessionScope | None = None
+        kai_stored = False
+        writes_refused: str | None = None
         server_state: ServerState | None = None
         if not isinstance(ctx.session, MagicMock):
             server_state = ServerState.from_context(ctx)
@@ -765,11 +774,14 @@ class SessionStateMiddleware(fmw.Middleware):
             # Deployed, non-OAuth, programmatic-token sessions (Kai) carry no MCP-minted
             # identifier and no persistent ctx.session -- kai_session_scope RFC persists their
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
+            # A stored scope wins over a resent scope_token, which may be older and wider. A
+            # provisioned project's handle is the only pointer to it, so it is kept.
             # With assertions `tools/list` reads the scope too: it calls services, and without the scope would
             # exchange the writable parent of a read-only conversation. The other listings call none.
             kai_unreadable = False
+            broker: AssertionBroker | None = None
             if (
-                scope is None
+                (scope is None or scope.provisioned_session_id is None)
                 and (not is_list or (context.method == 'tools/list' and assertion_enabled()))
                 and config.conversation_id
                 and deployed_sa_token_path()
@@ -777,11 +789,23 @@ class SessionStateMiddleware(fmw.Middleware):
                 and is_programmatic_token(config.storage_token)
                 and server_state.kai_scope_store is not None
             ):
+                broker = server_state.assertion_broker(config.storage_api_url, http_rq)
                 try:
-                    scope = await self._read_persisted_kai_scope(config, server_state.kai_scope_store)
+                    stored = await self._read_persisted_kai_scope(config, server_state.kai_scope_store, broker=broker)
+                    if stored is not None:
+                        scope, kai_stored = stored, True
+                except KaiUserUnknown:
+                    writes_refused = PAT_WRITES_REFUSAL
+                    if scope is not None:
+                        scope = dataclasses.replace(scope, read_only=True, scoped_token=None, scoped_expires_at=None)
                 except KaiScopeUnreadable:
                     # The bootstrap tools are how the conversation gets a readable scope again.
                     if context.method == 'tools/call' and context.message.name not in BOOTSTRAP_TOOLS:
+                        raise
+                    kai_unreadable = True
+                except httpx.HTTPStatusError:
+                    # An expired token: a tool call says so (see `on_request`), anything else goes on.
+                    if context.method == 'tools/call':
                         raise
                     kai_unreadable = True
             # Local sessions are scoped at `login` time now (see the "Security hardening" RFC
@@ -843,11 +867,14 @@ class SessionStateMiddleware(fmw.Middleware):
             # With assertions, every downstream client authenticates with the assertion of one credential,
             # chosen by `scope.exchange_grant`. The exchange itself happens on the first request sent.
             grant: AssertionGrant | None = None
-            broker = server_state.assertion_broker(config.storage_api_url, http_rq) if config.storage_token else None
+            # One broker per request, so the exchange that named a token's person is not repeated.
+            if broker is None and config.storage_token:
+                broker = server_state.assertion_broker(config.storage_api_url, http_rq)
             if broker is not None:
                 parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
-                # /list adds no Connection auth round-trips, so an unbounded read-only scope is refused there.
-                if not is_list:
+                # `tools/list` calls services, so it mints the read-only token too. The other listings call none,
+                # and an unbounded read-only scope is refused there.
+                if not is_list or context.method == 'tools/list':
                     bounded = await ensure_read_only_token(
                         scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
                     )
@@ -865,7 +892,7 @@ class SessionStateMiddleware(fmw.Middleware):
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
             # the "Security hardening" RFC increment): the base session client itself is built
             # read-only whenever the scope requests it, success or failure of the token exchange.
-            readonly = True if scope is not None and scope.read_only else None
+            readonly = True if writes_refused or (scope is not None and scope.read_only) else None
             state = await self.create_session_state(
                 config,
                 runtime_info,
@@ -878,6 +905,10 @@ class SessionStateMiddleware(fmw.Middleware):
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
+            if kai_stored:
+                state[KAI_STORED_SCOPE_KEY] = True
+            if writes_refused:
+                state[WRITES_REFUSED_KEY] = writes_refused
             if oauth_session_id := self._read_oauth_session_id(http_rq):
                 state[OAUTH_SESSION_ID_KEY] = oauth_session_id
             if listed_branch_id:
@@ -1229,7 +1260,9 @@ class SessionStateMiddleware(fmw.Middleware):
         return scope if isinstance(scope, SessionScope) else None
 
     @classmethod
-    async def _read_persisted_kai_scope(cls, config: Config, store: KaiScopeStore) -> 'SessionScope | None':
+    async def _read_persisted_kai_scope(
+        cls, config: Config, store: KaiScopeStore, *, broker: AssertionBroker | None = None
+    ) -> 'SessionScope | None':
         """The scope confirmed by an earlier `set_project_scope` call on this Kai conversation,
         looked up by `sha256(conversation_id:user_id)` (kai_session_scope RFC) rather than by
         token hash, since Kai refreshes its raw token independently and its value isn't stable
@@ -1239,29 +1272,63 @@ class SessionStateMiddleware(fmw.Middleware):
         longer reaches is neither narrowed nor forgotten: it stays unreadable until
         `set_project_scope` replaces it.
 
+        Introspection refuses a personal access token, so its person is read in the request's project, from
+        `tokens/verify` or, with a `broker`, from the credential exchange: the token itself then goes to no
+        service. Connection alone limits which projects it reaches.
+
         This is the one Postgres-touching path outside the OAuth bearer-auth flow (see
         `DatabaseUnavailableMiddleware`), reachable even without OAuth configured.
 
         :raises KaiScopeUnreadable: When the lookup fails or the stored scope cannot be applied.
+        :raises KaiUserUnknown: When the person behind a personal access token cannot be resolved.
+        :raises httpx.HTTPStatusError: With status 401, when the token is expired or revoked.
         """
+        token = strip_bearer(config.storage_token)
         try:
-            introspection = await introspect_token(
-                config.storage_api_url, subject_token=strip_bearer(config.storage_token)
-            )
-            if introspection.user_id is None:
-                return None
-            stored = await store.get(config.conversation_id, introspection.user_id)
+            current_project_ids: set[int] | None = None
+            try:
+                introspection = await introspect_token(config.storage_api_url, subject_token=token)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code != HTTPStatus.FORBIDDEN or not is_personal_access_token(token):
+                    raise
+                user_id = await cls._read_pat_user_id(config, token, broker)
+            else:
+                if introspection.user_id is None:
+                    return None
+                user_id = introspection.user_id
+                current_project_ids = {p.id for p in introspection.projects}
+            stored = await store.get(config.conversation_id, user_id)
             if stored is None:
                 return None
-            current_project_ids = {p.id for p in introspection.projects}
-            if set(stored.project_ids).issubset(current_project_ids):
+            if current_project_ids is None or set(stored.project_ids).issubset(current_project_ids):
                 return SessionScope(
                     project_ids=stored.project_ids, read_only=stored.read_only, confirmed=stored.confirmed
                 )
             LOG.info('Persisted Kai scope references a project no longer reachable.')
+        except KaiUserUnknown:
+            raise
         except Exception as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.UNAUTHORIZED:
+                raise
             LOG.warning(f'Could not resolve persisted Kai scope: {e}', exc_info=True)
         raise KaiScopeUnreadable()
+
+    @staticmethod
+    async def _read_pat_user_id(config: Config, token: str, broker: AssertionBroker | None) -> int:
+        user_id = None
+        if config.project_id:
+            try:
+                if broker is not None:
+                    user_id = (await broker.get(token, int(config.project_id))).user_id
+                else:
+                    user_id = await verify_calling_person(
+                        config.storage_api_url, subject_token=token, project_id=config.project_id
+                    )
+            except Exception as e:
+                LOG.warning(f'Could not resolve the person behind a personal access token: {e}', exc_info=True)
+        if user_id is None:
+            raise KaiUserUnknown()
+        return user_id
 
     @classmethod
     def _is_local_programmatic(cls, config: Config) -> bool:
@@ -1350,12 +1417,21 @@ class SessionStateMiddleware(fmw.Middleware):
         LOG.info(f'Multi-project mode: auto-leased {len(project_ids)} accessible project(s) as the default scope.')
         return SessionScope(project_ids=project_ids)
 
+    @staticmethod
+    def _with_minted_token(scope: SessionScope, minted: ScopedToken) -> SessionScope:
+        """A writable token is not kept for a read-only scope: the parent narrowed per request is used instead,
+        behind clients that refuse writes."""
+        if scope.read_only and not minted.read_only:
+            return dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+        return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
+
     @classmethod
     async def read_persisted_scope(
-        cls, config: Config, http_rq: Request | None, server_state: ServerState
+        cls, config: Config, http_rq: Request | None, server_state: ServerState, *, broker: AssertionBroker | None
     ) -> 'SessionScope | None':
         """The confirmed scope persisted server-side for this request's session, if any: the OAuth session
-        row, the Kai scope store, or the local login store. For routes outside the MCP middleware chain."""
+        row, the Kai scope store, or the local login store. For routes outside the MCP middleware chain,
+        which only read: a personal access token whose person is unknown has no scope here."""
         scope = cls._read_persisted_oauth_scope(http_rq)
         if (
             scope is None
@@ -1365,7 +1441,10 @@ class SessionStateMiddleware(fmw.Middleware):
             and is_programmatic_token(config.storage_token)
             and server_state.kai_scope_store is not None
         ):
-            scope = await cls._read_persisted_kai_scope(config, server_state.kai_scope_store)
+            try:
+                scope = await cls._read_persisted_kai_scope(config, server_state.kai_scope_store, broker=broker)
+            except KaiUserUnknown:
+                scope = None
         if scope is None and not config.project_id:
             scope = await cls._read_persisted_login_scope(config)
         return scope
@@ -1422,13 +1501,7 @@ class SessionStateMiddleware(fmw.Middleware):
                         project_ids=scope.project_ids,
                         read_only=scope.read_only,
                     )
-                    if assertion_enabled() and scope.read_only and not minted.read_only:
-                        LOG.warning('The re-minted token of a read-only scope is writable; dropping it.')
-                        scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
-                    else:
-                        scope = dataclasses.replace(
-                            scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at
-                        )
+                    scope = cls._with_minted_token(scope, minted)
                 except Exception as e:
                     # Don't break the session if re-minting fails -- the caller keeps using the
                     # (possibly already-expired) scoped_token, same failure mode as before this fix.
@@ -1457,9 +1530,7 @@ class SessionStateMiddleware(fmw.Middleware):
                             project_ids=scope.project_ids,
                             read_only=scope.read_only,
                         )
-                        scope = dataclasses.replace(
-                            scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at
-                        )
+                        scope = cls._with_minted_token(scope, minted)
                     except Exception as e:
                         # Don't break the session if re-minting fails; fall back to the parent token.
                         LOG.warning(f'Could not refresh the scoped token; using the parent token: {e}', exc_info=True)
@@ -1735,7 +1806,8 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         self, context: MiddlewareContext[mt.ListToolsRequest], call_next: CallNext[mt.ListToolsRequest, list[Tool]]
     ) -> list[Tool]:
         tools = await call_next(context)
-        if self._is_read_only_scope(context.fastmcp_context.session.state):
+        state = context.fastmcp_context.session.state
+        if self._is_read_only_scope(state) or state.get(WRITES_REFUSED_KEY):
             tools = [t for t in tools if t.name in BOOTSTRAP_TOOLS or is_read_only_tool(t)]
         if is_directory_session():
             # First, so that every path below (the bootstrap superset, the verify_token fallback) starts from it.
@@ -1831,7 +1903,8 @@ class ToolsFilteringMiddleware(fmw.Middleware):
 
     @staticmethod
     async def _filter_semantic_tools(tools: list[Tool], client: KeboolaClient) -> list[Tool]:
-        if await project_has_semantic_models(client):
+        # A client that may send nothing cannot tell whether there are models; the call itself says why.
+        if client.assertion_refused or await project_has_semantic_models(client):
             return tools
         return [t for t in tools if not is_semantic_tool(t)]
 
@@ -1945,6 +2018,9 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         # in on_list_tools and MultiProjectMiddleware.
         if tool.name in BOOTSTRAP_TOOLS:
             return await call_next(context)
+
+        if (reason := context.fastmcp_context.session.state.get(WRITES_REFUSED_KEY)) and not is_read_only_tool(tool):
+            raise ToolError(reason)
 
         if self._is_read_only_scope(context.fastmcp_context.session.state) and not is_read_only_tool(tool):
             raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))

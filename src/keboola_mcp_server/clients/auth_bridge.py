@@ -49,6 +49,14 @@ def strip_bearer(token: str) -> str:
     return token
 
 
+def is_personal_access_token(token: str | None) -> bool:
+    """True if ``token`` is a Keboola personal access token (``kbc_pat_``), which belongs to no session."""
+    if not token:
+        return False
+    bare = token[7:] if token.lower().startswith('bearer ') else token
+    return bare.startswith(_PAT_PREFIX)
+
+
 def is_programmatic_token(token: str | None) -> bool:
     """True if ``token`` is a Keboola programmatic bearer token (``kbc_at_`` / ``kbc_pat_``)."""
     if not token:
