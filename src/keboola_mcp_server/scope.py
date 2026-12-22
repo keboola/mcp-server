@@ -412,9 +412,8 @@ def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, paren
 
 
 async def persist_scope(session_store: 'SessionStore', session_id: str, scope: SessionScope) -> None:
-    """Writes ``scope`` onto the OAuth session row ``session_id`` -- shared by ``set_project_scope``
-    (a fresh confirmation) and ``SessionStateMiddleware.on_request`` (a near-expiry re-mint), so both
-    persist a refreshed ``scoped_token`` the same way."""
+    """Writes the whole of ``scope`` onto the OAuth session row ``session_id``: a confirmation by
+    ``set_project_scope``."""
     await session_store.update_scope(
         session_id,
         project_ids=scope.project_ids,

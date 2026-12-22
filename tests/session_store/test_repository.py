@@ -1,8 +1,17 @@
+import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
+from fastmcp import Context
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from starlette.requests import Request
 
+from keboola_mcp_server.config import Config, ServerRuntimeInfo
+from keboola_mcp_server.mcp import ServerState, SessionStateMiddleware
+from keboola_mcp_server.oauth import ProxyAccessToken
 from tests.session_store.conftest import requires_postgres
 
 pytestmark = [pytest.mark.asyncio, requires_postgres]
@@ -347,3 +356,79 @@ async def test_a_failed_write_inside_the_lock_leaves_the_row_untouched(store) ->
     stored = await store.get_by_id(session.id)
     assert stored is not None
     assert stored.kbc_access_token == 'kbc_at_new'
+
+
+@pytest.mark.parametrize(
+    ('confirmed_meanwhile', 'expected_token'),
+    [
+        (None, 'kbc_at_reminted'),
+        ({'project_ids': [18, 83], 'read_only': True}, 'kbc_at_current'),
+        ({'project_ids': [18], 'read_only': False}, 'kbc_at_current'),
+    ],
+)
+async def test_remint_of_an_expiring_token_keeps_a_scope_confirmed_meanwhile(
+    store, monkeypatch, confirmed_meanwhile, expected_token
+) -> None:
+    """A request reads the scope, then re-mints its expiring token. The user confirms another scope before the
+    request stores the new token."""
+    monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+    expired = datetime.now(timezone.utc) - timedelta(seconds=1)
+    access_token, _, session = await store.create(
+        client_id='claude.ai',
+        user_email=None,
+        kbc_access_token='kbc_at_x',
+        kbc_refresh_token='kbc_rt_x',
+        kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    await store.update_scope(
+        session.id,
+        project_ids=[18, 83],
+        read_only=False,
+        confirmed=True,
+        scoped_token='kbc_at_stale',
+        scoped_expires_at=expired,
+    )
+    proxy_token = ProxyAccessToken(
+        token=access_token,
+        client_id='claude.ai',
+        scopes=['claudai'],
+        expires_at=int(time.time() + 3600),
+        kbc_access_token='kbc_at_x',
+        session_id=session.id,
+        scope_project_ids=[18, 83],
+        scope_confirmed=True,
+        scope_scoped_token='kbc_at_stale',
+        scope_scoped_expires_at=expired,
+    )
+    http_rq = Request({'type': 'http', 'headers': [], 'user': AuthenticatedUser(proxy_token)})
+
+    async def _exchange_scoped_token(*_, **__):
+        if confirmed_meanwhile is not None:
+            await store.update_scope(
+                session.id,
+                **confirmed_meanwhile,
+                confirmed=True,
+                scoped_token='kbc_at_current',
+                scoped_expires_at=None,
+            )
+        return SimpleNamespace(access_token='kbc_at_reminted', expires_at=time.time() + 3600, read_only=False)
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_http_request_or_none', lambda: http_rq)
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _exchange_scoped_token)
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', AsyncMock(return_value={}))
+    ctx = MagicMock(spec=Context)
+    ctx.session = SimpleNamespace(state={})
+    ctx.request_context.lifespan_context = ServerState(
+        config=Config(storage_api_url='https://connection.test.keboola.com'),
+        runtime_info=ServerRuntimeInfo(transport='http-compat/streamable-http'),
+        session_store=store,
+    )
+    context = SimpleNamespace(message=SimpleNamespace(arguments={}), method='tools/call', fastmcp_context=ctx)
+
+    await SessionStateMiddleware().on_request(context, AsyncMock())
+
+    fetched = await store.get_by_access_token(access_token)
+    assert fetched is not None
+    assert fetched.scope_scoped_token == expected_token
+    expected = confirmed_meanwhile or {'project_ids': [18, 83], 'read_only': False}
+    assert (fetched.scope_project_ids, fetched.scope_read_only) == (expected['project_ids'], expected['read_only'])
