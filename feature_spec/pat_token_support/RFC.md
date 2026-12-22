@@ -769,12 +769,18 @@ inbound token would therefore silently drop the persisted scope on every Kai-sid
   equality, not "grew is fine, shrank is not" — so the monotonicity rule is enforced in code, at
   read time, against introspection data already being fetched: if
   `set(row.project_ids) - {p.id for p in introspection.projects}` is non-empty (some previously
-  scoped project is no longer reachable), the row is dropped and the scope is treated as
-  unconfirmed. Projects *added* to the token's reach never invalidate an existing scope, since the
-  subset relation still holds.
-- **On invalidation, drop the whole scope** (not auto-narrow to the intersection) — force a full
-  `get_accessible_projects` → `set_project_scope` redo so an access change is surfaced to the user
-  rather than silently absorbed.
+  scoped project is no longer reachable), the scope is unreadable. Projects *added* to the token's
+  reach never invalidate an existing scope, since the subset relation still holds.
+- **An unreadable scope is never "no scope".** A failed lookup or a lost project refuses every tool
+  but the two bootstrap ones: the scope is neither forgotten nor narrowed, so a confirmed read-only
+  scope cannot turn into a writable session. `get_accessible_projects` → `set_project_scope` replaces
+  it. An expired token is reported as such.
+- **A stored scope wins over a resent `scope_token`**, which may be older and wider.
+- **Personal access tokens** (`kbc_pat_`): introspection refuses them, so the person comes from
+  `callingCredential.person.id` of `tokens/verify` in the request's project; the stored scope is then
+  applied without the project-subset check, and Connection limits the reach. Where the person cannot
+  be resolved (no project on the request, or a stack that does not name the calling credential), read
+  tools run and write tools are refused, because a read-only scope cannot be ruled out.
 - Applies only to deployed, non-OAuth, programmatic-token sessions with a `conversation_id`
   present (`deployed_sa_token_path()` set, `is_programmatic_token(config.storage_token)`, no
   `AuthenticatedUser`/`ProxyAccessToken` on the request). OAuth sessions keep using
@@ -790,7 +796,7 @@ inbound token would therefore silently drop the persisted scope on every Kai-sid
   `PostgresKaiScopeStore` (impl), deliberately **not** folded into `SessionStore`/`OAuthSession` —
   different key scheme (composite hash vs. opaque-token hash), no encrypted credential fields (no
   secret is stored, just a project-id list and two flags), different invalidation semantics
-  (subset-check + drop vs. revoke). Keeping it a separate small store avoids overloading the
+  (subset-check vs. revoke). Keeping it a separate small store avoids overloading the
   OAuth-shaped `SessionStore` protocol with a second, structurally different session concept.
   Same lazy-pool-on-first-use pattern as `PostgresSessionStore`.
 - `ServerState.kai_scope_store: KaiScopeStore | None`, constructed in `server.py` whenever

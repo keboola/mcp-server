@@ -46,6 +46,12 @@ ProjectIdArg = Annotated[
 # have no session row to persist against -- those keep relying on scope_token.
 OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 
+# Set on the session state when the scope of this request was read from the Kai scope store.
+KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
+
+# Set on the session state, to the reason, when the request may run read tools only.
+WRITES_REFUSED_KEY = 'writes_refused'
+
 # Per-call argument that carries the confirmed multi-project scope forward (consumed and stripped
 # by SessionStateMiddleware.on_request). See SessionScope.to_token/from_token: under the server's
 # default stateless-HTTP transport a fresh, empty session is built for every request (the mcp
@@ -103,6 +109,18 @@ class KaiScopeUnreadable(ToolError):
             'failing, call "get_accessible_projects" and then "set_project_scope" again (with read_only=true if '
             'the scope was read-only).'
         )
+
+
+class KaiUserUnknown(Exception):
+    """A personal access token whose person cannot be resolved, so a stored read-only scope of the
+    conversation cannot be ruled out."""
+
+
+PAT_WRITES_REFUSAL = (
+    'This conversation is called with a personal access token and the server cannot tell whether a read-only '
+    'scope was confirmed in it, so write tools are refused. Read tools work. To run write tools, call with a '
+    'session sign-in instead of a personal access token.'
+)
 
 
 class ScopeTokenUnreadable(ValueError):

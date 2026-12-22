@@ -48,6 +48,7 @@ _AUTHORIZE_PATH = 'admin/auth/pkce/authorize'
 _TOKEN_PATH = 'v1/auth/pkce/token'
 _REFRESH_PATH = 'v1/auth/token/refresh'
 _INTROSPECT_PATH = 'v1/auth/token/introspect'
+_VERIFY_PATH = 'v2/storage/tokens/verify'
 _SESSIONS_PATH = 'v1/auth/sessions'
 # The session list is newest sign-in first and every call to it is audited by Connection, so the
 # lookup of the caller's own session reads a few big pages at most.
@@ -238,6 +239,29 @@ async def introspect_token(
         user_name=user.get('name'),
         projects=projects,
     )
+
+
+async def verify_calling_person(
+    storage_api_url: str,
+    *,
+    subject_token: str,
+    project_id: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int | None:
+    """The id of the person behind a programmatic token, read from ``tokens/verify`` in one of their projects.
+
+    Works for a personal access token, which token introspection refuses. The id is the same user id that
+    introspection returns for a session. None when the stack does not name the calling credential.
+    """
+    async with httpx.AsyncClient(timeout=_AUTH_TIMEOUT, transport=transport) as client:
+        response = await client.get(
+            f'{_base_url(storage_api_url)}/{_VERIFY_PATH}',
+            headers={'Authorization': f'Bearer {subject_token}', 'X-KBC-ProjectId': project_id},
+        )
+        response.raise_for_status()
+        body = cast(dict, response.json())
+    person = (body.get('callingCredential') or {}).get('person') or {}
+    return person.get('id')
 
 
 async def exchange_scoped_token(
