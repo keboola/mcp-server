@@ -191,6 +191,8 @@ class AssertionExchanger:
         log = LOG.error if mapped == int(HTTPStatus.BAD_GATEWAY) else LOG.warning
         log(f'Credential exchange failed: Connection status {status}, code {code}.')
         message = f'Connection refused to exchange the credential for an assertion (status {status}).'
+        if status == HTTPStatus.UNAUTHORIZED:
+            message += ' The session or token has expired or was revoked: sign in again and retry.'
         if code == PROJECT_REQUIRED_CODE:
             message = (
                 'This credential is not bound to one project. Call "get_accessible_projects" and then '

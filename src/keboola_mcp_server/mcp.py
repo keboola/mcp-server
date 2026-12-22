@@ -737,11 +737,11 @@ class SessionStateMiddleware(fmw.Middleware):
             # client fetches all three on connect, so any Connection AUTH round-trip here (token
             # introspect, refresh, or scoped-exchange) makes connecting hang until the client's 30s
             # timeout. For /list we skip all that extra auth work — no auto-lease, no token refresh, no
-            # scoped re-mint — and use the stored session token as-is (with assertions, `tools/list` of a Kai
-            # conversation still reads its scope, see below). (create_session_state below may
-            # still make ordinary Storage calls, e.g. WorkspaceManager.create; the point is /list adds
-            # none of the introspect/refresh/exchange round-trips.) Scope and fresh tokens are
-            # established on the first real (non-list) tool call.
+            # scoped re-mint — and use the stored session token as-is. (create_session_state below may
+            # still make ordinary Storage calls, e.g. WorkspaceManager.create.) Scope and fresh tokens are
+            # established on the first real (non-list) tool call. With assertions `tools/list` does pay
+            # round-trips: it calls services, so it reads a Kai scope, mints the token of a read-only one
+            # and exchanges an assertion (see below).
             is_list = context.method.endswith('/list')
 
             # Local streamable-HTTP with no token supplied (no header / env): fall back to the stored

@@ -644,6 +644,19 @@ class TestScopeAndExchangeBounds:
             store.get.assert_awaited_with('conv-1', 42)
 
     @pytest.mark.asyncio
+    async def test_expired_credential(self, stack, switch_on) -> None:
+        stack.refuse_with = httpx.Response(401, json={'code': 'x'})
+
+        async with Client(_server()) as mcp_client:
+            names = {tool.name for tool in await mcp_client.list_tools()}
+            result = await mcp_client.call_tool_mcp('get_buckets', {})
+
+        # An expired credential is not a project without models.
+        assert names & SEMANTIC_TOOL_NAMES
+        assert result.isError
+        assert 'has expired' in result.content[0].text
+
+    @pytest.mark.asyncio
     async def test_waiting_requests_share_one_failed_exchange(self, stack, sa_token_path, monkeypatch) -> None:
         monkeypatch.setattr(assertion_module, 'RETRY_DELAYS_SECONDS', (0, 0))
         sent = []
