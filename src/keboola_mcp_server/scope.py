@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Annotated
 
+from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from keboola_mcp_server.clients.auth_bridge import strip_bearer
@@ -44,6 +45,12 @@ ProjectIdArg = Annotated[
 # instead of only returning a scope_token. Absent for non-OAuth (PAT/header-token) sessions, which
 # have no session row to persist against -- those keep relying on scope_token.
 OAUTH_SESSION_ID_KEY = 'oauth_session_id'
+
+# Set on the session state when the scope of this request was read from the Kai scope store.
+KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
+
+# Set on the session state, to the reason, when the request may run read tools only.
+WRITES_REFUSED_KEY = 'writes_refused'
 
 # Per-call argument that carries the confirmed multi-project scope forward (consumed and stripped
 # by SessionStateMiddleware.on_request). See SessionScope.to_token/from_token: under the server's
@@ -86,6 +93,34 @@ def resolve_scope_binding_aad(storage_token: str | None) -> bytes | None:
     # always stripped) and the unseal side (config.storage_token, stripped on most but not
     # necessarily every inbound path) can never drift on the scheme alone.
     return hashlib.sha256(strip_bearer(storage_token).encode('utf-8')).digest()
+
+
+class KaiScopeUnreadable(ToolError):
+    """A conversation may hold a confirmed scope that cannot be read back: the lookup failed, or the scope
+    names a project the token no longer reaches.
+
+    Raised rather than treated as "no scope", which would run the call with the writable credential although
+    the user may have confirmed a read-only scope. A `ToolError`, so the reason reaches the caller also when it
+    is raised in a middleware."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            'The project scope of this conversation could not be read, so nothing was run. Retry; if it keeps '
+            'failing, call "get_accessible_projects" and then "set_project_scope" again (with read_only=true if '
+            'the scope was read-only).'
+        )
+
+
+class KaiUserUnknown(Exception):
+    """A personal access token whose person cannot be resolved, so a stored read-only scope of the
+    conversation cannot be ruled out."""
+
+
+PAT_WRITES_REFUSAL = (
+    'This conversation is called with a personal access token and the server cannot tell whether a read-only '
+    'scope was confirmed in it, so write tools are refused. Read tools work. To run write tools, call with a '
+    'session sign-in instead of a personal access token.'
+)
 
 
 class ScopeTokenUnreadable(ValueError):
