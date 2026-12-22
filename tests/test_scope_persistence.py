@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import socket
 import time
+from unittest.mock import MagicMock, patch
 
 import httpx
 import httpx2
@@ -13,6 +14,8 @@ from fastmcp.client.transports import StreamableHttpTransport
 
 from keboola_mcp_server.auth_login import ScopedToken, TokenSet
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
+from keboola_mcp_server.mcp import SCOPE_CREDENTIAL_KEY, ServerState, remember_scope
+from keboola_mcp_server.scope import SCOPE_KEY, SessionScope
 from keboola_mcp_server.server import create_server
 
 STACK = 'https://connection.test.keboola.com'
@@ -226,6 +229,8 @@ async def test_a_scoped_token_is_never_sent_for_another_credential(
             read = await client.call_tool_mcp('get_buckets', {})
             read_sent = list(sent)
             write = await client.call_tool_mcp(*WRITE)
+            # Works without a token of its own, and leaves the one of the first credential in place.
+            await client.call_tool_mcp('get_accessible_projects', {})
             credential.token = 'kbc_at_first'
             sent.clear()
             back = await client.call_tool_mcp('get_buckets', {})
@@ -248,6 +253,9 @@ async def test_a_scoped_token_is_never_sent_for_another_credential(
         assert read_sent == []
         assert write.is_error
     assert not back.is_error, back.content[0].text
+    if not second_can_mint:
+        # The first credential still has its token: nothing was minted for it again.
+        assert minted_from == ['kbc_at_first']
     assert any('scoped_of_kbc_at_first' in headers for headers in back_sent)
     assert not any('kbc_at_second' in headers for headers in back_sent)
 
@@ -337,3 +345,66 @@ async def test_a_scope_chosen_again_is_minted_from_the_presented_credential(monk
     assert not again.is_error, again.content[0].text
     assert minted_from == ['kbc_at_x', 'kbc_at_x']
     assert 'scoped read-only' not in write.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_renewal_refuses_the_call_and_the_next_one_tries_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    renewals: list[str] = []
+    sent: list[str] = []
+
+    async def _expiring(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        return ScopedToken(
+            access_token='kbc_at_scoped', expires_at=time.time() + 30, project_ids=project_ids, read_only=read_only
+        )
+
+    async def _renew(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        renewals.append(subject_token)
+        if len(renewals) == 1:
+            raise httpx.ConnectError('refused')
+        return ScopedToken(
+            access_token='kbc_at_new', expires_at=time.time() + 3600, project_ids=project_ids, read_only=read_only
+        )
+
+    fake = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def _record(http_transport, request: httpx.Request) -> httpx.Response:
+        sent.append(f'{request.headers.get("Authorization")} {request.headers.get("X-StorageApi-Token")}')
+        return await fake(http_transport, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _expiring)
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _renew)
+
+    async with _serve('stdio') as target, Client(target, mode='legacy') as client:
+        await _confirm_read_only(client)
+        sent.clear()
+        refused = await client.call_tool_mcp('get_buckets', {})
+        refused_sent = list(sent)
+        answered = await client.call_tool_mcp('get_buckets', {})
+
+    assert refused.is_error
+    assert 'could not be renewed' in refused.content[0].text
+    assert refused_sent == []
+    assert not answered.is_error, answered.content[0].text
+    assert renewals == ['kbc_at_x', 'kbc_at_x']
+    assert all('kbc_at_new' in headers for headers in sent)
+
+
+@pytest.mark.parametrize('fingerprint', ['of-a-credential', None])
+def test_without_a_credential_the_conversation_keeps_no_token_and_no_handle(fingerprint: str | None) -> None:
+    server_state = ServerState(
+        config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio'), stdio_conversation={}
+    )
+    ctx = MagicMock()
+    ctx.session.state = {SCOPE_CREDENTIAL_KEY: fingerprint}
+    ctx.request_context.lifespan_context = server_state
+    scope = SessionScope(project_ids=[18], scoped_token='kbc_at_scoped', provisioned_session_id='row', confirmed=True)
+
+    with patch.object(ServerState, 'from_context', return_value=server_state):
+        remember_scope(ctx, scope)
+
+    kept = server_state.stdio_conversation[SCOPE_KEY]
+    assert kept.project_ids == [18]
+    assert (kept.scoped_token, kept.provisioned_session_id) == (
+        ('kbc_at_scoped', 'row') if fingerprint else (None, None)
+    )
