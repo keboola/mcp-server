@@ -33,6 +33,7 @@ from keboola_mcp_server.router.rate_limit import (
 from keboola_mcp_server.router.responses import oauth_error, too_many_requests, upstream_failure
 from keboola_mcp_server.router.settings import RouterSettings
 from keboola_mcp_server.router.stacks import Stack, router_resource, stack_key_of
+from keboola_mcp_server.telemetry import flush_traces
 
 LOG = logging.getLogger(__name__)
 
@@ -351,9 +352,12 @@ def create_router_app(
         try:
             yield
         finally:
-            await upstream.aclose()
-            for client in mcp_upstreams.values():
-                await client.aclose()
+            try:
+                await upstream.aclose()
+                for client in mcp_upstreams.values():
+                    await client.aclose()
+            finally:
+                flush_traces()
 
     limits: dict[str, int] = {}
     if settings.authorize_rate_limit_per_ip:

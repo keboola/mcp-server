@@ -34,6 +34,7 @@ from keboola_mcp_server.mcp import (
 )
 from keboola_mcp_server.server import CustomRoutes, create_server
 from keboola_mcp_server.session_store import DatabaseUnavailableError
+from keboola_mcp_server.telemetry import flush_traces
 
 LOG = logging.getLogger(__name__)
 
@@ -332,10 +333,13 @@ def build_http_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        async with contextlib.AsyncExitStack() as stack:
-            for _inner_app in mount_paths.values():
-                await stack.enter_async_context(_inner_app.lifespan(_app))
-            yield
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                for _inner_app in mount_paths.values():
+                    await stack.enter_async_context(_inner_app.lifespan(_app))
+                yield
+        finally:
+            flush_traces()
 
     app = Starlette(
         middleware=[
@@ -643,6 +647,18 @@ async def _run_router(*, host: str, port: int, log_config: pathlib.Path | None) 
     await uvicorn.Server(config).serve()
 
 
+def configure_default_logging(log_level: str) -> None:
+    """Configures logging when no log config file is given: sets the root logger's level to `log_level` and adds a
+    stderr handler only when the root logger has no handlers yet.
+
+    Handlers already on the root logger are kept with their destinations and thresholds, e.g. the one that the logging
+    instrumentation adds under `opentelemetry-instrument` with log correlation, which would otherwise leave the level
+    at INFO and ignore `--log-level`.
+    """
+    logging.basicConfig(format='%(asctime)s %(name)s %(levelname)s: %(message)s', level=log_level, stream=sys.stderr)
+    logging.getLogger().setLevel(log_level)
+
+
 async def run_server(args: list[str] | None = None) -> None:
     """Runs the MCP server in async mode."""
     parsed_args = parse_args(args)
@@ -664,11 +680,7 @@ async def run_server(args: list[str] | None = None) -> None:
         fastmcp_logger.setLevel(logging.NOTSET)
         logging.config.fileConfig(log_config, disable_existing_loggers=False)
     else:
-        logging.basicConfig(
-            format='%(asctime)s %(name)s %(levelname)s: %(message)s',
-            level=parsed_args.log_level,
-            stream=sys.stderr,
-        )
+        configure_default_logging(parsed_args.log_level)
 
     if parsed_args.command == 'login':
         await _run_login(

@@ -1,5 +1,8 @@
 import base64
+import contextlib
+import io
 import logging
+import sys
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -665,6 +668,121 @@ class TestLegacySsePath:
         assert response.headers['www-authenticate'] == (
             'Bearer resource_metadata="https://mcp.keboola.com/.well-known/oauth-protected-resource"'
         )
+
+
+class TestTraceFlushOnShutdown:
+    """The server's and the router's lifespans export the queued spans on shutdown, after their own teardown, because
+    the SDK's atexit export never runs when uvicorn re-raises SIGTERM and the process dies by the signal."""
+
+    @pytest.mark.parametrize('app', ['server', 'router'])
+    @pytest.mark.parametrize(
+        ('with_sdk', 'teardown_fails'),
+        [(True, False), (True, True), (False, False)],
+        ids=['sdk', 'sdk_teardown_fails', 'api_only'],
+    )
+    def test_lifespan_exports_queued_spans_after_teardown(
+        self, app: str, with_sdk: bool, teardown_fails: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+        from opentelemetry.trace import NoOpTracerProvider
+
+        from keboola_mcp_server import server as server_module
+        from tests.router.helpers import router_client
+
+        if not with_sdk:
+            # Without `opentelemetry-instrument` the API's no-op provider has no `force_flush`; shutdown still works.
+            monkeypatch.setattr(trace, 'get_tracer_provider', NoOpTracerProvider)
+            client = _http_client(Config(storage_api_url=STACK)) if app == 'server' else router_client()
+            with client:
+                assert client.get('/health-check').status_code == 200
+            return
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        try:
+            # The batch timer never fires within the test: a span reaches the exporter only through a flush.
+            provider.add_span_processor(BatchSpanProcessor(exporter, schedule_delay_millis=3_600_000))
+            monkeypatch.setattr(trace, 'get_tracer_provider', lambda: provider)
+            tracer = provider.get_tracer(__name__)
+            teardown_spans: list[int] = []
+
+            def end_teardown_span() -> None:
+                span = tracer.start_span('teardown')
+                span.end()
+                teardown_spans.append(span.get_span_context().span_id)
+                if teardown_fails:
+                    raise RuntimeError('teardown failed')
+
+            # Spans ended during each app's own teardown: the server's Keboola lifespan, every one of the router's
+            # upstream clients.
+            if app == 'server':
+                create_lifespan = server_module.create_keboola_lifespan
+
+                def create_tracing_lifespan(*args, **kwargs):
+                    lifespan = create_lifespan(*args, **kwargs)
+
+                    @contextlib.asynccontextmanager
+                    async def tracing_lifespan(mcp_server):
+                        async with lifespan(mcp_server) as state:
+                            yield state
+                        end_teardown_span()
+
+                    return tracing_lifespan
+
+                monkeypatch.setattr(server_module, 'create_keboola_lifespan', create_tracing_lifespan)
+                client = _http_client(Config(storage_api_url=STACK))
+            else:
+                aclose = httpx.AsyncClient.aclose
+
+                async def tracing_aclose(self: httpx.AsyncClient) -> None:
+                    await aclose(self)
+                    end_teardown_span()
+
+                monkeypatch.setattr(httpx.AsyncClient, 'aclose', tracing_aclose)
+                client = router_client()
+
+            with contextlib.ExitStack() as checks:
+                if teardown_fails:
+                    checks.enter_context(pytest.raises(RuntimeError, match='teardown failed'))
+                with client:
+                    with tracer.start_as_current_span('request'):
+                        assert client.get('/health-check').status_code == 200
+                    assert exporter.get_finished_spans() == ()
+
+            exported = exporter.get_finished_spans()
+            assert 'request' in [span.name for span in exported]
+            assert teardown_spans
+            assert set(teardown_spans) <= {span.get_span_context().span_id for span in exported}
+        finally:
+            provider.shutdown()
+
+
+class TestDefaultLogging:
+    """Without a log config file `--log-level` applies, also under `opentelemetry-instrument`, whose logging
+    instrumentation has already given the root logger a handler: that handler is kept and no stderr handler is added;
+    a root logger without handlers gets one on stderr."""
+
+    @pytest.mark.parametrize('existing_handler', [True, False], ids=['handler_present', 'no_handler'])
+    def test_log_level_applies(self, existing_handler: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        from keboola_mcp_server.cli import configure_default_logging
+
+        root = logging.getLogger()
+        handler = logging.StreamHandler(io.StringIO())
+        monkeypatch.setattr(root, 'handlers', [handler] if existing_handler else [])
+        monkeypatch.setattr(root, 'level', logging.INFO)
+
+        configure_default_logging('DEBUG')
+
+        assert root.level == logging.DEBUG
+        if existing_handler:
+            assert root.handlers == [handler]
+        else:
+            assert len(root.handlers) == 1
+            assert root.handlers[0].stream is sys.stderr
 
 
 class TestDirectoryToolProfile:
