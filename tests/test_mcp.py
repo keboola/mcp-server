@@ -58,8 +58,10 @@ from keboola_mcp_server.mcp import (
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.scope import (
+    PAT_WRITES_REFUSAL,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
+    WRITES_REFUSED_KEY,
     KaiScopeUnreadable,
     ScopeTokenUnreadable,
     SessionScope,
@@ -432,8 +434,17 @@ class TestToolsFilteringMiddleware:
             (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'get_tables', True, False),
             (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'set_project_scope', False, False),
             (SessionScope(project_ids=[11], read_only=False, confirmed=True), 'update_config', False, False),
+            (SessionScope(project_ids=[11], read_only=True, confirmed=True), 'create_project', False, True),
+            (SessionScope(project_ids=[11], read_only=False, confirmed=True), 'create_project', False, False),
         ],
-        ids=['write_refused', 'read_allowed', 'bootstrap_allowed', 'writable_scope_allowed'],
+        ids=[
+            'write_refused',
+            'read_allowed',
+            'scope_recovery_allowed',
+            'writable_scope_allowed',
+            'create_project_refused',
+            'create_project_allowed',
+        ],
     )
     async def test_read_only_scope_refuses_write_tools(self, scope, tool_name, tool_read_only, refused) -> None:
         tool = MagicMock()
@@ -451,12 +462,44 @@ class TestToolsFilteringMiddleware:
         if refused:
             with pytest.raises(ToolError, match='scoped read-only'):
                 await middleware.on_call_tool(context, call_next)
-        elif tool_name == 'set_project_scope':
+        elif tool_name in ('set_project_scope', 'create_project'):
             await middleware.on_call_tool(context, call_next)
             call_next.assert_awaited_once()
         else:
             with pytest.raises(RuntimeError, match='past the scope gate'):
                 await middleware.on_call_tool(context, call_next)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('layer', [ToolsFilteringMiddleware, MultiProjectMiddleware])
+    @pytest.mark.parametrize(
+        ('state', 'refusal'),
+        [
+            ({SCOPE_KEY: SessionScope(project_ids=[11], read_only=True, confirmed=True)}, 'scoped read-only'),
+            ({WRITES_REFUSED_KEY: PAT_WRITES_REFUSAL}, 'personal access token'),
+            ({SCOPE_KEY: SessionScope(project_ids=[11], confirmed=True)}, None),
+            # Not confirmed yet, and no credential at all: what `create_project` is for.
+            ({SCOPE_KEY: SessionScope(project_ids=[11])}, None),
+            ({}, None),
+        ],
+        ids=['read_only', 'writes_refused', 'writable', 'unconfirmed', 'bootstrap'],
+    )
+    async def test_create_project_is_refused_by_each_layer(self, layer, state: dict, refusal: str | None) -> None:
+        tool = MagicMock()
+        tool.name = 'create_project'
+        tool.annotations = None
+        ctx = MagicMock()
+        ctx.session = SimpleNamespace(state=dict(state))
+        ctx.fastmcp.get_tool = AsyncMock(return_value=tool)
+        context = SimpleNamespace(message=SimpleNamespace(name='create_project', arguments={}), fastmcp_context=ctx)
+        call_next = AsyncMock()
+
+        if refusal:
+            with pytest.raises(ToolError, match=refusal):
+                await layer().on_call_tool(context, call_next)
+            call_next.assert_not_awaited()
+        else:
+            await layer().on_call_tool(context, call_next)
+            call_next.assert_awaited_once_with(context)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1750,13 +1793,27 @@ class TestSessionStateMiddleware:
         assert captured_scopes == [SessionScope(project_ids=[18], read_only=False, confirmed=True)]
 
 
+def _with_session_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server with somewhere to keep a provisioned project's credentials, as a deployed one with OAuth has; without
+    it `create_project` refuses before reaching the provisioning endpoint."""
+    monkeypatch.setattr(
+        'keboola_mcp_server.server.ServerState',
+        lambda **kwargs: ServerState(**{**kwargs, 'session_store': AsyncMock()}),
+    )
+
+
 class TestUnreadableKaiScope:
-    """A Kai conversation whose scope cannot be read back runs no tool but the bootstrap ones."""
+    """A Kai conversation whose scope cannot be read back runs no tool but the scope-recovery ones."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ('tool', 'refused'),
-        [('update_descriptions', True), ('get_buckets', True), ('get_accessible_projects', False)],
+        [
+            ('update_descriptions', True),
+            ('get_buckets', True),
+            ('create_project', True),
+            ('get_accessible_projects', False),
+        ],
     )
     @pytest.mark.parametrize('failure', ['lookup_fails', 'project_lost'])
     async def test_tool_call(self, monkeypatch, tmp_path, tool: str, refused: bool, failure: str) -> None:
@@ -1776,6 +1833,9 @@ class TestUnreadableKaiScope:
         introspection = TestReadPersistedKaiScope._introspection([99])
         monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', AsyncMock(return_value=introspection))
         monkeypatch.setattr('keboola_mcp_server.tools.project.introspect_token', AsyncMock(return_value=introspection))
+        provision = AsyncMock(side_effect=RuntimeError('provisioning reached'))
+        monkeypatch.setattr('keboola_mcp_server.tools.project.provision_agent_project', provision)
+        _with_session_store(monkeypatch)
         sent = []
 
         async def _handle(_transport, request):
@@ -1797,14 +1857,15 @@ class TestUnreadableKaiScope:
             ),
             runtime_info=ServerRuntimeInfo(transport='stdio'),
         )
-        arguments = {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}]} if refused else {}
-        if tool == 'get_buckets':
-            arguments = {}
+        arguments = (
+            {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}]} if tool == 'update_descriptions' else {}
+        )
 
         async with Client(server) as mcp_client:
             result = await mcp_client.call_tool_mcp(tool, arguments)
 
         assert ('could not be read' in result.content[0].text) is refused
+        provision.assert_not_awaited()
         if refused:
             assert result.isError
             # Building the session exchanges tokens; nothing of the tool itself reaches a service.
@@ -1868,6 +1929,9 @@ class TestKaiConversationScope:
             return TestReadPersistedKaiScope._introspection([18])
 
         monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', _introspect)
+        provision = AsyncMock(side_effect=RuntimeError('provisioning reached'))
+        monkeypatch.setattr('keboola_mcp_server.tools.project.provision_agent_project', provision)
+        _with_session_store(monkeypatch)
         sent = []
 
         async def _handle(_transport, request):
@@ -1901,7 +1965,13 @@ class TestKaiConversationScope:
             )
             sent_by_write = [r for r in sent if '/metadata' in r.url.path]
             read = await mcp_client.call_tool_mcp('get_buckets', dict(extra))
+            created = await mcp_client.call_tool_mcp('create_project', dict(extra))
 
+        # `create_project` is a write: refused wherever the other write is.
+        assert provision.await_count == (1 if write_refusal is None else 0), created.content[0].text
+        if write_refusal:
+            assert created.isError
+            assert write_refusal in created.content[0].text
         assert bool(sent_by_write) is (write_refusal is None), write.content[0].text
         if write_refusal:
             assert write.isError

@@ -117,6 +117,7 @@ from keboola_mcp_server.tools.constants import (
     MERGE_REQUEST_TOOL_NAMES,
     MERGE_REQUESTS_FEATURE,
     MODIFY_FLOW_TOOL_NAME,
+    SCOPE_RECOVERY_TOOLS,
     SEMANTIC_TOOLS_TAG,
     UPDATE_FLOW_TOOL_NAME,
 )
@@ -646,6 +647,22 @@ _CALLER_FACING_ERRORS = (
 )
 
 
+def is_read_only_scope(state: Any) -> bool:
+    """Whether the user confirmed a read-only scope."""
+    scope = state.get(SCOPE_KEY) if isinstance(state, dict) else None
+    return isinstance(scope, SessionScope) and scope.confirmed and scope.read_only
+
+
+def refuse_write_tool(state: Any, tool: Tool) -> None:
+    """Raises when `tool` writes and the session may not: writes are refused, or the scope is read-only."""
+    if is_read_only_tool(tool):
+        return
+    if isinstance(state, dict) and (reason := state.get(WRITES_REFUSED_KEY)):
+        raise ToolError(reason)
+    if is_read_only_scope(state):
+        raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))
+
+
 class SessionStateMiddleware(fmw.Middleware):
     """
     FastMCP middleware that manages session state in the Context parameter.
@@ -806,8 +823,8 @@ class SessionStateMiddleware(fmw.Middleware):
                             # A writable token is never exchanged for a read-only scope.
                             scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                 except KaiScopeUnreadable:
-                    # The bootstrap tools are how the conversation gets a readable scope again.
-                    if context.method == 'tools/call' and context.message.name not in BOOTSTRAP_TOOLS:
+                    # These tools are how the conversation gets a readable scope again.
+                    if context.method == 'tools/call' and context.message.name not in SCOPE_RECOVERY_TOOLS:
                         raise
                     kai_unreadable = True
                 except httpx.HTTPStatusError:
@@ -1812,18 +1829,13 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         # We use None for the branch id referring to the main/production branch in the KeboolaClient.
         return branch_id is None
 
-    @staticmethod
-    def _is_read_only_scope(state: Any) -> bool:
-        scope = state.get(SCOPE_KEY) if isinstance(state, dict) else None
-        return isinstance(scope, SessionScope) and scope.confirmed and scope.read_only
-
     async def on_list_tools(
         self, context: MiddlewareContext[mt.ListToolsRequest], call_next: CallNext[mt.ListToolsRequest, list[Tool]]
     ) -> list[Tool]:
         tools = await call_next(context)
         state = context.fastmcp_context.session.state
-        if self._is_read_only_scope(state) or state.get(WRITES_REFUSED_KEY):
-            tools = [t for t in tools if t.name in BOOTSTRAP_TOOLS or is_read_only_tool(t)]
+        if is_read_only_scope(state) or state.get(WRITES_REFUSED_KEY):
+            tools = [t for t in tools if t.name in SCOPE_RECOVERY_TOOLS or is_read_only_tool(t)]
         if is_directory_session():
             # First, so that every path below (the bootstrap superset, the verify_token fallback) starts from it.
             server = cast(KeboolaMcpServer, context.fastmcp_context.fastmcp)
@@ -2031,14 +2043,14 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         # (X-KBC-ProjectId); calling it here pre-scope would 401 before the tool's own body (which
         # establishes that context, e.g. via introspect_token) ever runs. Mirrors the same exemption
         # in on_list_tools and MultiProjectMiddleware.
-        if tool.name in BOOTSTRAP_TOOLS:
+        if tool.name in SCOPE_RECOVERY_TOOLS:
             return await call_next(context)
 
-        if (reason := context.fastmcp_context.session.state.get(WRITES_REFUSED_KEY)) and not is_read_only_tool(tool):
-            raise ToolError(reason)
+        refuse_write_tool(context.fastmcp_context.session.state, tool)
 
-        if self._is_read_only_scope(context.fastmcp_context.session.state) and not is_read_only_tool(tool):
-            raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))
+        # `create_project` runs with no project to verify a token against.
+        if tool.name in BOOTSTRAP_TOOLS:
+            return await call_next(context)
 
         try:
             token_info = await self.get_token_info(context.fastmcp_context)
