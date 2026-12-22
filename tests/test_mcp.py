@@ -1238,7 +1238,13 @@ class TestSessionStateMiddleware:
         captured_own_stack_urls: list[str | None] = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg,
+            _runtime_info,
+            readonly=None,
+            *,
+            own_stack_storage_api_url,
+            token_resolver=None,
+            queue_family_credential=None,
         ):
             captured_configs.append(cfg)
             captured_own_stack_urls.append(own_stack_storage_api_url)
@@ -1295,7 +1301,13 @@ class TestSessionStateMiddleware:
         captured_resolvers: list[StorageTokenResolver | None] = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg,
+            _runtime_info,
+            readonly=None,
+            *,
+            own_stack_storage_api_url,
+            token_resolver=None,
+            queue_family_credential=None,
         ):
             captured_resolvers.append(token_resolver)
             return {'fake': 'state'}
@@ -1342,7 +1354,13 @@ class TestSessionStateMiddleware:
         captured_readonly = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg,
+            _runtime_info,
+            readonly=None,
+            *,
+            own_stack_storage_api_url,
+            token_resolver=None,
+            queue_family_credential=None,
         ):
             captured_readonly.append(readonly)
             return {}
@@ -1722,7 +1740,13 @@ class TestSessionStateMiddleware:
         captured_scopes = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg,
+            _runtime_info,
+            readonly=None,
+            *,
+            own_stack_storage_api_url,
+            token_resolver=None,
+            queue_family_credential=None,
         ):
             return {}
 
@@ -1953,6 +1977,41 @@ class TestCreateSessionStateTokenResolutionWiring:
             )
 
         assert create.await_args.kwargs['token_resolver'] is resolver
+
+    @pytest.mark.asyncio
+    async def test_pass_on_read_only_scope_targets_get_the_scoped_credential(self, monkeypatch) -> None:
+        # DMD-3510 base-client path: with the pass-on switch on, a read-only session's queue-family
+        # targets (jobs-queue/AI-service/sync-actions) get the scoped token that bounds the session
+        # -- never the writable parent `config.storage_token` carries -- and the auth-bridge is
+        # never called.
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        config = Config(
+            storage_api_url='https://connection.keboola.com', storage_token='kbc_at_parent', project_id='42'
+        )
+        runtime_info = ServerRuntimeInfo(transport='http')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        with (
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+            patch('keboola_mcp_server.mcp.KeboolaClient.create', AsyncMock(wraps=KeboolaClient.create)) as create,
+        ):
+            state = await SessionStateMiddleware.create_session_state(
+                config,
+                runtime_info,
+                readonly=True,
+                own_stack_storage_api_url=None,
+                token_resolver=resolver,
+                queue_family_credential='kbc_at_scoped_readonly',
+            )
+
+        assert create.await_args.kwargs['queue_family_credential'] == 'kbc_at_scoped_readonly'
+        resolver.resolve.assert_not_awaited()
+        client = state[KeboolaClient.STATE_KEY]
+        for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+            headers = service_client.raw_client.headers
+            assert headers.get('Authorization') == 'Bearer kbc_at_scoped_readonly'
+            assert headers.get('X-KBC-ProjectId') == '42'
+            assert 'kbc_at_parent' not in str(headers)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

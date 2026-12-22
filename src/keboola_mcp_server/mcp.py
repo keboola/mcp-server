@@ -64,6 +64,7 @@ from keboola_mcp_server.config import (
     build_tracing_headers,
     deployed_sa_token_path,
     is_same_stack,
+    pass_on_bearer_enabled,
 )
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.provisioned_session import (
@@ -792,6 +793,15 @@ class SessionStateMiddleware(fmw.Middleware):
             # the "Security hardening" RFC increment): the base session client itself is built
             # read-only whenever the scope requests it, success or failure of the token exchange.
             readonly = True if scope is not None and scope.read_only else None
+            # DMD-3510: a read-only session is bounded by its scoped token. With the pass-on switch
+            # on, the queue-family targets (jobs-queue/AI-service/sync-actions) get that credential
+            # from the base client too -- never the writable parent `config.storage_token` carries
+            # (the fanned-out per-project clients already send it via `scope.storage_bearer`).
+            queue_family_credential = (
+                scope.scoped_token
+                if scope is not None and scope.read_only and scope.scoped_token and pass_on_bearer_enabled()
+                else None
+            )
             state = await self.create_session_state(
                 config,
                 runtime_info,
@@ -800,6 +810,7 @@ class SessionStateMiddleware(fmw.Middleware):
                 # /list must add no Connection auth round-trips (see the is_list comment above):
                 # no resolver means no auth-bridge exchange. Mirrors `refresh=not is_list` above.
                 token_resolver=None if is_list else server_state.storage_token_resolver(config.storage_api_url),
+                queue_family_credential=queue_family_credential,
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
@@ -1378,6 +1389,7 @@ class SessionStateMiddleware(fmw.Middleware):
         *,
         own_stack_storage_api_url: str | None,
         token_resolver: StorageTokenResolver | None = None,
+        queue_family_credential: str | None = None,
     ) -> dict[str, Any]:
         """
         Creates `KeboolaClient` and `WorkspaceManager` instances and returns them in the session state.
@@ -1393,8 +1405,13 @@ class SessionStateMiddleware(fmw.Middleware):
             separately instead of being read off `config`, whose Storage API URL a header can set.
         :param token_resolver: The auth-bridge resolver `KeboolaClient.create` uses to exchange a
             programmatic token for a project's legacy Storage token, or None to skip that exchange
-            (a local/non-deployed server, or a request -- `/list` -- that must add no auth
-            round-trips; see the `on_request` call site).
+            (a local/non-deployed server, a request -- `/list` -- that must add no auth
+            round-trips; see the `on_request` call site, or the pass-on switch of DMD-3510, which
+            skips the exchange for every request).
+        :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions
+            clients of the base client send instead of the session's own bearer when the session is
+            bounded by a narrower one -- a read-only scope's scoped token (DMD-3510). Honored only
+            with the pass-on switch on; see `KeboolaClient.create`.
         :return: The session state dictionary containing the created client and workspace manager instances.
         """
         _PROJECT_ID_LOG_CTX.set(config.project_id)
@@ -1439,6 +1456,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     },
                     readonly=readonly,
                     own_stack_storage_api_url=own_stack_storage_api_url,
+                    queue_family_credential=queue_family_credential,
                 )
             except BranchNotFoundError as e:
                 if e.production_client is None:

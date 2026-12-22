@@ -174,6 +174,9 @@ class SessionScope:
 
         A read-only scope resolves through the writable parent: the bridge never receives a
         read-only credential, and read-only is enforced by the read-only clients of this server.
+        With the pass-on switch on (DMD-3510) no exchange runs at all, so this value is never sent
+        anywhere -- the queue-family targets get `storage_bearer()` instead, the credential that
+        bounds the session.
         """
         return parent_token if self.read_only else None
 

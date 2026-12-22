@@ -25,7 +25,7 @@ from keboola_mcp_server.clients.base import (
 )
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient, get_metadata_property
 from keboola_mcp_server.clients.storage import AsyncStorageClient
-from keboola_mcp_server.config import ServerRuntimeInfo
+from keboola_mcp_server.config import ServerRuntimeInfo, pass_on_bearer_enabled
 from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.mcp import build_tracing_headers
 
@@ -1271,6 +1271,25 @@ class TestKeboolaClientCreate:
         resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_abc', project_id=42)
 
     @pytest.mark.asyncio
+    async def test_pass_on_skips_the_exchange(self, monkeypatch) -> None:
+        # DMD-3510: with the pass-on switch on, the three targets verify the bearer themselves, so
+        # the direct auth-bridge call is removed for this use -- no resolver call at all, and the
+        # raw programmatic token stays both the bearer and the (unused) legacy slot.
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_abc',
+            project_id='42',
+            token_resolver=resolver,
+        )
+
+        assert client.bearer_token == 'kbc_at_abc'
+        assert client.legacy_storage_token == 'kbc_at_abc'
+        resolver.resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         'error',
         [
@@ -1417,6 +1436,123 @@ class TestQueueFamilyTokenLocalBearerFallback:
         headers = client.jobs_queue_client.raw_client.headers
         assert headers.get('X-StorageAPI-Token') == 'kbc_at_abc'
         assert 'Authorization' not in headers
+
+
+class TestQueueFamilyTokenPassOn:
+    """DMD-3510: with the pass-on switch on (`KEBOOLA_API_PASS_ON_BEARER_ENABLED`), a deployed
+    server sends the caller's programmatic bearer with `X-KBC-ProjectId` to jobs-queue/AI-service/
+    sync-actions -- the same credential the other clients get -- and skips the auth-bridge exchange
+    for this use. The switch is the one the receiving 2.5 services read, off by default: the
+    targets accept a bearer only after their own 2.5 releases. Every credential that is not a
+    `kbc_at_`/`kbc_pat_` token keeps the present path."""
+
+    @pytest.mark.asyncio
+    async def test_deployed_pass_on_sends_the_bearer_with_the_project_header(self, monkeypatch) -> None:
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_abc',
+            project_id='42',
+            token_resolver=resolver,
+            headers={'X-KBC-ProjectId': '42'},
+        )
+
+        for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+            headers = service_client.raw_client.headers
+            assert headers.get('Authorization') == 'Bearer kbc_at_abc'
+            assert headers.get('X-KBC-ProjectId') == '42'
+            assert 'X-StorageAPI-Token' not in headers
+        resolver.resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_deployed_pass_on_keeps_the_legacy_path_for_other_credentials(self, monkeypatch) -> None:
+        # A genuine legacy Storage token is not one of the two named kinds: present path kept.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='sapi_token_456',
+            project_id='42',
+            token_resolver=resolver,
+        )
+
+        headers = client.jobs_queue_client.raw_client.headers
+        assert headers.get('X-StorageAPI-Token') == 'sapi_token_456'
+        assert 'Authorization' not in headers
+        resolver.resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_deployed_pass_on_read_only_session_sends_the_scoped_credential(self, monkeypatch) -> None:
+        # DMD-3510: a read-only session is bounded by its scoped token. The three targets get that
+        # credential -- never the writable parent the base client is built from -- and the bridge is
+        # never called, so the parent is never sent anywhere.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_parent',
+            project_id='42',
+            token_resolver=resolver,
+            headers={'X-KBC-ProjectId': '42'},
+            readonly=True,
+            queue_family_credential='kbc_at_scoped_readonly',
+        )
+
+        for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+            headers = service_client.raw_client.headers
+            assert headers.get('Authorization') == 'Bearer kbc_at_scoped_readonly'
+            assert headers.get('X-KBC-ProjectId') == '42'
+            assert 'kbc_at_parent' not in str(headers)
+        resolver.resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_switch_off_keeps_todays_exchange(self, monkeypatch) -> None:
+        # Class B of the freeze rules: with the switch off the behavior is exactly today's -- the
+        # exchange runs and the three targets get the resolved legacy token.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(return_value='legacy-project-42-token')
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_abc',
+            project_id='42',
+            token_resolver=resolver,
+        )
+
+        headers = client.jobs_queue_client.raw_client.headers
+        assert headers.get('X-StorageAPI-Token') == 'legacy-project-42-token'
+        assert 'Authorization' not in headers
+        resolver.resolve.assert_awaited_once_with(subject_token='kbc_at_abc', project_id=42)
+
+    @pytest.mark.parametrize(
+        ('value', 'expected'),
+        [
+            pytest.param(None, False, id='unset'),
+            pytest.param('', False, id='empty'),
+            pytest.param('false', False, id='false'),
+            pytest.param('0', False, id='zero'),
+            pytest.param('true', True, id='true'),
+            pytest.param('1', True, id='one'),
+            pytest.param('yes', True, id='yes'),
+            pytest.param('TRUE', True, id='upper_true'),
+        ],
+    )
+    def test_switch_parsing(self, monkeypatch, value: str | None, expected: bool) -> None:
+        if value is None:
+            monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
+        else:
+            monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', value)
+
+        assert pass_on_bearer_enabled() is expected
 
 
 class TestStepUpStorageClient:

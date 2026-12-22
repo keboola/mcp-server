@@ -21,6 +21,17 @@ from keboola_mcp_server.workspace import WorkspaceManager
 CANARY = 'canary-s3cr3t-ai4029'
 
 
+@pytest.fixture(autouse=True)
+def _pass_on_switch_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The DMD-3510 pass-on switch is off unless a test sets it explicitly.
+
+    Every pre-existing test asserts today's (switch-off) behavior, so the env var is cleared for
+    the whole suite -- a developer machine or CI runner that exports it must not change what the
+    suite proves. A test that exercises pass-on sets `KEBOOLA_API_PASS_ON_BEARER_ENABLED` itself.
+    """
+    monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
+
+
 def formatted_logs(caplog: pytest.LogCaptureFixture) -> str:
     formatter = logging.Formatter()
     return '\n'.join(formatter.format(record) for record in caplog.records)

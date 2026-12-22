@@ -146,7 +146,9 @@ class MultiProjectMiddleware(fmw.Middleware):
         # is the wrong property here: for a deployed, project-scoped session it may be the
         # *active* project's resolved legacy Storage token (see KeboolaClient.create), which must
         # not be reused as the subject token for a *different* target project below. A read-only
-        # scope keeps its read-only token as the Bearer and resolves through this parent.
+        # scope keeps its read-only token as the Bearer and, with the pass-on switch off, resolves
+        # through this parent (with pass-on on no exchange runs at all and the three queue-family
+        # targets get the read-only token itself -- DMD-3510).
         parent_token = original_client.bearer_token if is_real_client else ''
         base_token = scope.storage_bearer(parent_token)
         resolution_subject = scope.bridge_subject(parent_token)
@@ -417,8 +419,10 @@ class MultiProjectMiddleware(fmw.Middleware):
         # not `server_state.config.storage_api_url` — that's the startup/lifespan config, which can
         # differ (or be unset) for streamable-HTTP setups that supply the URL per request.
         # `KeboolaClient.create` classifies `token` (strips any inbound `Bearer ` scheme) and, for a
-        # programmatic token, resolves this project's legacy Storage token so a fanned-out call
-        # doesn't 401 on jobs-queue/AI-service/sync-actions (INC-02580 / PSGO-261).
+        # programmatic token with the pass-on switch off, resolves this project's legacy Storage
+        # token so a fanned-out call doesn't 401 on jobs-queue/AI-service/sync-actions (INC-02580 /
+        # PSGO-261); with pass-on on (DMD-3510) no exchange runs and the three targets get the
+        # bearer itself -- `base_token`, i.e. a read-only scope's scoped token, never the parent.
         return await KeboolaClient.create(
             storage_api_url=storage_api_url,
             storage_token=token,

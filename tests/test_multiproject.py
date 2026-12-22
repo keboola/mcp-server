@@ -529,6 +529,58 @@ class TestMultiProjectMiddleware:
         assert subjects == {'kbc_at_whole_stack'}
         assert resolver.resolve.await_count >= 1
 
+    @pytest.mark.parametrize(
+        ('tool_name', 'tool_read_only', 'arguments'),
+        [
+            ('update_config', False, {'project_id': '22'}),  # non-active project write
+            ('get_tables', True, {}),  # fan-out read
+        ],
+        ids=['non_active_write', 'fan_out_read'],
+    )
+    @pytest.mark.asyncio
+    async def test_read_only_scope_with_pass_on_never_bridges_and_targets_get_the_scoped_token(
+        self, monkeypatch, tool_name, tool_read_only, arguments
+    ) -> None:
+        # DMD-3510 with the pass-on switch on: the auth-bridge is never called for the queue-family
+        # use, and the three targets (jobs-queue/AI-service/sync-actions) of every per-project client
+        # get the credential that bounds the read-only session -- its scoped token, with the
+        # project header -- never the writable parent.
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        scope = SessionScope(project_ids=[11, 22], read_only=True, scoped_token='kbc_at_readonly', confirmed=True)
+        context, state = self._ctx(scope, tool_name, read_only=tool_read_only, arguments=dict(arguments))
+        state[KeboolaClient.STATE_KEY] = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='legacy-project-11-token',
+            bearer_token='kbc_at_whole_stack',
+        )
+        resolver = MagicMock()
+        resolver.resolve = AsyncMock(return_value='legacy-token')
+        seen_headers: list = []
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(state)
+            if not tool_read_only:
+                with pytest.raises(RuntimeError, match='Forbidden POST operation on a readonly client'):
+                    await client.storage_client.raw_client.post('buckets', data={'name': 'x'})
+            for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+                seen_headers.append(dict(service_client.raw_client.headers))
+            return self._result('rows')
+
+        with (
+            patch.object(ServerState, 'storage_token_resolver', MagicMock(return_value=resolver)),
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+            patch('httpx.AsyncClient.post', AsyncMock(side_effect=AssertionError('a write reached the network'))),
+        ):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        resolver.resolve.assert_not_awaited()
+        assert seen_headers
+        for headers in seen_headers:
+            assert headers.get('Authorization') == 'Bearer kbc_at_readonly'
+            assert headers.get('X-KBC-ProjectId') in {'11', '22'}
+            assert 'kbc_at_whole_stack' not in str(headers)
+            assert 'X-StorageAPI-Token' not in headers
+
     @pytest.mark.parametrize('read_only', [True, False], ids=['read_only', 'writable'])
     @pytest.mark.asyncio
     async def test_client_for_project_passes_the_resolution_subject(self, read_only) -> None:

@@ -10,7 +10,9 @@ exception messages.
 `kbc_pat_*` personal access token) for the legacy per-project Storage token, for downstream
 services that only understand that format (jobs-queue, AI-service, sync-actions -- see
 `SessionStateMiddleware.create_session_state`, which calls this before building `KeboolaClient`
-whenever a project is known).
+whenever a project is known). With the pass-on switch on (DMD-3510,
+`config.pass_on_bearer_enabled()`) those three targets get the bearer with `X-KBC-ProjectId`
+instead and this exchange is skipped for the use.
 
 `OAuthSessionExchanger` exchanges a league OAuth access token from the remote/HTTP OAuth
 login flow (`oauth.py`) for a whole-stack Keboola programmatic session (`kbc_at_*`). The
