@@ -22,7 +22,7 @@ from mcp import types as mt
 from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
 
-from keboola_mcp_server.clients.base import InvalidArgumentError
+from keboola_mcp_server.clients.base import SUDO_NOT_POSSIBLE_CODE, InvalidArgumentError, SudoRequiredError
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.encryption import REDACTED_SECRET_VALUE
 from keboola_mcp_server.clients.storage import StorageEventType
@@ -44,6 +44,27 @@ MAX_ARG_VALUE_LEN = 10_000  # Maximum length (bytes) of a single tool argument v
 # 4xx statuses that signal throttling/timeouts of the upstream service rather than a caller mistake.
 _UPSTREAM_4XX = (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)
 _MAX_CAUSE_DEPTH = 5
+
+
+# Prefix of the tool error text that reports a missing step-up (sudo). It is followed by one space and a JSON object
+# `{"code": "auth.sudo.required" | "auth.sudo.notPossible", "message": "<text for a human>"}`.
+# `auth.sudo.notPossible` is terminal: the user cannot step up, so the call must not be retried.
+# Clients detect the marker at the start of the error text and parse the JSON after it; both are a stable contract.
+SUDO_REQUIRED_MARKER = 'KBC_SUDO_REQUIRED:'
+
+_SUDO_REQUIRED_MESSAGE = (
+    'This action needs a recent step-up that this client cannot perform. Do this action in the Keboola UI.'
+)
+_SUDO_NOT_POSSIBLE_MESSAGE = (
+    'This action needs a step-up (sudo) verification of the Keboola session, but the user cannot complete it. '
+    'Do not retry; tell the user to perform this action in the Keboola UI.'
+)
+
+
+def sudo_required_text(exc: SudoRequiredError) -> str:
+    """The tool error text for a missing step-up: `SUDO_REQUIRED_MARKER`, a space and JSON `{code, message}`."""
+    message = _SUDO_NOT_POSSIBLE_MESSAGE if exc.code == SUDO_NOT_POSSIBLE_CODE else _SUDO_REQUIRED_MESSAGE
+    return f'{SUDO_REQUIRED_MARKER} {json.dumps({"code": exc.code, "message": message})}'
 
 
 class NotFoundError(ValueError):
@@ -315,7 +336,9 @@ def tool_errors(
 
                 error_msg: str | None = None
 
-                if isinstance(e, ValidationError):
+                if isinstance(e, SudoRequiredError):
+                    error_msg = sudo_required_text(e)
+                elif isinstance(e, ValidationError):
                     error_msg = prettify_validation_error(e)
                     if recovery_msg:
                         error_msg += f'\nRecovery: {recovery_msg}'

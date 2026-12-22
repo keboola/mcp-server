@@ -21,6 +21,7 @@ from keboola_mcp_server.clients.base import (
     KeboolaServiceClient,
     RawKeboolaClient,
     RetryPolicy,
+    SudoRequiredError,
     UnknownOutcomeError,
 )
 from keboola_mcp_server.clients.client import BranchNotFoundError, KeboolaClient, get_metadata_property
@@ -424,6 +425,33 @@ class TestRawKeboolaClient:
         assert records[0].http_status == response.status_code
         assert records[0].error_code == 'storage.tables.notFound'
         assert records[0].exception_id == 'exc-1'
+
+    @pytest.mark.parametrize(
+        ('status', 'body', 'expected_code'),
+        [
+            (403, {'error': 'Step-up required.', 'code': 'auth.sudo.required'}, 'auth.sudo.required'),
+            (403, {'error': 'Step-up impossible.', 'code': 'auth.sudo.notPossible'}, 'auth.sudo.notPossible'),
+            (403, {'error': 'Access denied.', 'code': 'storage.accessDenied'}, None),
+            (403, {'error': 'Access denied.'}, None),
+            (401, {'error': 'Step-up required.', 'code': 'auth.sudo.required'}, None),
+        ],
+        ids=['sudo_required', 'sudo_not_possible', 'unrelated_403', 'no_code_403', 'sudo_code_on_other_status'],
+    )
+    def test_raise_for_status_sudo_codes(
+        self, raw_client: RawKeboolaClient, status: int, body: dict, expected_code: str | None
+    ):
+        request = httpx.Request('POST', 'https://connection.keboola.com/v2/storage/tokens')
+        response = httpx.Response(status, json=body, request=request)
+
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            raw_client._raise_for_status(response)
+
+        if expected_code:
+            assert isinstance(exc_info.value, SudoRequiredError)
+            assert exc_info.value.code == expected_code
+        else:
+            assert type(exc_info.value) is httpx.HTTPStatusError
+        assert is_caller_error(exc_info.value)
 
     def test_raise_for_status_500_without_exception_id(
         self, raw_client: RawKeboolaClient, mock_http_response_500: httpx.Response
