@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Annotated
 
+from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from keboola_mcp_server.auth_login import exchange_scoped_token
@@ -91,6 +92,22 @@ def resolve_scope_binding_aad(storage_token: str | None) -> bytes | None:
     # always stripped) and the unseal side (config.storage_token, stripped on most but not
     # necessarily every inbound path) can never drift on the scheme alone.
     return hashlib.sha256(strip_bearer(storage_token).encode('utf-8')).digest()
+
+
+class KaiScopeUnreadable(ToolError):
+    """A conversation may hold a confirmed scope that cannot be read back: the lookup failed, or the scope
+    names a project the token no longer reaches.
+
+    Raised rather than treated as "no scope", which would run the call with the writable credential although
+    the user may have confirmed a read-only scope. A `ToolError`, so the reason reaches the caller also when it
+    is raised in a middleware."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            'The project scope of this conversation could not be read, so nothing was run. Retry; if it keeps '
+            'failing, call "get_accessible_projects" and then "set_project_scope" again (with read_only=true if '
+            'the scope was read-only).'
+        )
 
 
 class ScopeTokenUnreadable(ValueError):

@@ -707,17 +707,20 @@ async def set_project_scope(
     # Mint a token narrowed to the chosen projects. If the exchange endpoint is unavailable on the
     # stack, fall back to the whole-stack parent token (still narrowed per request by X-KBC-ProjectId)
     # so scoping/fan-out keeps working without the security narrowing.
+    connection_enforces_read_only = False
     try:
         minted = await exchange_scoped_token(
             client.storage_api_url, subject_token=parent_token, project_ids=ids, read_only=read_only
         )
         scope = SessionScope(
             project_ids=ids,
-            read_only=minted.read_only,
+            # What was asked for holds also when Connection answers with a writable token.
+            read_only=read_only or minted.read_only,
             scoped_token=minted.access_token,
             scoped_expires_at=minted.expires_at,
             confirmed=True,
         )
+        connection_enforces_read_only = minted.read_only
     except Exception as e:
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 401, 403):
             # Client error (bad project_ids, invalid/insufficient token): the input or auth is wrong,
@@ -763,7 +766,7 @@ async def set_project_scope(
     read_only_note = (
         ' (enforced by this server only -- the scoped-token exchange was unavailable, so Connection '
         'itself does not additionally restrict this token.)'
-        if scope.read_only and scope.scoped_token is None
+        if scope.read_only and not connection_enforces_read_only
         else ''
     )
     return ProjectScope(
