@@ -1153,7 +1153,7 @@ wheels = [
 
 [[package]]
 name = "kbcstorage"
-version = "0.12.0"
+version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-storage-blob" },
@@ -1165,9 +1165,9 @@ dependencies = [
     { name = "requests" },
     { name = "responses" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/27/c083776e67bff41788f1bba58dd62df1cd5695006fdccb533ca25166d13e/kbcstorage-0.12.0.tar.gz", hash = "sha256:42150696fe546fd6c0c0992fc00b015414fc93a25bfa896722ba858457931f95", size = 47014, upload-time = "2026-10-08T13:58:08.677Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1e/55/a5a1f96daf496e1ab7956576fba0b052423d0c8a9e94bb969e9e91d83856/kbcstorage-0.12.1.tar.gz", hash = "sha256:df049bd47b3cdbd298a7fe06c98f8e097a35260ef384f5ea457b73d1361d416e", size = 48662, upload-time = "2026-12-08T10:26:34.013Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/7a/b898403ba6cadc17abd98770187758b8096a42474e26a357ff0e81903460/kbcstorage-0.12.0-py3-none-any.whl", hash = "sha256:63b106e52b06947c8f22038e559cc19d692771d1f777b48059b66e9fd8191f6f", size = 31089, upload-time = "2026-10-08T13:58:07.424Z" },
+    { url = "https://files.pythonhosted.org/packages/24/3d/4f7804ed89bbc55f5b92bdfba654a2c08e0a14414054697a9b640271fcfa/kbcstorage-0.12.1-py3-none-any.whl", hash = "sha256:80b2ad50169ca8d730f655e7a3e7a078cc8758fc4eef135eebbbceaf304ef91d", size = 31443, upload-time = "2026-12-08T10:26:32.923Z" },
 ]
 
 [[package]]
