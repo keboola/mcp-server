@@ -441,7 +441,9 @@ async def test_get_accessible_projects(mcp_context_client: Context, mocker: Mock
     # X-KBC-ProjectId; mock that.
     mocker.patch(
         'keboola_mcp_server.tools.project.ServerState.from_context',
-        return_value=SimpleNamespace(config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio')),
+        return_value=SimpleNamespace(
+            config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio'), stdio_conversation={}
+        ),
     )
     verify_info = {18: ('BigQuery', 'org-1', 'Org One', True), 83: ('Snowflake', 'org-2', 'Org Two', False)}
     mocker.patch(
@@ -615,8 +617,8 @@ async def test_set_project_scope_subset_exchanges_and_stores(
     scope = mcp_context_client.session.state[SCOPE_KEY]
     assert scope.scoped_token == 'kbc_at_scoped'
     assert scope.project_ids == [18, 83]
-    # mcp_context_client's runtime is transport='stdio', which persists ctx.session.state across
-    # requests (ServerRuntimeInfo.session_state_persists) -- no scope_token needed to keep it in effect.
+    # mcp_context_client's runtime is transport='stdio', which keeps the scope for the conversation
+    # (`conversation_state`) -- no scope_token needed to keep it in effect.
     assert result.scope_token is None
     assert 'persists this scope server-side' in result.llm_instruction
 
