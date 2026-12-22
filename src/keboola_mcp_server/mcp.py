@@ -1461,6 +1461,11 @@ class SessionStateMiddleware(fmw.Middleware):
         if refresh and not anonymous and cls._is_local_programmatic(config):
             with contextlib.suppress(RuntimeError):
                 return await get_access_token(cast(str, config.storage_api_url))
+        # A local server mints from the programmatic token, which may be the bearer beside a Legacy Storage token.
+        if not deployed_sa_token_path():
+            for token in (config.storage_token, config.bearer_token):
+                if is_programmatic_token(token):
+                    return strip_bearer(cast(str, token))
         return strip_bearer(config.storage_token) if config.storage_token else None
 
     @classmethod

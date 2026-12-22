@@ -451,3 +451,62 @@ async def test_a_caller_without_a_credential_sees_the_scope_token_argument(
 
     assert tools
     assert any('scope_token' in tool.input_schema.get('properties', {}) for tool in tools) is listed
+
+
+class _BearerBesideStorageToken(httpx2.Auth):
+    """Callers who share a Legacy Storage token and differ in the bearer."""
+
+    token = 'kbc_at_first'
+
+    def auth_flow(self, request: httpx2.Request):
+        request.headers['X-StorageApi-Token'] = '18-shared'
+        request.headers['X-Bearer-Token'] = self.token
+        yield request
+
+
+@pytest.mark.asyncio
+async def test_a_kept_scope_is_bound_to_the_bearer_beside_a_legacy_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[str] = []
+
+    async def _exchange(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        return ScopedToken(
+            access_token=f'kbc_at_scoped_of_{subject_token}',
+            expires_at=time.time() + 3600,
+            project_ids=project_ids,
+            read_only=read_only,
+        )
+
+    async def _no_stored_login(_url) -> str:
+        raise RuntimeError('No stored login.')
+
+    fake = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def _record(http_transport, request: httpx.Request) -> httpx.Response:
+        if request.url.host != '127.0.0.1':
+            sent.append(f'{request.headers.get("Authorization")} {request.headers.get("X-StorageApi-Token")}')
+        return await fake(http_transport, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    for module in ('mcp', 'tools.project'):
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _no_stored_login)
+    monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', lambda _url: None)
+
+    credential = _BearerBesideStorageToken()
+    async with (
+        _serve('streamable-http', storage_token=None) as url,
+        Client(StreamableHttpTransport(url, auth=credential), mode='legacy') as client,
+    ):
+        # Two projects, so that reads fan out with the kept scoped token.
+        scoped = await client.call_tool_mcp('set_project_scope', {'project_ids': [18, 19]})
+        assert not scoped.is_error, scoped.content[0].text
+        sent.clear()
+        await client.call_tool_mcp('get_buckets', {})
+        assert any('scoped_of_kbc_at_first' in headers for headers in sent)
+        credential.token = 'kbc_at_second'
+        sent.clear()
+        read = await client.call_tool_mcp('get_buckets', {})
+
+    assert not read.is_error, read.content[0].text
+    assert any('scoped_of_kbc_at_second' in headers for headers in sent)
+    assert not any('scoped_of_kbc_at_first' in headers for headers in sent)
