@@ -48,6 +48,12 @@ from keboola_mcp_server.auth_login import (
     introspect_token,
     load_tokens,
 )
+from keboola_mcp_server.clients.assertion import (
+    AssertionBroker,
+    AssertionExchangeError,
+    AssertionExchanger,
+    AssertionGrant,
+)
 from keboola_mcp_server.clients.auth_bridge import (
     StorageTokenExchangeError,
     StorageTokenResolver,
@@ -57,15 +63,17 @@ from keboola_mcp_server.clients.auth_bridge import (
 from keboola_mcp_server.clients.base import JsonDict
 from keboola_mcp_server.clients.client import FLOW_TYPES, BranchNotFoundError, KeboolaClient
 from keboola_mcp_server.config import (
+    ASSERTION_SWITCH_ENV,
     WORKSPACE_SCOPE_STRICT,
     Config,
     ServerRuntimeInfo,
     WorkspaceScopeError,
+    assertion_enabled,
     build_tracing_headers,
     deployed_sa_token_path,
     is_same_stack,
 )
-from keboola_mcp_server.oauth import ProxyAccessToken
+from keboola_mcp_server.oauth import ProxyAccessToken, forwarded_address
 from keboola_mcp_server.provisioned_session import (
     ProvisionedSessionEnded,
     ProvisionedSessionRotationLost,
@@ -83,7 +91,8 @@ from keboola_mcp_server.scope import (
     SCOPE_TOKEN_ARG,
     ScopeTokenUnreadable,
     SessionScope,
-    choose_queue_family_credential,
+    ensure_read_only_token,
+    exchange_grant,
     persist_scope,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
@@ -281,6 +290,8 @@ def _is_unauthorized(error: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, httpx.HTTPStatusError) and current.response.status_code == HTTPStatus.UNAUTHORIZED:
             return True
+        if isinstance(current, AssertionExchangeError) and current.status_code == HTTPStatus.UNAUTHORIZED:
+            return True
         current = current.__cause__ or current.__context__
     return False
 
@@ -330,6 +341,9 @@ class ServerState:
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
+    _assertion_exchangers: dict[str, AssertionExchanger] = dataclasses.field(
+        default_factory=dict, compare=False, repr=False
+    )
 
     def storage_token_resolver(self, storage_api_url: str | None) -> StorageTokenResolver | None:
         """The auth-bridge resolver for `storage_api_url`, or None when this process is not the
@@ -353,9 +367,35 @@ class ServerState:
             )
         return resolver
 
+    def assertion_broker(self, storage_api_url: str | None, http_rq: Request | None = None) -> AssertionBroker | None:
+        """A broker for one request, or None with the assertion switch off.
+
+        :raises ValueError: With the switch on, when the request cannot use assertions. Nothing else may be
+            used to authenticate it then.
+        """
+        if not assertion_enabled():
+            return None
+        path = deployed_sa_token_path()
+        if not path or not storage_api_url or not is_same_stack(storage_api_url, self.own_stack_storage_api_url):
+            raise ValueError(
+                f'{ASSERTION_SWITCH_ENV} is on, which needs KBC_KUBERNETES_TOKEN_PATH and a request for '
+                "this server's own stack."
+            )
+        if (exchanger := self._assertion_exchangers.get(storage_api_url)) is None:
+            exchanger = self._assertion_exchangers[storage_api_url] = AssertionExchanger(
+                storage_api_url=storage_api_url, kubernetes_token_path=path
+            )
+        # The address is taken only from proxies the deployment has explicitly declared.
+        hops = self.config.oauth_trusted_proxy_hops
+        client_ip = forwarded_address(http_rq.scope, int(hops)) if http_rq is not None and hops else None
+        return AssertionBroker(exchanger, client_ip=client_ip)
+
     async def aclose(self) -> None:
-        """Closes every pooled connection held by `storage_token_resolver`. Call once, from the
+        """Closes every pooled connection to Connection's auth endpoints. Call once, from the
         server's lifespan teardown."""
+        for exchanger in self._assertion_exchangers.values():
+            await exchanger.aclose()
+        self._assertion_exchangers.clear()
         for resolver in self._token_resolvers.values():
             await resolver.aclose()
         self._token_resolvers.clear()
@@ -757,45 +797,20 @@ class SessionStateMiddleware(fmw.Middleware):
                 if anonymous
                 else None
             )
-            scoped_token_before = scope.scoped_token if scope is not None else None
             if not is_list:
+                scoped_token_before = scope.scoped_token if scope is not None else None
                 config, scope = await self._resolve_local_tokens(config, scope, anonymous=anonymous)
-
-            # DMD-3510 security-review follow-up: the ONE place that chooses the credential for
-            # the queue-family targets (jobs-queue/AI-service/sync-actions) is
-            # `scope.choose_queue_family_credential`. A read-only scope never yields the writable
-            # parent `config.storage_token` carries: with a scoped token it sends that one; without
-            # one it first mints a read-only scoped token, and when the mint fails (or is not
-            # allowed on this /list request) the three targets get no credential and fail with a
-            # clear error -- never a fall back. The switched-off deployed path (the auth-bridge
-            # exchange) is untouched: the choice comes back empty there. Computed after
-            # `_resolve_local_tokens`, so a near-expiry re-mint is already reflected in the scope.
-            #
-            # allow_mint=not is_list: capability-discovery requests must add no Connection auth
-            # round-trips, so they never mint -- they get the refusal instead (nothing is called
-            # on /list anyway).
-            queue_family = await choose_queue_family_credential(
-                scope,
-                parent_token=config.storage_token or '',
-                storage_api_url=config.storage_api_url or '',
-                allow_mint=not is_list,
-            )
-            if queue_family.scope is not None:
-                # A read-only scoped token was just minted: carry it on the scope so the
-                # fanned-out per-project clients (multiproject.py) choose the same credential.
-                scope = queue_family.scope
-
-            # Persist a changed scoped_token (a near-expiry re-mint by _resolve_local_tokens, or
-            # the fresh mint above) to the OAuth session row immediately, so it is not silently
-            # re-attempted (and re-written) on every single request for the rest of this token's
-            # lifetime, only once per actual expiry/mint. A scope only changes when not is_list.
-            if (
-                scope is not None
-                and scope.scoped_token != scoped_token_before
-                and (oauth_session_id := self._read_oauth_session_id(http_rq)) is not None
-                and server_state.session_store is not None
-            ):
-                await persist_scope(server_state.session_store, oauth_session_id, scope)
+                # _resolve_local_tokens re-mints a near-expiry scoped_token for OAuth/deployed
+                # sessions too (not just local ones) -- persist the refresh to the OAuth session row
+                # immediately, so it's not silently re-attempted (and re-written) on every single
+                # request for the rest of this token's lifetime, only once per actual expiry.
+                if (
+                    scope is not None
+                    and scope.scoped_token != scoped_token_before
+                    and (oauth_session_id := self._read_oauth_session_id(http_rq)) is not None
+                    and server_state.session_store is not None
+                ):
+                    await persist_scope(server_state.session_store, oauth_session_id, scope)
 
             if anonymous:
                 credential_unchanged(config, anonymous_credential)
@@ -813,13 +828,28 @@ class SessionStateMiddleware(fmw.Middleware):
                     LOG.info(f'Skipping branch validation for {context.method} request.')
                 config = dataclasses.replace(config, branch_id=None)
 
+            # With assertions, every downstream client authenticates with the assertion of one credential,
+            # chosen by `scope.exchange_grant`. The exchange itself happens on the first request sent.
+            grant: AssertionGrant | None = None
+            broker = server_state.assertion_broker(config.storage_api_url, http_rq) if config.storage_token else None
+            if broker is not None:
+                parent_token = config.bearer_token or cast(str, config.storage_token)
+                # /list adds no Connection auth round-trips, so an unbounded read-only scope is refused there.
+                if not is_list:
+                    bounded = await ensure_read_only_token(
+                        scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
+                    )
+                    if bounded is not scope:
+                        scope = bounded
+                        session_id = self._read_oauth_session_id(http_rq)
+                        if session_id is not None and server_state.session_store is not None:
+                            await persist_scope(server_state.session_store, session_id, cast(SessionScope, scope))
+                grant = exchange_grant(broker, scope, parent_token=parent_token)
+
             # A read-only confirmed scope is enforced locally too (not just by the remote scoped
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
             # the "Security hardening" RFC increment): the base session client itself is built
             # read-only whenever the scope requests it, success or failure of the token exchange.
-            # The local guard stays: runner-sync-api does not refuse a read-only scoped credential
-            # on POST /actions (its permission check sees the owner's project role, not the
-            # token's read-only scope), so these read-only clients keep refusing writes locally.
             readonly = True if scope is not None and scope.read_only else None
             state = await self.create_session_state(
                 config,
@@ -829,8 +859,7 @@ class SessionStateMiddleware(fmw.Middleware):
                 # /list must add no Connection auth round-trips (see the is_list comment above):
                 # no resolver means no auth-bridge exchange. Mirrors `refresh=not is_list` above.
                 token_resolver=None if is_list else server_state.storage_token_resolver(config.storage_api_url),
-                queue_family_credential=queue_family.credential,
-                queue_family_refusal=queue_family.refusal,
+                **({'assertion': grant} if grant else {}),
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
@@ -1309,14 +1338,8 @@ class SessionStateMiddleware(fmw.Middleware):
     async def read_persisted_scope(
         cls, config: Config, http_rq: Request | None, server_state: ServerState
     ) -> 'SessionScope | None':
-        """The confirmed scope persisted server-side for this request's session, if any -- the
-        OAuth session row, the Kai scope store, or the local login store.
-
-        For raw routes outside the MCP middleware chain (the preview route) that must apply the
-        same read-only bound as `on_request` (DMD-3510 security-review follow-up). The
-        request-scoped readers (the `scope_token` tool argument, `ctx.session.state`) and the
-        auto-lease default do not apply on such a route.
-        """
+        """The confirmed scope persisted server-side for this request's session, if any: the OAuth session
+        row, the Kai scope store, or the local login store. For routes outside the MCP middleware chain."""
         scope = cls._read_persisted_oauth_scope(http_rq)
         if (
             scope is None
@@ -1326,11 +1349,8 @@ class SessionStateMiddleware(fmw.Middleware):
             and is_programmatic_token(config.storage_token)
             and server_state.kai_scope_store is not None
         ):
-            # Deployed, non-OAuth, programmatic-token sessions (Kai): the confirmed scope lives in
-            # the Kai scope store, keyed by (conversation_id, token user id) -- kai_session_scope RFC.
             scope = await cls._read_persisted_kai_scope(config, server_state.kai_scope_store)
         if scope is None and not config.project_id:
-            # Local sessions are scoped at `login` time (the "Security hardening" RFC increment).
             scope = await cls._read_persisted_login_scope(config)
         return scope
 
@@ -1438,8 +1458,7 @@ class SessionStateMiddleware(fmw.Middleware):
         *,
         own_stack_storage_api_url: str | None,
         token_resolver: StorageTokenResolver | None = None,
-        queue_family_credential: str | None = None,
-        queue_family_refusal: str | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> dict[str, Any]:
         """
         Creates `KeboolaClient` and `WorkspaceManager` instances and returns them in the session state.
@@ -1455,16 +1474,8 @@ class SessionStateMiddleware(fmw.Middleware):
             separately instead of being read off `config`, whose Storage API URL a header can set.
         :param token_resolver: The auth-bridge resolver `KeboolaClient.create` uses to exchange a
             programmatic token for a project's legacy Storage token, or None to skip that exchange
-            (a local/non-deployed server, a request -- `/list` -- that must add no auth
-            round-trips; see the `on_request` call site, or the pass-on switch of DMD-3510, which
-            skips the exchange for every request).
-        :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions
-            clients of the base client send instead of the session's own bearer when the session is
-            bounded by a narrower one -- a scope's scoped token (DMD-3510). Chosen in one place:
-            `scope.choose_queue_family_credential`; honored only on the bearer path.
-        :param queue_family_refusal: Set when the three targets must get no credential (a read-only
-            scope that could not be bounded): any call through them fails with this clear error,
-            and the writable parent is never sent as a fall back. Honored only on the bearer path.
+            (a local/non-deployed server, or a request -- `/list` -- that must add no auth
+            round-trips; see the `on_request` call site).
         :return: The session state dictionary containing the created client and workspace manager instances.
         """
         _PROJECT_ID_LOG_CTX.set(config.project_id)
@@ -1509,8 +1520,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     },
                     readonly=readonly,
                     own_stack_storage_api_url=own_stack_storage_api_url,
-                    queue_family_credential=queue_family_credential,
-                    queue_family_refusal=queue_family_refusal,
+                    **({'assertion': assertion} if assertion else {}),
                 )
             except BranchNotFoundError as e:
                 if e.production_client is None:
@@ -1528,7 +1538,9 @@ class SessionStateMiddleware(fmw.Middleware):
             # A caller's own token being rejected (StorageTokenExchangeError with a pass-through
             # 400/401/403, already logged as such in StorageTokenResolver.resolve()) is not this
             # server's fault -- avoid double-logging the same routine failure at ERROR here too.
-            is_caller_fault = isinstance(e, StorageTokenExchangeError) and e.status_code != int(HTTPStatus.BAD_GATEWAY)
+            is_caller_fault = isinstance(
+                e, (StorageTokenExchangeError, AssertionExchangeError)
+            ) and e.status_code != int(HTTPStatus.BAD_GATEWAY)
             log = LOG.warning if is_caller_fault else LOG.error
             log(f'Failed to initialize Keboola client: {e}')
             raise

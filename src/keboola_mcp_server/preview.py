@@ -1,6 +1,6 @@
 import copy
 import logging
-from typing import Any
+from typing import Any, cast
 
 import jsonschema
 import pydantic
@@ -19,7 +19,7 @@ from keboola_mcp_server.mcp import (
     WorkspaceScopeError,
     project_has_semantic_models,
 )
-from keboola_mcp_server.scope import choose_queue_family_credential
+from keboola_mcp_server.scope import ensure_read_only_token, exchange_grant
 from keboola_mcp_server.tools import data_apps as data_app_tools
 from keboola_mcp_server.tools.components import tools as components_tools
 from keboola_mcp_server.tools.components.model import ConfigParamUpdate, TfParamUpdate
@@ -318,27 +318,26 @@ async def preview_config_diff(rq: Request) -> Response:
             status_code=403,
             content={'message': f'The tool "{preview_rq.tool_name}" is not available in a strict workspace scope.'},
         )
-    # DMD-3510 security-review follow-up: this raw route sits outside the MCP middleware chain, so
-    # it must resolve the session's persisted scope itself and apply the same read-only bound as
-    # on_request -- the queue-family targets (jobs-queue/AI-service/sync-actions) get the credential
-    # that bounds the session, never the writable parent. A read-only scope without a scoped token
-    # first mints one; when that fails the preview call is refused with a clear error.
-    scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
-    queue_family = await choose_queue_family_credential(
-        scope,
-        parent_token=config.storage_token or '',
-        storage_api_url=config.storage_api_url or '',
-    )
-    if queue_family.refusal is not None:
-        LOG.info('[preview_config_diff] Refusing: read-only scope without a bounded credential')
-        return JSONResponse(status_code=403, content={'message': queue_family.refusal})
+    # This route is outside the middleware chain, so it reads the session's persisted scope itself to
+    # exchange the same credential a tool call of this session would.
+    grant = None
+    broker = server_state.assertion_broker(config.storage_api_url, rq) if config.storage_token else None
+    if broker is not None:
+        parent_token = config.bearer_token or cast(str, config.storage_token)
+        scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
+        scope = await ensure_read_only_token(
+            scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
+        )
+        grant = exchange_grant(broker, scope, parent_token=parent_token)
+        if grant.refusal is not None:
+            return JSONResponse(status_code=403, content={'message': grant.refusal})
     state = await SessionStateMiddleware.create_session_state(
         config,
         server_state.runtime_info,
         readonly=True,
         own_stack_storage_api_url=own_stack_storage_api_url,
         token_resolver=server_state.storage_token_resolver(config.storage_api_url),
-        queue_family_credential=queue_family.credential,
+        **({'assertion': grant} if grant else {}),
     )
     client = KeboolaClient.from_state(state)
     workspace_manager = WorkspaceManager.from_state(state)

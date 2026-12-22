@@ -21,34 +21,6 @@ from keboola_mcp_server.workspace import WorkspaceManager
 CANARY = 'canary-s3cr3t-ai4029'
 
 
-@pytest.fixture(autouse=True)
-def _pass_on_switch_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The DMD-3510 pass-on switch is off unless a test sets it explicitly.
-
-    Every pre-existing test asserts today's (switch-off) behavior, so the env var is cleared for
-    the whole suite -- a developer machine or CI runner that exports it must not change what the
-    suite proves. A test that exercises pass-on sets `KEBOOLA_API_PASS_ON_BEARER_ENABLED` itself.
-    """
-    monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
-
-
-@pytest.fixture(autouse=True)
-def _scoped_token_mint_fails_unless_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The read-only scoped-token mint never reaches the network in the unit suite.
-
-    `scope.choose_queue_family_credential` mints a read-only scoped token when a read-only scope
-    has none (DMD-3510 review follow-up); without this patch such a test would attempt a real
-    HTTP call. The default failure is the safe direction (the call is refused, never leaked), and
-    a test that exercises the mint mocks `keboola_mcp_server.scope.exchange_scoped_token` itself,
-    which overrides this patch.
-    """
-
-    async def _fail_mint(*args: object, **kwargs: object) -> None:
-        raise RuntimeError('scoped-token mint is not mocked in this test')
-
-    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _fail_mint)
-
-
 def formatted_logs(caplog: pytest.LogCaptureFixture) -> str:
     formatter = logging.Formatter()
     return '\n'.join(formatter.format(record) for record in caplog.records)

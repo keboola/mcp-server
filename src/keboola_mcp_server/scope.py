@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Annotated
 from pydantic import Field
 
 from keboola_mcp_server.auth_login import exchange_scoped_token
+from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
 from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
-from keboola_mcp_server.config import Config, deployed_sa_token_path, pass_on_bearer_enabled
+from keboola_mcp_server.config import Config, deployed_sa_token_path
 from keboola_mcp_server.session_store.crypto import decrypt, encrypt, resolve_encryption_key
 
 if TYPE_CHECKING:
@@ -178,9 +179,6 @@ class SessionScope:
 
         A read-only scope resolves through the writable parent: the bridge never receives a
         read-only credential, and read-only is enforced by the read-only clients of this server.
-        With the pass-on switch on (DMD-3510) no exchange runs at all, so this value is never sent
-        anywhere -- the queue-family targets get `storage_bearer()` instead, the credential that
-        bounds the session.
         """
         return parent_token if self.read_only else None
 
@@ -220,67 +218,22 @@ class SessionScope:
         return cls(**{k: v for k, v in data.items() if k in known_fields})
 
 
-# The clear error the three queue-family targets fail with when a read-only scope cannot be
-# bounded (DMD-3510 review follow-up). Never contains credential material.
+# Sent nowhere: what a client of an unbounded read-only session fails with.
 READ_ONLY_SCOPE_UNBOUNDED_REFUSAL = (
-    'This session is read-only but holds no read-only scoped token, and one could not be obtained '
-    'from the parent credential. Refusing the call to jobs-queue, AI-service and sync-actions '
-    'rather than sending the writable parent credential. Re-confirm the scope with '
+    'This session is read-only but holds no read-only scoped token, and one could not be obtained from the '
+    'parent credential. The writable parent credential is not used instead. Re-confirm the scope with '
     'set_project_scope, or sign in again.'
 )
 
 
-@dataclasses.dataclass(frozen=True)
-class QueueFamilyChoice:
-    """The outcome of the single queue-family credential choice for one request (DMD-3510).
-
-    ``credential`` is what the jobs-queue/AI-service/sync-actions clients send; ``refusal`` is set
-    when they must get no credential at all (any call through them fails with that clear error);
-    ``scope`` carries the scope updated with a freshly minted scoped token, when one was obtained.
-    """
-
-    credential: str | None = None
-    refusal: str | None = None
-    scope: SessionScope | None = None
-
-
-async def choose_queue_family_credential(
-    scope: SessionScope | None,
-    *,
-    parent_token: str,
-    storage_api_url: str,
-    allow_mint: bool = True,
-) -> QueueFamilyChoice:
-    """THE one place that chooses the credential for the jobs-queue/AI-service/sync-actions
-    targets (DMD-3510 and its security-review follow-up). Every caller -- the base session client
-    in ``on_request``, the fanned-out per-project clients in ``multiproject.py``, the preview
-    route -- delegates here, so the bound is chosen once and cannot drift between call sites.
-
-    The rules, in order:
-
-    * No scope, or a parent that is not a ``kbc_at_``/``kbc_pat_`` token: no override -- those
-      credential kinds keep the present path.
-    * The bearer path is not the active one (switch off on a deployed server): no override --
-      the auth-bridge exchange path stays exactly as today.
-    * The scope carries a scoped token: that token, for read-only and writable scopes alike (the
-      narrowed credential, never the whole-stack parent when a narrower one exists).
-    * A writable scope without a token: no override -- the parent, as today.
-    * A read-only scope without a scoped token NEVER yields the writable parent: first obtain
-      (mint) a read-only scoped token from the parent; when that fails -- or minting is not
-      allowed on this request (``allow_mint=False``, e.g. capability-discovery /list requests
-      that must add no auth round-trips) -- the targets get no credential and any call through
-      them fails with ``READ_ONLY_SCOPE_UNBOUNDED_REFUSAL``.
-    """
-    if scope is None or not is_programmatic_token(parent_token):
-        return QueueFamilyChoice()
-    if not (pass_on_bearer_enabled() or not deployed_sa_token_path()):
-        return QueueFamilyChoice()
-    if scope.scoped_token:
-        return QueueFamilyChoice(credential=scope.scoped_token)
-    if not scope.read_only:
-        return QueueFamilyChoice()
-    if not allow_mint:
-        return QueueFamilyChoice(refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
+async def ensure_read_only_token(
+    scope: SessionScope | None, *, parent_token: str, storage_api_url: str
+) -> SessionScope | None:
+    """``scope`` with a read-only scoped token when it is read-only and holds none (a scope restored from a
+    store that keeps no token, or an earlier failed exchange). Returned unchanged when the mint fails;
+    `exchange_grant` then refuses it."""
+    if scope is None or not scope.read_only or scope.scoped_token or not is_programmatic_token(parent_token):
+        return scope
     try:
         minted = await exchange_scoped_token(
             storage_api_url,
@@ -289,13 +242,19 @@ async def choose_queue_family_credential(
             read_only=True,
         )
     except Exception as e:
-        # No token material in the log or the refusal: the parent stays out of both.
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
-        return QueueFamilyChoice(refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
-    return QueueFamilyChoice(
-        credential=minted.access_token,
-        scope=dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at),
-    )
+        return scope
+    return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
+
+
+def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, parent_token: str) -> AssertionGrant:
+    """THE one place that chooses which credential is exchanged for an assertion: the scoped token when the
+    scope holds one, never the writable parent of a read-only scope, the caller's credential otherwise."""
+    if scope is not None and scope.scoped_token:
+        return AssertionGrant(broker, credential=strip_bearer(scope.scoped_token))
+    if scope is not None and scope.read_only:
+        return AssertionGrant(broker, refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
+    return AssertionGrant(broker, credential=strip_bearer(parent_token))
 
 
 async def persist_scope(session_store: 'SessionStore', session_id: str, scope: SessionScope) -> None:

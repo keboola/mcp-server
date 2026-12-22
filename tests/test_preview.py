@@ -2,7 +2,6 @@ import copy
 import dataclasses
 from collections.abc import Generator
 from typing import Any, cast
-from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -11,12 +10,10 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from keboola_mcp_server import cli
-from keboola_mcp_server.auth_login import ScopedToken
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
-from keboola_mcp_server.mcp import ServerState, SessionStateMiddleware, is_read_only_tool, is_semantic_tool
+from keboola_mcp_server.mcp import ServerState, is_read_only_tool, is_semantic_tool
 from keboola_mcp_server.preview import preview_config_diff
-from keboola_mcp_server.scope import SessionScope
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.tools.components.utils import get_nested, set_nested_value
 
@@ -1378,144 +1375,3 @@ class TestPreviewConfigDiff:
         # Config should be returned
         assert 'originalConfig' in result
         assert 'updatedConfig' in result
-
-
-@pytest_asyncio.fixture
-async def programmatic_starlette_app() -> Starlette:
-    """The preview app with a programmatic (kbc_at_) session token -- the credential kind the
-    read-only bound applies to (DMD-3510 security-review follow-up)."""
-    config = Config(
-        storage_token='kbc_at_parent',
-        storage_api_url='https://connection.test.keboola.com',
-        workspace_schema='test-workspace',
-    )
-    server_state = ServerState(config=config, runtime_info=ServerRuntimeInfo(transport='stdio'))
-    mcp_server = create_server(config, runtime_info=server_state.runtime_info)
-    assert isinstance(mcp_server, FastMCP)
-
-    app = Starlette(exception_handlers=cli._exception_handlers)
-    app.state.server_state = server_state
-    _tools = await mcp_server.list_tools(run_middleware=False)
-    app.state.mcp_tools_input_schema = {tool.name: tool.parameters for tool in _tools}
-    app.state.mcp_read_only_tools = {tool.name for tool in _tools if is_read_only_tool(tool)}
-    app.state.mcp_semantic_tools = {tool.name for tool in _tools if is_semantic_tool(tool)}
-
-    app.add_route('/preview/configuration', preview_config_diff, methods=['POST'])
-
-    return app
-
-
-@pytest.fixture
-def programmatic_test_client(programmatic_starlette_app: Starlette) -> Generator[TestClient, None, None]:
-    with TestClient(programmatic_starlette_app) as client:
-        yield client
-
-
-class TestPreviewReadOnlyScopeBound:
-    """DMD-3510 security-review follow-up (artifact a-9208a2a28042, finding 2): the preview route
-    sits outside the MCP middleware chain, so it resolves the session's persisted scope itself and
-    applies the same read-only bound as on_request -- the queue-family targets (ai-service above
-    all) get the credential that bounds the session, never the writable parent."""
-
-    def test_read_only_scope_without_token_refused_when_the_mint_fails(
-        self, programmatic_test_client: TestClient, monkeypatch, mocker
-    ) -> None:
-        # Deployed server, pass-on switch on (the review's scenario); the persisted scope is
-        # read-only and carries no scoped token, and the mint fails (the conftest's fail-fast
-        # patch). The preview call is refused with the clear error BEFORE any client is built --
-        # the writable parent goes nowhere.
-        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
-        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
-        scope = SessionScope(project_ids=[42], read_only=True, confirmed=True)
-        mocker.patch.object(SessionStateMiddleware, 'read_persisted_scope', AsyncMock(return_value=scope))
-        create_session_state = mocker.patch.object(SessionStateMiddleware, 'create_session_state', AsyncMock())
-
-        response = programmatic_test_client.post(
-            '/preview/configuration',
-            json={
-                'toolName': 'update_config',
-                'toolParams': {
-                    'component_id': 'keboola.ex-test',
-                    'configuration_id': 'config-123',
-                    'change_description': 'Test change',
-                },
-            },
-        )
-
-        assert response.status_code == 403
-        assert 'read-only' in response.json()['message']
-        assert 'kbc_at_parent' not in response.text
-        create_session_state.assert_not_awaited()
-
-    def test_read_only_scope_without_token_passes_the_minted_credential(
-        self, programmatic_test_client: TestClient, monkeypatch, mocker
-    ) -> None:
-        # The obtain-first half of the bound on the preview route: when the mint succeeds, the
-        # freshly minted read-only scoped token -- never the writable parent -- is threaded into
-        # the session state the preview clients are built from.
-        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
-        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
-        monkeypatch.setattr(
-            'keboola_mcp_server.scope.exchange_scoped_token',
-            AsyncMock(
-                return_value=ScopedToken(
-                    access_token='kbc_at_minted_readonly',
-                    expires_at=9_999_999_999.0,
-                    project_ids=[42],
-                    read_only=True,
-                )
-            ),
-        )
-        scope = SessionScope(project_ids=[42], read_only=True, confirmed=True)
-        mocker.patch.object(SessionStateMiddleware, 'read_persisted_scope', AsyncMock(return_value=scope))
-
-        captured_kwargs: dict = {}
-        original_create_session_state = SessionStateMiddleware.create_session_state
-
-        async def capturing_create_session_state(config, runtime_info, readonly=None, **kwargs):
-            captured_kwargs.update(kwargs)
-            return await original_create_session_state(config, runtime_info, readonly=readonly, **kwargs)
-
-        mocker.patch.object(SessionStateMiddleware, 'create_session_state', side_effect=capturing_create_session_state)
-
-        from keboola_mcp_server.clients.storage import ComponentAPIResponse
-
-        async def mock_fetch_component(**kwargs):
-            return ComponentAPIResponse.model_validate(
-                {
-                    'id': 'keboola.ex-test',
-                    'name': 'Test Extractor',
-                    'type': 'extractor',
-                    'configurationSchema': {},
-                    'component_flags': [],
-                }
-            )
-
-        mocker.patch(
-            'keboola_mcp_server.tools.components.tools.fetch_component',
-            side_effect=mock_fetch_component,
-        )
-        mock_client = mocker.AsyncMock(KeboolaClient)
-        _configure_preview_auth(mock_client, mocker)
-
-        async def mock_config_detail(**kwargs):
-            return {'id': 'config-123', 'name': 'C', 'configuration': {'parameters': {}}}
-
-        mock_client.storage_client.configuration_detail = mocker.AsyncMock(side_effect=mock_config_detail)
-        mocker.patch('keboola_mcp_server.preview.KeboolaClient.from_state', return_value=mock_client)
-
-        response = programmatic_test_client.post(
-            '/preview/configuration',
-            json={
-                'toolName': 'update_config',
-                'toolParams': {
-                    'component_id': 'keboola.ex-test',
-                    'configuration_id': 'config-123',
-                    'change_description': 'Test change',
-                },
-            },
-        )
-
-        assert response.status_code == 200
-        assert captured_kwargs.get('queue_family_credential') == 'kbc_at_minted_readonly'
-        assert captured_kwargs.get('queue_family_credential') != 'kbc_at_parent'

@@ -14,6 +14,7 @@ from httpx import HTTPStatusError
 from pydantic import Field
 from pydantic.dataclasses import dataclass
 
+from keboola_mcp_server.clients.assertion import STORAGE_CONFIG_CREATE_SCOPE, STORAGE_WORKSPACE_CREATE_SCOPE
 from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.query import QueryServiceClient
@@ -524,16 +525,22 @@ class _Workspace(abc.ABC):
             raise RuntimeError('Cannot determine the default branch ID')
 
         # Prefer bearer token over storage token for Query Service
-        token = (
-            f'Bearer {self._client.bearer_token}' if self._client.bearer_token else self._client.legacy_storage_token
-        )
+        if self._client.uses_assertions is True:
+            token = ''
+        elif self._client.bearer_token:
+            token = f'Bearer {self._client.bearer_token}'
+        else:
+            token = self._client.legacy_storage_token
 
-        return QueryServiceClient.create(
+        query_client = QueryServiceClient.create(
             root_url=urlunparse(('https', f'query.{self._client.hostname_suffix}', '', '', '', '')),
             branch_id=real_branch_id,
             token=token,
             headers=self._client.headers,
         )
+        if self._client.uses_assertions is True:
+            self._client.authorize(query_client.raw_client)
+        return query_client
 
     def _format_error_message(self, message: str | None) -> str | None:
         """
@@ -734,7 +741,7 @@ class WorkspaceManager:
         self._workspace_id = workspace_id
         self._strict = strict
         self._kubernetes_token_path = kubernetes_token_path
-        self._provisioning_client: AsyncStorageClient | None = None
+        self._provisioning_clients: dict[str | None, AsyncStorageClient] = {}
         self._workspace: _Workspace | None = None
         # Separate cache for the pin-agnostic managed workspace -- see `_get_managed_workspace`.
         self._managed_workspace: _Workspace | None = None
@@ -745,7 +752,7 @@ class WorkspaceManager:
         """The workspace this manager is pinned to, or None when it uses the MCP-managed one."""
         return self._workspace_id
 
-    async def _provisioning_storage_client(self) -> AsyncStorageClient:
+    async def _provisioning_storage_client(self, service_scope: str | None = None) -> AsyncStorageClient:
         """
         Returns the Storage client used for workspace provisioning (configuration and
         workspace creation).
@@ -771,10 +778,14 @@ class WorkspaceManager:
         """
         if not self._kubernetes_token_path:
             return self._client.writable_storage_client
-        if self._provisioning_client is None:
-            self._provisioning_client = self._client.step_up_storage_client(self._kubernetes_token_path)
+        # Under an assertion a request names one right, so each right needs a client of its own.
+        key = service_scope if self._client.uses_assertions is True else None
+        if key not in self._provisioning_clients:
+            self._provisioning_clients[key] = self._client.step_up_storage_client(
+                self._kubernetes_token_path, **({'service_scope': key} if key else {})
+            )
             LOG.debug('Workspace provisioning storage client created.')
-        return self._provisioning_client
+        return self._provisioning_clients[key]
 
     async def _find_ws_by_schema(self, schema: str) -> _WspInfo | None:
         """Finds the workspace info by its schema."""
@@ -925,11 +936,11 @@ class WorkspaceManager:
         else:
             raise ValueError(f'Unexpected default backend: {default_backend}')
 
-        provisioning_client = await self._provisioning_storage_client()
+        config_client = await self._provisioning_storage_client(STORAGE_CONFIG_CREATE_SCOPE)
 
         component_id = self.MCP_WORKSPACE_COMPONENT_ID
         config_name = f'mcp-workspace-{uuid.uuid4().hex[:8]}'
-        config_resp = await provisioning_client.configuration_create(
+        config_resp = await config_client.configuration_create(
             component_id=component_id,
             name=config_name,
             description='Auto-created by MCP server for workspace billing.',
@@ -938,6 +949,7 @@ class WorkspaceManager:
         config_id = str(config_resp['id'])
 
         try:
+            provisioning_client = await self._provisioning_storage_client(STORAGE_WORKSPACE_CREATE_SCOPE)
             resp = await provisioning_client.workspace_create_for_config(
                 component_id=component_id,
                 config_id=config_id,
@@ -948,7 +960,11 @@ class WorkspaceManager:
             )
         except Exception as e:
             try:
-                await provisioning_client.configuration_delete(component_id, config_id)
+                # Deleting is not among the rights a service can name under an assertion.
+                cleanup_client = (
+                    self._client.writable_storage_client if self._client.uses_assertions is True else config_client
+                )
+                await cleanup_client.configuration_delete(component_id, config_id)
             except Exception as cleanup_err:
                 LOG.warning(
                     f'Failed to clean up configuration {component_id}/{config_id} '

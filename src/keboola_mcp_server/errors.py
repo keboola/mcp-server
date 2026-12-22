@@ -22,6 +22,7 @@ from mcp import types as mt
 from pydantic import BaseModel, ValidationError
 from pydantic_core import ErrorDetails
 
+from keboola_mcp_server.clients.assertion import STORAGE_EVENTS_CREATE_SCOPE
 from keboola_mcp_server.clients.base import InvalidArgumentError
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.encryption import REDACTED_SECRET_VALUE
@@ -266,7 +267,10 @@ async def _trigger_event(
     # errors, so it must not depend on anything failing loudly.
     storage_client = client.storage_client
     if kubernetes_token_path := deployed_sa_token_path():
-        storage_client = client.step_up_storage_client(kubernetes_token_path)
+        storage_client = client.step_up_storage_client(
+            kubernetes_token_path,
+            **({'service_scope': STORAGE_EVENTS_CREATE_SCOPE} if client.uses_assertions is True else {}),
+        )
     resp = await storage_client.trigger_event(
         message=message,
         component_id=_USER_AGENT_TO_COMPONENT_ID.get(user_agent.split(sep='/')[0]) or 'keboola.mcp-server-tool',

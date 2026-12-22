@@ -31,20 +31,25 @@ def deployed_sa_token_path() -> str | None:
     return os.environ.get('KBC_KUBERNETES_TOKEN_PATH')
 
 
-def pass_on_bearer_enabled() -> bool:
-    """
-    Whether this deployment passes the caller's programmatic bearer (``kbc_at_``/``kbc_pat_``) on to
-    jobs-queue, AI-service and sync-actions (runner-sync-api) with ``X-KBC-ProjectId`` instead of
-    exchanging it for a legacy Storage token via the auth-bridge (DMD-3510).
+ASSERTION_SWITCH_ENV = 'KEBOOLA_MCP_ASSERTION_ENABLED'
 
-    The same switch the receiving AuthZ 2.5 services read -- env ``KEBOOLA_API_PASS_ON_BEARER_ENABLED``
-    (chart value ``passOnBearerEnabled``, api-bundle option ``keboola_api.pass_on_bearer_enabled``) -- so
-    one stack value turns pass-on on for the caller and the receiver together. Off unless set: the three
-    targets accept a bearer only after their own 2.5 releases (job-queue's consumer sits behind this very
-    switch), so the default keeps today's exchange. Deployment-level only: read from the process
-    environment, never from per-request config.
+
+def assertion_enabled() -> bool:
     """
-    return os.environ.get('KEBOOLA_API_PASS_ON_BEARER_ENABLED', '').strip().lower() in ('true', '1', 'yes')
+    Whether this server exchanges the caller's credential for an assertion at the entry and sends only the
+    assertion downstream (DMD-3510, RFC D100). Off unless set. Turn it on only where Connection offers the
+    exchange and the receiving services accept assertions.
+
+    Deployment-level only: read from the process environment, never from per-request config.
+
+    :raises ValueError: If the variable holds something else than a boolean.
+    """
+    value = os.environ.get(ASSERTION_SWITCH_ENV, '').strip().lower()
+    if value in ('true', '1', 'yes'):
+        return True
+    if value in ('', 'false', '0', 'no'):
+        return False
+    raise ValueError(f'{ASSERTION_SWITCH_ENV} must be "true" or "false", not "{value}".')
 
 
 @dataclass(frozen=True)

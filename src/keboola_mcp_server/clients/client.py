@@ -9,6 +9,12 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 from keboola_mcp_server.clients.ai_service import AIServiceClient
+from keboola_mcp_server.clients.assertion import (
+    SERVICE_SCOPE_HEADER,
+    AssertionAuth,
+    AssertionBroker,
+    AssertionGrant,
+)
 from keboola_mcp_server.clients.auth_bridge import (
     READ_ONLY_CREDENTIAL_REFUSED,
     StorageTokenExchangeError,
@@ -16,7 +22,7 @@ from keboola_mcp_server.clients.auth_bridge import (
     is_programmatic_token,
     strip_bearer,
 )
-from keboola_mcp_server.clients.base import normalize_storage_api_url, read_service_account_jwt
+from keboola_mcp_server.clients.base import RawKeboolaClient, normalize_storage_api_url, read_service_account_jwt
 from keboola_mcp_server.clients.data_science import DataScienceClient
 from keboola_mcp_server.clients.encryption import EncryptionClient
 from keboola_mcp_server.clients.jobs_queue import JobsQueueClient
@@ -25,7 +31,7 @@ from keboola_mcp_server.clients.scheduler import SchedulerClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient, JsonDict
 from keboola_mcp_server.clients.stream import StreamClient
 from keboola_mcp_server.clients.sync_actions import SyncActionsClient
-from keboola_mcp_server.config import deployed_sa_token_path, is_same_stack, pass_on_bearer_enabled
+from keboola_mcp_server.config import deployed_sa_token_path, is_same_stack
 
 LOG = logging.getLogger(__name__)
 
@@ -154,8 +160,7 @@ class KeboolaClient:
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
         resolution_subject: str | None = None,
-        queue_family_credential: str | None = None,
-        queue_family_refusal: str | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> 'KeboolaClient':
         """
         Builds a client from the credential a caller was handed, classifying it and -- when it is
@@ -170,9 +175,7 @@ class KeboolaClient:
           whatever they receive to Storage as a legacy ``X-StorageApi-Token``, so that Bearer 401s
           there (INC-02580 / SUPPORT-17416); with `project_id` and a `token_resolver` we exchange
           it for the real per-project Storage token via the auth-bridge. On failure we keep the raw
-          token, degrading to the pre-existing 401 rather than breaking session creation. With the
-          pass-on switch on (DMD-3510, `pass_on_bearer_enabled()`) the exchange is skipped instead:
-          the three targets get the bearer with ``X-KBC-ProjectId`` and verify it on their own.
+          token, degrading to the pre-existing 401 rather than breaking session creation.
         * Anything else (a legacy project-bound Storage token, or an OAuth session whose bearer is
           supplied separately) is passed through untouched.
 
@@ -189,21 +192,15 @@ class KeboolaClient:
         :param resolution_subject: The programmatic token sent to the auth-bridge in place of
             `storage_token` when resolving the legacy Storage token. It lets a read-only credential
             stay the Storage Bearer (so Connection enforces read-only itself) while the bridge only
-            ever sees a writable parent credential. Defaults to `storage_token`. Unused when the
-            pass-on switch is on -- no exchange runs at all then.
-        :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions clients
-            send instead of the session's own bearer when the session is bounded by a narrower one --
-            a read-only scope's scoped token (DMD-3510: the three targets get the credential that
-            bounds the session, never its writable parent). Honored only on the bearer path (the
-            pass-on switch on, or a local server); the switched-off deployed path keeps the exchanged
-            legacy token exactly as today. Chosen in one place: `scope.choose_queue_family_credential`.
-        :param queue_family_refusal: Set when the three targets must get no credential at all -- a
-            read-only scope that could not be bounded (no scoped token, and minting one failed).
-            Any call through the three clients then fails with this clear error; the parent is
-            never sent as a fall back. Honored only on the bearer path, like the credential.
+            ever sees a writable parent credential. Defaults to `storage_token`.
         """
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
+        if assertion is not None and not is_same_stack(storage_api_url, assertion.broker.storage_api_url):
+            raise ValueError(
+                f'Not sending an assertion to "{storage_api_url}": it is not the Storage API URL of the stack '
+                'that issues it.'
+            )
         if not storage_token:
             raise ValueError('Storage API token is not provided.')
 
@@ -215,14 +212,11 @@ class KeboolaClient:
         if is_programmatic_token(storage_token):
             bearer_token = strip_bearer(storage_token)
         subject_token = resolution_subject or bearer_token
-        # DMD-3510: with the pass-on switch on, a programmatic credential is never exchanged here --
-        # jobs-queue/AI-service/sync-actions get the bearer with X-KBC-ProjectId and verify it on
-        # their own (api-bundle 6.4.1+), so the direct auth-bridge call is removed for this use.
         if (
-            token_resolver is not None
+            assertion is None
+            and token_resolver is not None
             and project_id is not None
             and is_programmatic_token(subject_token)
-            and not pass_on_bearer_enabled()
         ):
             try:
                 # int() stays INSIDE the try: project_id can come from the caller-supplied
@@ -261,8 +255,7 @@ class KeboolaClient:
             headers=headers,
             readonly=readonly,
             own_stack_storage_api_url=own_stack_storage_api_url,
-            queue_family_credential=queue_family_credential,
-            queue_family_refusal=queue_family_refusal,
+            assertion=assertion,
         )
         try:
             return await client.with_branch_id(branch_id)
@@ -288,8 +281,7 @@ class KeboolaClient:
                 headers=self._headers,
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
-                queue_family_credential=self._queue_family_credential,
-                queue_family_refusal=self._queue_family_refusal,
+                assertion=self._assertion,
             )
         else:
             try:
@@ -320,8 +312,7 @@ class KeboolaClient:
                 headers=self._headers,
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
-                queue_family_credential=self._queue_family_credential,
-                queue_family_refusal=self._queue_family_refusal,
+                assertion=self._assertion,
             )
 
     def __init__(
@@ -334,8 +325,7 @@ class KeboolaClient:
         headers: Mapping[str, Any] | None = None,
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
-        queue_family_credential: str | None = None,
-        queue_family_refusal: str | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> None:
         """
         Initialize the client from two already-classified credentials. A raw, not-yet-classified
@@ -360,21 +350,16 @@ class KeboolaClient:
             never from a per-request HTTP header. It is only used to decide whether the server's own
             Kubernetes ServiceAccount credential may be sent to `storage_api_url`; when it is None,
             the step-up is never attempted. See `step_up_storage_client()`.
-        :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions clients
-            send instead of this client's own bearer when the session is bounded by a narrower one
-            (a read-only scope's scoped token). Honored only on the bearer branch below -- i.e. with
-            the pass-on switch on (or on a local server, which never exchanges); a deployed server
-            with the switch off keeps the legacy token exactly as today. See `create()`.
-        :param queue_family_refusal: Set when the three targets must get no credential (a read-only
-            scope that could not be bounded). The three client properties then raise this clear
-            error on access; honored only on the bearer branch, like the credential. See `create()`.
+        :param assertion: Set when this server authenticates downstream with assertions: no service client
+            then holds a credential, and each request carries the assertion of the granted one. The two
+            credentials above stay the caller's identity for this server's own use (Connection's auth
+            endpoints, scope binding).
         """
+        self._assertion = assertion
         self._legacy_storage_token = legacy_storage_token
         self._bearer_token = bearer_token
         self._branch_id = branch_id
         self._own_stack_storage_api_url = own_stack_storage_api_url
-        self._queue_family_credential = queue_family_credential
-        self._queue_family_refusal: str | None = None  # set on the bearer branch below
         self._headers = dict(headers) if headers else None
         self._features_cache: set[str] | None = None
         # Session-scoped cache of flow configuration schemas keyed by flow type (component id).
@@ -394,7 +379,7 @@ class KeboolaClient:
 
         # Initialize clients for individual services
         bearer_or_sapi_token = self._bearer_or_sapi_token = (
-            f'Bearer {bearer_token}' if bearer_token else self._legacy_storage_token
+            '' if assertion is not None else f'Bearer {bearer_token}' if bearer_token else self._legacy_storage_token
         )
         # The encryption service does not require an authorization header, so we pass None as the token
         self._encryption_client = EncryptionClient.create(
@@ -408,42 +393,28 @@ class KeboolaClient:
             readonly=readonly,
             encryption_client=self._encryption_client,
         )
-        # Jobs-queue / AI-service / sync-actions historically needed the legacy Storage token, not
-        # the OAuth bearer: the queue's NewJobFactory re-sent whatever it received to Storage as a
-        # legacy X-StorageApi-Token (hardcoded AuthType::STORAGE_TOKEN), so a bearer-shaped credential
-        # arrived there as an invalid Storage token and every run_job 401s (INC-02580 / SUPPORT-17416).
-        # A local (non-deployed) server has no Kubernetes ServiceAccount to run the auth-bridge
-        # exchange at all (`storage_token_resolver()` is always None locally), so it has always sent
-        # the raw programmatic token as a Bearer there instead -- verified against canary-orion
-        # (DMD-1939 local testing): with `X-KBC-ProjectId` also present, these services accept the
-        # same Bearer credential Storage/data-science/scheduler/metastore already use.
+        # Jobs-queue / AI-service / sync-actions want the legacy Storage token, not the OAuth
+        # bearer: the queue's NewJobFactory re-sends whatever it receives to Storage as a legacy
+        # X-StorageApi-Token (hardcoded AuthType::STORAGE_TOKEN), so a bearer-shaped credential
+        # arrives there as an invalid Storage token and every run_job 401s (INC-02580 /
+        # SUPPORT-17416). On a deployed server, `create()` already exchanged a programmatic token
+        # for the real per-project legacy token via the auth-bridge (StorageTokenResolver) before
+        # this constructor runs, so `self._legacy_storage_token` is that real token there.
         #
-        # With the pass-on switch on (DMD-3510) a deployed server does the same: the three targets
-        # verify the bearer with `X-KBC-ProjectId` on their own (api-bundle 6.4.1+) and `create()`
-        # skips the auth-bridge exchange for this use. The credential itself is chosen in ONE
-        # place -- `scope.choose_queue_family_credential` -- and arrives here as
-        # `queue_family_credential` (the bounding scoped token, never the writable parent of a
-        # read-only session) or as `queue_family_refusal` (a read-only scope that could not be
-        # bounded: the three clients get no credential and fail with that clear error on use --
-        # never a fall back to the parent). Any other credential -- a genuine legacy Storage
-        # token, an OAuth session's separately-supplied bearer -- keeps the present path, and so
-        # does the switched-off deployed path (the auth-bridge exchange), which ignores both.
-        queue_family_bearer_path = is_programmatic_token(self._legacy_storage_token) and (
-            pass_on_bearer_enabled() or not deployed_sa_token_path()
-        )
-        if queue_family_bearer_path:
-            if queue_family_refusal is not None:
-                # No credential at all: the clients are built without one and the properties
-                # below refuse every call with the clear error.
-                queue_family_token = ''
-            elif queue_family_credential:
-                queue_family_token = f'Bearer {strip_bearer(queue_family_credential)}'
-            else:
-                queue_family_token = bearer_or_sapi_token
-            self._queue_family_refusal = queue_family_refusal
+        # A local (non-deployed) server has no Kubernetes ServiceAccount to run that exchange at
+        # all (`storage_token_resolver()` is always None locally), so a programmatic token here is
+        # always still the raw, un-exchanged kbc_at_/kbc_pat_ value -- sending that as
+        # X-StorageApi-Token 401s exactly as the OAuth bearer would. Verified against
+        # canary-orion (DMD-1939 local testing): with `X-KBC-ProjectId` also present, these
+        # services accept the same Bearer credential Storage/data-science/scheduler/metastore
+        # already use, so use that here instead of hard-failing every local job/AI-service/
+        # sync-action call.
+        if assertion is not None:
+            queue_family_token = ''
+        elif not deployed_sa_token_path() and is_programmatic_token(self._legacy_storage_token):
+            queue_family_token = bearer_or_sapi_token
         else:
             queue_family_token = self._legacy_storage_token
-            self._queue_family_refusal = None
         self._jobs_queue_client = JobsQueueClient.create(
             root_url=queue_api_url,
             token=queue_family_token,
@@ -486,6 +457,31 @@ class KeboolaClient:
             headers=self._headers,
             readonly=readonly,
         )
+        for service_client in (
+            self._storage_client,
+            self._jobs_queue_client,
+            self._ai_service_client,
+            self._data_science_client,
+            self._scheduler_client,
+            self._stream_client,
+            self._sync_actions_client,
+            self._metastore_client,
+        ):
+            self.authorize(service_client.raw_client)
+
+    @property
+    def uses_assertions(self) -> bool:
+        return self._assertion is not None
+
+    @property
+    def assertion_broker(self) -> AssertionBroker | None:
+        """The assertions of the current request, for building further clients of the same caller."""
+        return self._assertion.broker if self._assertion else None
+
+    def authorize(self, raw_client: RawKeboolaClient) -> None:
+        """Makes `raw_client` authenticate with this client's assertion. No-op without assertions."""
+        if self._assertion is not None:
+            raw_client.auth = AssertionAuth(self._assertion, self.project_id)
 
     @property
     def hostname_suffix(self) -> str:
@@ -558,7 +554,7 @@ class KeboolaClient:
         may provision the read-only workspace it needs to serve reads at all -- see the
         "Security hardening" RFC increment.
         """
-        return AsyncStorageClient.create(
+        client = AsyncStorageClient.create(
             root_url=self._storage_api_url,
             token=self._bearer_or_sapi_token,
             branch_id=self._branch_id,
@@ -566,8 +562,12 @@ class KeboolaClient:
             readonly=None,
             encryption_client=self._encryption_client,
         )
+        self.authorize(client.raw_client)
+        return client
 
-    def step_up_storage_client(self, kubernetes_token_path: str) -> 'AsyncStorageClient':
+    def step_up_storage_client(
+        self, kubernetes_token_path: str, *, service_scope: str | None = None
+    ) -> 'AsyncStorageClient':
         """
         Returns a Storage client that keeps this client's user token and additionally
         sends the projected Kubernetes ServiceAccount JWT as the X-Kubernetes-Authorization
@@ -590,7 +590,11 @@ class KeboolaClient:
 
         The token file is read on each call so kubelet rotation needs no restart.
 
+        Under an assertion every request already carries the JWT, and Connection waives a permission only
+        for the one right the request names in `X-KBC-Service-Scope`.
+
         :param kubernetes_token_path: Path to the projected ServiceAccount token file.
+        :param service_scope: The right this client uses; sent only with assertions.
         :raises ValueError: If the token file is empty.
         """
         if not is_same_stack(self._storage_api_url, self._own_stack_storage_api_url):
@@ -601,11 +605,13 @@ class KeboolaClient:
             )
             return self.writable_storage_client
 
-        jwt = read_service_account_jwt(kubernetes_token_path)
-
         headers = dict(self._headers or {})
-        headers['X-Kubernetes-Authorization'] = f'Bearer {jwt}'
-        return AsyncStorageClient.create(
+        if self._assertion is not None:
+            if service_scope:
+                headers[SERVICE_SCOPE_HEADER] = service_scope
+        else:
+            headers['X-Kubernetes-Authorization'] = f'Bearer {read_service_account_jwt(kubernetes_token_path)}'
+        client = AsyncStorageClient.create(
             root_url=self._storage_api_url,
             # Bearer, not the raw legacy_storage_token: for a programmatic (kbc_at_/kbc_pat_) session
             # the raw token would be sent as X-StorageAPI-Token, which Storage API rejects outright
@@ -615,22 +621,15 @@ class KeboolaClient:
             headers=headers,
             readonly=None,
         )
-
-    def _raise_if_queue_family_refused(self) -> None:
-        """Raises the clear refusal error when the three queue-family targets must get no
-        credential (a read-only scope that could not be bounded -- DMD-3510 review follow-up).
-        The writable parent is never sent as a fall back."""
-        if self._queue_family_refusal is not None:
-            raise RuntimeError(self._queue_family_refusal)
+        self.authorize(client.raw_client)
+        return client
 
     @property
     def jobs_queue_client(self) -> 'JobsQueueClient':
-        self._raise_if_queue_family_refused()
         return self._jobs_queue_client
 
     @property
     def ai_service_client(self) -> 'AIServiceClient':
-        self._raise_if_queue_family_refused()
         return self._ai_service_client
 
     @property
@@ -651,7 +650,6 @@ class KeboolaClient:
 
     @property
     def sync_actions_client(self) -> 'SyncActionsClient':
-        self._raise_if_queue_family_refused()
         return self._sync_actions_client
 
     @property
