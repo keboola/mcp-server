@@ -525,7 +525,7 @@ class _Workspace(abc.ABC):
             raise RuntimeError('Cannot determine the default branch ID')
 
         # Prefer bearer token over storage token for Query Service
-        if self._client.uses_assertions is True:
+        if self._client.uses_assertions:
             token = ''
         elif self._client.bearer_token:
             token = f'Bearer {self._client.bearer_token}'
@@ -538,8 +538,7 @@ class _Workspace(abc.ABC):
             token=token,
             headers=self._client.headers,
         )
-        if self._client.uses_assertions is True:
-            self._client.authorize(query_client.raw_client)
+        self._client.authorize(query_client.raw_client)
         return query_client
 
     def _format_error_message(self, message: str | None) -> str | None:
@@ -752,7 +751,7 @@ class WorkspaceManager:
         """The workspace this manager is pinned to, or None when it uses the MCP-managed one."""
         return self._workspace_id
 
-    async def _provisioning_storage_client(self, service_scope: str | None = None) -> AsyncStorageClient:
+    async def _provisioning_storage_client(self, service_scope: str) -> AsyncStorageClient:
         """
         Returns the Storage client used for workspace provisioning (configuration and
         workspace creation).
@@ -779,10 +778,10 @@ class WorkspaceManager:
         if not self._kubernetes_token_path:
             return self._client.writable_storage_client
         # Under an assertion a request names one right, so each right needs a client of its own.
-        key = service_scope if self._client.uses_assertions is True else None
+        key = service_scope if self._client.uses_assertions else None
         if key not in self._provisioning_clients:
             self._provisioning_clients[key] = self._client.step_up_storage_client(
-                self._kubernetes_token_path, **({'service_scope': key} if key else {})
+                self._kubernetes_token_path, service_scope=service_scope
             )
             LOG.debug('Workspace provisioning storage client created.')
         return self._provisioning_clients[key]
@@ -961,9 +960,7 @@ class WorkspaceManager:
         except Exception as e:
             try:
                 # Deleting is not among the rights a service can name under an assertion.
-                cleanup_client = (
-                    self._client.writable_storage_client if self._client.uses_assertions is True else config_client
-                )
+                cleanup_client = self._client.writable_storage_client if self._client.uses_assertions else config_client
                 await cleanup_client.configuration_delete(component_id, config_id)
             except Exception as cleanup_err:
                 LOG.warning(

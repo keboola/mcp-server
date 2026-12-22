@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse, Response
 
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, get_authorization_config
 from keboola_mcp_server.clients import KeboolaClient
+from keboola_mcp_server.clients.auth_bridge import caller_credential
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
 from keboola_mcp_server.mcp import (
     ServerState,
@@ -323,7 +324,7 @@ async def preview_config_diff(rq: Request) -> Response:
     grant = None
     broker = server_state.assertion_broker(config.storage_api_url, rq) if config.storage_token else None
     if broker is not None:
-        parent_token = config.bearer_token or cast(str, config.storage_token)
+        parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
         scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
         scope = await ensure_read_only_token(
             scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
@@ -337,7 +338,7 @@ async def preview_config_diff(rq: Request) -> Response:
         readonly=True,
         own_stack_storage_api_url=own_stack_storage_api_url,
         token_resolver=server_state.storage_token_resolver(config.storage_api_url),
-        **({'assertion': grant} if grant else {}),
+        assertion=grant,
     )
     client = KeboolaClient.from_state(state)
     workspace_manager = WorkspaceManager.from_state(state)

@@ -11,7 +11,9 @@ from dataclasses import dataclass, field
 import httpx
 import pytest
 from fastmcp import Client
+from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.testclient import TestClient
 
 from keboola_mcp_server.clients import assertion as assertion_module
 from keboola_mcp_server.clients.assertion import (
@@ -21,12 +23,14 @@ from keboola_mcp_server.clients.assertion import (
     AssertionExchangeError,
     AssertionExchanger,
     AssertionGrant,
+    AssertionRefusedError,
 )
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo, assertion_enabled
-from keboola_mcp_server.mcp import ServerState
+from keboola_mcp_server.mcp import ServerState, SessionStateMiddleware, is_read_only_tool, is_semantic_tool
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import forwarded_address
+from keboola_mcp_server.preview import preview_config_diff
 from keboola_mcp_server.scope import SessionScope, ensure_read_only_token, exchange_grant
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.workspace import WorkspaceManager, _SnowflakeWorkspace
@@ -44,6 +48,7 @@ class _FakeStack:
     project_id: int = 123
     expires_in: int = 300
     refuse_with: httpx.Response | None = None
+    role: str = 'admin'
     requests: list[httpx.Request] = field(default_factory=list)
     issued: list[tuple[str, int, str]] = field(default_factory=list)
     """(credential, project, assertion)"""
@@ -64,7 +69,7 @@ class _FakeStack:
             )
         if url.endswith('/tokens/verify'):
             return httpx.Response(
-                200, json={'owner': {'id': self.project_id, 'features': []}, 'admin': {'role': 'admin'}}
+                200, json={'owner': {'id': self.project_id, 'features': []}, 'admin': {'role': self.role}}
             )
         if '/dev-branches/456' in url and request.method == 'GET':
             return httpx.Response(200, json={'id': 456, 'isDefault': False})
@@ -309,6 +314,187 @@ class TestNothingButTheAssertionGoesDownstream:
                 _assert_carries_assertion(request)
 
 
+def _scope(*project_ids: int, read_only: bool, scoped: bool) -> SessionScope:
+    return SessionScope(
+        project_ids=list(project_ids),
+        read_only=read_only,
+        confirmed=True,
+        scoped_token=SCOPED if scoped else None,
+        scoped_expires_at=time.time() + 3600 if scoped else None,
+    )
+
+
+def _server(**config):
+    return create_server(
+        Config(storage_api_url=STACK, **{'storage_token': PAT, 'project_id': '123', **config}),
+        runtime_info=ServerRuntimeInfo(transport='stdio'),
+    )
+
+
+def _use_scope(monkeypatch: pytest.MonkeyPatch, scope: SessionScope) -> None:
+    """Makes `on_request` find `scope` the way it finds one carried by the caller."""
+    monkeypatch.setattr(SessionStateMiddleware, '_read_scope_from_request', classmethod(lambda *_: scope))
+
+
+def _mint(monkeypatch: pytest.MonkeyPatch, *, succeeds: bool) -> None:
+    async def _exchange_scoped_token(url, *, subject_token, project_ids, read_only):
+        assert (subject_token, read_only) == (PAT, True)
+        if not succeeds:
+            raise RuntimeError('refused')
+        return type('T', (), {'access_token': SCOPED, 'expires_at': time.time() + 3600})()
+
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange_scoped_token)
+
+
+def _services(stack: _FakeStack) -> list[httpx.Request]:
+    """Requests to anything but Connection's auth endpoints and the unauthenticated encryption service."""
+    return [
+        r
+        for r in stack.downstream
+        if not r.url.path.startswith('/v1/auth/') and not r.url.host.startswith('encryption.')
+    ]
+
+
+def _assert_only_assertions_of(stack: _FakeStack, credential: str) -> set[str]:
+    """Every service request carries an assertion of `credential` for its project. Returns the projects."""
+    issued = {token: (subject, project) for subject, project, token in stack.issued}
+    requests = _services(stack)
+    assert requests
+    for request in requests:
+        subject, project = issued[request.headers['Authorization'].removeprefix('Bearer ')]
+        assert subject == credential, str(request.url)
+        assert request.headers['X-KBC-ProjectId'] == str(project)
+    _assert_no_credential(requests, PAT, SCOPED)
+    return {r.headers['X-KBC-ProjectId'] for r in requests}
+
+
+class TestEntryPoints:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('scoped', 'mint_succeeds', 'subject'),
+        [(True, False, SCOPED), (False, True, SCOPED), (False, False, None)],
+        ids=['scoped_token', 'restored_without_token_minted', 'restored_without_token_mint_fails'],
+    )
+    async def test_read_only_scope_of_a_session(
+        self, stack, switch_on, monkeypatch, scoped, mint_succeeds, subject
+    ) -> None:
+        _use_scope(monkeypatch, _scope(123, read_only=True, scoped=scoped))
+        _mint(monkeypatch, succeeds=mint_succeeds)
+
+        async with Client(_server()) as mcp_client:
+            await mcp_client.list_tools()
+            result = await mcp_client.call_tool_mcp('get_buckets', {})
+
+        if subject:
+            assert not result.isError
+            _assert_only_assertions_of(stack, subject)
+        else:
+            assert result.isError
+            assert 'read-only' in result.content[0].text
+            assert stack.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('tool', 'arguments', 'read_only', 'projects'),
+        [
+            ('get_buckets', {}, True, {'123', '124'}),
+            ('get_buckets', {'project_ids': [124]}, True, {'123', '124'}),
+            (
+                'update_descriptions',
+                {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}], 'project_id': '124'},
+                False,
+                {'123', '124'},
+            ),
+        ],
+        ids=['fan_out', 'one_other_project', 'write_to_another_project'],
+    )
+    async def test_multi_project_calls(
+        self, stack, switch_on, monkeypatch, tool, arguments, read_only, projects
+    ) -> None:
+        _use_scope(monkeypatch, _scope(123, 124, read_only=read_only, scoped=True))
+
+        async with Client(_server()) as mcp_client:
+            await mcp_client.call_tool_mcp(tool, arguments)
+
+        assert _assert_only_assertions_of(stack, SCOPED) == projects
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('refusal', ['exchange_401', 'unbounded_read_only_scope'])
+    async def test_listing_tools_survives_a_refusal(self, stack, switch_on, monkeypatch, refusal) -> None:
+        if refusal == 'exchange_401':
+            stack.refuse_with = httpx.Response(401)
+        else:
+            _use_scope(monkeypatch, _scope(123, read_only=True, scoped=False))
+            _mint(monkeypatch, succeeds=False)
+
+        async with Client(_server()) as mcp_client:
+            tools = await mcp_client.list_tools()
+
+        assert tools
+        assert stack.downstream == []
+
+    @pytest.mark.asyncio
+    async def test_read_only_role_of_the_assertion_refuses_a_write_tool(self, stack, switch_on) -> None:
+        stack.role = 'readOnly'
+
+        async with Client(_server()) as mcp_client:
+            result = await mcp_client.call_tool_mcp(
+                'run_sync_action', {'action_name': 'a', 'component_id': 'keboola.ex-x', 'configuration_id': '1'}
+            )
+
+        assert result.isError
+        assert 'requires write permissions' in result.content[0].text
+        assert not [r for r in stack.requests if r.url.host.startswith('sync-actions.')]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('storage_token', 'subject'),
+        [(PAT, PAT), (STORAGE_TOKEN, 'oauth-bearer-secret')],
+        ids=['programmatic_wins', 'bearer_next_to_a_storage_token'],
+    )
+    async def test_one_credential_when_two_are_supplied(self, stack, switch_on, storage_token, subject) -> None:
+        async with Client(_server(storage_token=storage_token, bearer_token='oauth-bearer-secret')) as mcp_client:
+            await mcp_client.call_tool_mcp('get_buckets', {})
+
+        assert {credential for credential, _, _ in stack.issued} == {subject}
+        _assert_no_credential(_services(stack), storage_token, 'oauth-bearer-secret')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mint_succeeds', [True, False])
+    async def test_preview_of_a_read_only_session(self, stack, switch_on, monkeypatch, mint_succeeds) -> None:
+        scope = _scope(123, read_only=True, scoped=False)
+        monkeypatch.setattr(SessionStateMiddleware, '_read_persisted_oauth_scope', classmethod(lambda *_: scope))
+        _mint(monkeypatch, succeeds=mint_succeeds)
+        config = Config(storage_api_url=STACK, storage_token=PAT, project_id='123')
+        app = Starlette()
+        app.state.server_state = ServerState(config=config, runtime_info=ServerRuntimeInfo(transport='stdio'))
+        tools = await create_server(config, runtime_info=app.state.server_state.runtime_info).list_tools(
+            run_middleware=False
+        )
+        app.state.mcp_tools_input_schema = {tool.name: tool.parameters for tool in tools}
+        app.state.mcp_read_only_tools = {tool.name for tool in tools if is_read_only_tool(tool)}
+        app.state.mcp_semantic_tools = {tool.name for tool in tools if is_semantic_tool(tool)}
+        app.add_route('/preview/configuration', preview_config_diff, methods=['POST'])
+        body = {
+            'toolName': 'update_config',
+            'toolParams': {
+                'component_id': 'keboola.ex-x',
+                'configuration_id': '1',
+                'change_description': 'x',
+                'description': 'y',
+            },
+        }
+
+        with TestClient(app, raise_server_exceptions=False) as http:
+            response = http.post('/preview/configuration', json=body)
+
+        if mint_succeeds:
+            _assert_only_assertions_of(stack, SCOPED)
+        else:
+            assert response.status_code == 403
+            assert stack.requests == []
+
+
 class TestSubject:
     @pytest.mark.parametrize(
         ('scope', 'expected'),
@@ -347,12 +533,18 @@ class TestSubject:
             await client.jobs_queue_client.get('jobs')
             assert [c for c, _, _ in stack.issued] == [expected]
         else:
-            with pytest.raises(RuntimeError, match='read-only'):
+            with pytest.raises(AssertionRefusedError, match='read-only'):
                 await client.jobs_queue_client.get('jobs')
             assert stack.requests == []
 
 
 class TestDeployment:
+    @pytest.mark.asyncio
+    async def test_no_client_without_an_assertion(self, stack, switch_on) -> None:
+        with pytest.raises(RuntimeError, match='without an assertion'):
+            await KeboolaClient.create(storage_api_url=STACK, storage_token=PAT)
+        assert stack.requests == []
+
     @pytest.mark.parametrize(
         ('value', 'expected'), [(None, False), ('', False), ('false', False), ('true', True), ('1', True)]
     )

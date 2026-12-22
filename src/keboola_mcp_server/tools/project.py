@@ -521,7 +521,7 @@ async def _project_verify_info(
         project_id,
         read_only=True,
         # Listing what the login reaches needs the login's own credential, also in a narrowed scope.
-        **({'assertion': AssertionGrant(broker, credential=strip_bearer(subject_token))} if broker else {}),
+        assertion=AssertionGrant(broker, credential=strip_bearer(subject_token)) if broker else None,
     )
     token_data = await per_client.storage_client.verify_token()
     org_id, org_name = _organization_from_token(token_data)
@@ -574,7 +574,7 @@ async def get_accessible_projects(
             client.storage_api_url,
             subject_token,
             pid,
-            **({'broker': client.assertion_broker} if client.uses_assertions is True else {}),
+            client.assertion_broker,
         ),
     )
     for result in results:

@@ -57,6 +57,7 @@ from keboola_mcp_server.clients.assertion import (
 from keboola_mcp_server.clients.auth_bridge import (
     StorageTokenExchangeError,
     StorageTokenResolver,
+    caller_credential,
     is_programmatic_token,
     strip_bearer,
 )
@@ -833,7 +834,7 @@ class SessionStateMiddleware(fmw.Middleware):
             grant: AssertionGrant | None = None
             broker = server_state.assertion_broker(config.storage_api_url, http_rq) if config.storage_token else None
             if broker is not None:
-                parent_token = config.bearer_token or cast(str, config.storage_token)
+                parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
                 # /list adds no Connection auth round-trips, so an unbounded read-only scope is refused there.
                 if not is_list:
                     bounded = await ensure_read_only_token(
@@ -859,7 +860,7 @@ class SessionStateMiddleware(fmw.Middleware):
                 # /list must add no Connection auth round-trips (see the is_list comment above):
                 # no resolver means no auth-bridge exchange. Mirrors `refresh=not is_list` above.
                 token_resolver=None if is_list else server_state.storage_token_resolver(config.storage_api_url),
-                **({'assertion': grant} if grant else {}),
+                assertion=grant,
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
@@ -1520,7 +1521,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     },
                     readonly=readonly,
                     own_stack_storage_api_url=own_stack_storage_api_url,
-                    **({'assertion': assertion} if assertion else {}),
+                    assertion=assertion,
                 )
             except BranchNotFoundError as e:
                 if e.production_client is None:

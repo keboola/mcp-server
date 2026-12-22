@@ -24,6 +24,7 @@ from http import HTTPStatus
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
+from fastmcp.exceptions import ToolError
 
 from keboola_mcp_server.clients.base import normalize_storage_api_url, read_service_account_jwt
 
@@ -48,15 +49,20 @@ _PASS_THROUGH_STATUSES = frozenset(
 )
 
 
-class AssertionExchangeError(RuntimeError):
-    """The exchange failed, so nothing is sent downstream.
+class AssertionRefusedError(ToolError):
+    """Nothing is sent downstream. A `ToolError`, so the reason reaches the caller also when it is raised in a
+    middleware."""
+
+
+class AssertionExchangeError(AssertionRefusedError):
+    """The exchange failed.
 
     :ivar status_code: 400/401/403 as Connection answered them; anything else is 502.
     :ivar code: Connection's error code, when it sent one.
     """
 
     def __init__(self, message: str, status_code: int, code: str | None = None) -> None:
-        super().__init__(message, status_code)
+        super().__init__(message)
         self.status_code = status_code
         self.code = code
 
@@ -221,7 +227,7 @@ class AssertionAuth(httpx.Auth):
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         if self._grant.refusal is not None or not self._grant.credential:
-            raise RuntimeError(self._grant.refusal or 'There is no credential to exchange for an assertion.')
+            raise AssertionRefusedError(self._grant.refusal or 'There is no credential to exchange for an assertion.')
         assertion = await self._grant.broker.get(
             self._grant.credential, int(self._project_id) if self._project_id else None
         )

@@ -173,7 +173,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, target),
                     resolution_subject=resolution_subject,
-                    **({'assertion': assertion} if assertion else {}),
+                    assertion=assertion,
                 )
                 return await call_next(context)
             finally:
@@ -193,7 +193,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, project_id),
                     resolution_subject=resolution_subject,
-                    **({'assertion': assertion} if assertion else {}),
+                    assertion=assertion,
                 )
                 # Isolate per-project failures: one project's error (e.g. Queue 401, a transient 5xx)
                 # must not discard the other projects' good results. Collect it and keep going, so the
@@ -310,7 +310,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 scope.read_only,
                 self._pinned_workspace_id(scope, original_workspace, target),
                 resolution_subject=resolution_subject,
-                **({'assertion': assertion} if assertion else {}),
+                assertion=assertion,
             )
             return await call_next(context)
         finally:
@@ -396,7 +396,7 @@ class MultiProjectMiddleware(fmw.Middleware):
             project_id,
             read_only,
             resolution_subject=resolution_subject,
-            **({'assertion': assertion} if assertion else {}),
+            assertion=assertion,
         )
         state[KeboolaClient.STATE_KEY] = client
         state[WorkspaceManager.STATE_KEY] = await WorkspaceManager.create(
@@ -447,7 +447,7 @@ class MultiProjectMiddleware(fmw.Middleware):
             },
             readonly=read_only or None,
             resolution_subject=resolution_subject,
-            **({'assertion': assertion} if assertion else {}),
+            assertion=assertion,
         )
 
     @staticmethod

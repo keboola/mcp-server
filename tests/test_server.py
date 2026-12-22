@@ -250,7 +250,9 @@ async def test_own_stack_from_cli_parameter_only(tmp_path, monkeypatch):
     state = await SessionStateMiddleware.create_session_state(
         request_config, server_state.runtime_info, own_stack_storage_api_url=server_state.own_stack_storage_api_url
     )
-    stepped = KeboolaClient.from_state(state).step_up_storage_client(str(token_file))
+    stepped = KeboolaClient.from_state(state).step_up_storage_client(
+        str(token_file), service_scope='storage:events:create'
+    )
     assert stepped.raw_client.headers['X-Kubernetes-Authorization'] == 'Bearer sa-jwt'
 
 

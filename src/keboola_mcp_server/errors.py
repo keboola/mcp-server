@@ -269,7 +269,7 @@ async def _trigger_event(
     if kubernetes_token_path := deployed_sa_token_path():
         storage_client = client.step_up_storage_client(
             kubernetes_token_path,
-            **({'service_scope': STORAGE_EVENTS_CREATE_SCOPE} if client.uses_assertions is True else {}),
+            service_scope=STORAGE_EVENTS_CREATE_SCOPE,
         )
     resp = await storage_client.trigger_event(
         message=message,

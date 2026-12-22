@@ -1238,7 +1238,7 @@ class TestSessionStateMiddleware:
         captured_own_stack_urls: list[str | None] = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None, assertion=None
         ):
             captured_configs.append(cfg)
             captured_own_stack_urls.append(own_stack_storage_api_url)
@@ -1295,7 +1295,7 @@ class TestSessionStateMiddleware:
         captured_resolvers: list[StorageTokenResolver | None] = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None, assertion=None
         ):
             captured_resolvers.append(token_resolver)
             return {'fake': 'state'}
@@ -1342,7 +1342,7 @@ class TestSessionStateMiddleware:
         captured_readonly = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None, assertion=None
         ):
             captured_readonly.append(readonly)
             return {}
@@ -1722,7 +1722,7 @@ class TestSessionStateMiddleware:
         captured_scopes = []
 
         async def fake_create_session_state(
-            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None
+            cfg, _runtime_info, readonly=None, *, own_stack_storage_api_url, token_resolver=None, assertion=None
         ):
             return {}
 

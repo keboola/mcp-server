@@ -445,7 +445,7 @@ async def test_get_accessible_projects(mcp_context_client: Context, mocker: Mock
     verify_info = {18: ('BigQuery', 'org-1', 'Org One', True), 83: ('Snowflake', 'org-2', 'Org Two', False)}
     mocker.patch(
         'keboola_mcp_server.tools.project._project_verify_info',
-        new=mocker.AsyncMock(side_effect=lambda _ss, _url, _tok, pid: (pid, *verify_info[pid])),
+        new=mocker.AsyncMock(side_effect=lambda _ss, _url, _tok, pid, _broker: (pid, *verify_info[pid])),
     )
 
     # No scope confirmed yet.
@@ -496,7 +496,7 @@ async def test_get_accessible_projects_llm_instructions_grouped_by_dialect(
     mocker.patch(
         'keboola_mcp_server.tools.project._project_verify_info',
         new=mocker.AsyncMock(
-            side_effect=lambda _ss, _url, _tok, pid: (pid, variants[pid][0], None, None, variants[pid][1])
+            side_effect=lambda _ss, _url, _tok, pid, _broker: (pid, variants[pid][0], None, None, variants[pid][1])
         ),
     )
 
@@ -527,7 +527,7 @@ async def test_get_accessible_projects_unknown_dialect_omits_snowflake_guidance(
     mocker.patch('keboola_mcp_server.tools.project.ServerState.from_context', return_value=mocker.Mock())
     mocker.patch(
         'keboola_mcp_server.tools.project._project_verify_info',
-        new=mocker.AsyncMock(side_effect=lambda _ss, _url, _tok, pid: (pid, None, None, None, False)),
+        new=mocker.AsyncMock(side_effect=lambda _ss, _url, _tok, pid, _broker: (pid, None, None, None, False)),
     )
 
     mocker.patch('keboola_mcp_server.tools.project.is_directory_session', return_value=directory)

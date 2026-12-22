@@ -1449,7 +1449,7 @@ class TestStepUpStorageClient:
             own_stack_storage_api_url=own_stack_storage_api_url,
         )
 
-        stepped = client.step_up_storage_client(str(token_file))
+        stepped = client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
         headers = stepped.raw_client.headers
         # The SA JWT rides as the step-up header ...
@@ -1470,7 +1470,7 @@ class TestStepUpStorageClient:
             bearer_token='kbc_at_abc',
         )
 
-        stepped = client.step_up_storage_client(str(token_file))
+        stepped = client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
         headers = stepped.raw_client.headers
         assert headers['Authorization'] == 'Bearer kbc_at_abc'
@@ -1490,7 +1490,7 @@ class TestStepUpStorageClient:
             own_stack_storage_api_url=self.OWN_STACK_URL,
         )
 
-        stepped = client.step_up_storage_client(str(token_file))
+        stepped = client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
         assert stepped.raw_client.readonly is None
 
@@ -1512,7 +1512,9 @@ class TestStepUpStorageClient:
 
         assert branched is not client
         assert (
-            branched.step_up_storage_client(str(token_file)).raw_client.headers['X-Kubernetes-Authorization']
+            branched.step_up_storage_client(str(token_file), service_scope='storage:events:create').raw_client.headers[
+                'X-Kubernetes-Authorization'
+            ]
             == 'Bearer sa-jwt'
         )
 
@@ -1547,7 +1549,7 @@ class TestStepUpStorageClient:
         )
 
         with pytest.raises(ValueError, match='token file is empty'):
-            client.step_up_storage_client(str(token_file))
+            client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
     def test_fails_loudly_on_missing_token_file(self, tmp_path):
         client = KeboolaClient(
@@ -1557,7 +1559,7 @@ class TestStepUpStorageClient:
         )
 
         with pytest.raises(FileNotFoundError):
-            client.step_up_storage_client(str(tmp_path / 'missing'))
+            client.step_up_storage_client(str(tmp_path / 'missing'), service_scope='storage:events:create')
 
     @pytest.mark.parametrize(
         ('storage_api_url', 'own_stack_storage_api_url'),
@@ -1583,7 +1585,7 @@ class TestStepUpStorageClient:
             own_stack_storage_api_url=own_stack_storage_api_url,
         )
 
-        stepped = client.step_up_storage_client(str(token_file))
+        stepped = client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
         assert 'X-Kubernetes-Authorization' not in (stepped.raw_client.headers or {})
         # Falls back to the plain client, but still writable -- see `writable_storage_client`.
@@ -1621,7 +1623,7 @@ class TestStepUpStorageClient:
         )
         assert client.readonly is True  # sanity: the client itself really is read-only
 
-        stepped = client.step_up_storage_client(str(token_file))
+        stepped = client.step_up_storage_client(str(token_file), service_scope='storage:events:create')
 
         assert stepped.raw_client.readonly is None
 

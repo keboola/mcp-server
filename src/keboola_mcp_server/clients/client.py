@@ -31,7 +31,7 @@ from keboola_mcp_server.clients.scheduler import SchedulerClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient, JsonDict
 from keboola_mcp_server.clients.stream import StreamClient
 from keboola_mcp_server.clients.sync_actions import SyncActionsClient
-from keboola_mcp_server.config import deployed_sa_token_path, is_same_stack
+from keboola_mcp_server.config import ASSERTION_SWITCH_ENV, assertion_enabled, deployed_sa_token_path, is_same_stack
 
 LOG = logging.getLogger(__name__)
 
@@ -354,6 +354,10 @@ class KeboolaClient:
             credentials above stay the caller's identity for this server's own use (Connection's auth
             endpoints, scope binding).
         """
+        # The one place every client passes through: with the switch on, a caller of this constructor that
+        # lost the grant must fail rather than send the caller's credential.
+        if assertion is None and assertion_enabled():
+            raise RuntimeError(f'{ASSERTION_SWITCH_ENV} is on, so a client cannot be built without an assertion.')
         self._assertion = assertion
         self._legacy_storage_token = legacy_storage_token
         self._bearer_token = bearer_token
@@ -564,9 +568,7 @@ class KeboolaClient:
         self.authorize(client.raw_client)
         return client
 
-    def step_up_storage_client(
-        self, kubernetes_token_path: str, *, service_scope: str | None = None
-    ) -> 'AsyncStorageClient':
+    def step_up_storage_client(self, kubernetes_token_path: str, *, service_scope: str) -> 'AsyncStorageClient':
         """
         Returns a Storage client that keeps this client's user token and additionally
         sends the projected Kubernetes ServiceAccount JWT as the X-Kubernetes-Authorization
@@ -606,8 +608,7 @@ class KeboolaClient:
 
         headers = dict(self._headers or {})
         if self._assertion is not None:
-            if service_scope:
-                headers[SERVICE_SCOPE_HEADER] = service_scope
+            headers[SERVICE_SCOPE_HEADER] = service_scope
         else:
             headers['X-Kubernetes-Authorization'] = f'Bearer {read_service_account_jwt(kubernetes_token_path)}'
         client = AsyncStorageClient.create(

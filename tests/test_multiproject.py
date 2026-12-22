@@ -470,7 +470,7 @@ class TestMultiProjectMiddleware:
         )
         seen: list = []
 
-        async def fake_client_for_project(_ss, _url, token, pid, ro, resolution_subject=None):
+        async def fake_client_for_project(_ss, _url, token, pid, ro, resolution_subject=None, **_kw):
             seen.append((pid, token, ro, resolution_subject))
             return f'client-{pid}'
 

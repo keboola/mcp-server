@@ -57,6 +57,12 @@ def is_programmatic_token(token: str | None) -> bool:
     return bare.startswith((_ACCESS_TOKEN_PREFIX, _PAT_PREFIX))
 
 
+def caller_credential(storage_token: str, bearer_token: str | None) -> str:
+    """The credential a request is authenticated by, as `KeboolaClient.create` classifies it: a programmatic
+    `storage_token` wins over a separately supplied bearer."""
+    return storage_token if is_programmatic_token(storage_token) else bearer_token or storage_token
+
+
 class StorageTokenExchangeError(RuntimeError):
     """Raised when the auth-bridge resolver fails to exchange a programmatic token.
 

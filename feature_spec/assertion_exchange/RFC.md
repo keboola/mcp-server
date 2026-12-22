@@ -17,10 +17,11 @@ Behind `KEBOOLA_MCP_ASSERTION_ENABLED` (deployment level, off unless set). Off: 
 * The credential (session, PAT, OAuth session token or Storage token) goes only to Connection: to
   `POST /manage/internal/auth-bridge/assertions/exchange` with the purpose `mcpServer`, and to the `/v1/auth`
   endpoints this server already uses for scoping, which refuse assertions.
-* Every other request carries `Authorization: Bearer kbc_txn_...`, `X-KBC-ProjectId` and this server's
-  `X-Kubernetes-Authorization`.
+* Every other authenticated request carries `Authorization: Bearer kbc_txn_...`, `X-KBC-ProjectId` and this
+  server's `X-Kubernetes-Authorization`. Calls to the encryption service carry no credential, as before.
 * A read-only scope exchanges its read-only scoped token, never the writable parent. Without such a token one
-  is minted; when that fails, nothing is sent.
+  is minted; when that fails, nothing is sent. One exception: `get_accessible_projects` lists what the login
+  reaches, so it exchanges the login's own credential for a `tokens/verify` of each project.
 * A failed exchange ends the call. There is no fallback to the credential or to another identity.
 * Step-up requests name their one right in `X-KBC-Service-Scope` (`storage:config:create`,
   `storage:workspace:create`, `storage:events:create`). No other request carries the header.
@@ -33,6 +34,8 @@ Behind `KEBOOLA_MCP_ASSERTION_ENABLED` (deployment level, off unless set). Off: 
   the only holder of assertions, so callers never share one) and an `httpx.Auth` that puts the current assertion
   on each request. Resolving per request covers polling that outlasts the 300 s of an assertion.
 * `scope.exchange_grant` is the one place that chooses which credential is exchanged.
+* With the switch on, `KeboolaClient` cannot be built without a grant, so a caller that loses it fails instead
+  of sending the credential.
 * The server refuses to start with the switch on and no ServiceAccount token or stack URL.
 
 A renewal exchanges the credential again rather than the previous assertion: the entry service holds the
