@@ -1142,9 +1142,10 @@ against both a minimal repro and FastMCP's actual app-construction shape):
   -- the only position from which it can actually catch what escapes that middleware. This is the
   fix for the primary, every-request path.
 - `mcp.py`'s `_read_persisted_kai_scope` (the one Postgres-touching path reachable **without**
-  OAuth configured -- Kai's own header-token sessions) already degraded gracefully on an
-  introspection failure ("no scope yet"); the fix widens that same `try/except` to also cover the
-  `KaiScopeStore.get`/`drop` calls, so a DB outage there degrades identically instead of crashing.
+  OAuth configured -- Kai's own header-token sessions) fails closed: when the lookup fails
+  (introspection or database) or the stored scope names a project the token no longer reaches,
+  every tool call except the bootstrap tools is refused. "No scope" would run a write tool in a
+  conversation whose user confirmed a read-only scope.
 - `cli.py`'s `_exception_handlers` still gains a `DatabaseUnavailableError: ...503` entry, kept as
   a secondary, defense-in-depth path: it correctly covers a `DatabaseUnavailableError` raised
   *inside* one of that app's own route handlers (e.g. a future custom route), which genuinely is

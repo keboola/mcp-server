@@ -81,6 +81,7 @@ from keboola_mcp_server.scope import (
     OAUTH_SESSION_ID_KEY,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
+    KaiScopeUnreadable,
     ScopeTokenUnreadable,
     SessionScope,
     persist_scope,
@@ -730,7 +731,12 @@ class SessionStateMiddleware(fmw.Middleware):
                 and is_programmatic_token(config.storage_token)
                 and server_state.kai_scope_store is not None
             ):
-                scope = await self._read_persisted_kai_scope(config, server_state.kai_scope_store)
+                try:
+                    scope = await self._read_persisted_kai_scope(config, server_state.kai_scope_store)
+                except KaiScopeUnreadable:
+                    # The bootstrap tools are how the conversation gets a readable scope again.
+                    if context.method == 'tools/call' and context.message.name not in BOOTSTRAP_TOOLS:
+                        raise
             # Local sessions are scoped at `login` time now (see the "Security hardening" RFC
             # increment) -- a persisted choice, once one exists, is used as a confirmed scope with
             # no ask-first gate needed. Only a credential predating this choice (or a token
@@ -1158,15 +1164,16 @@ class SessionStateMiddleware(fmw.Middleware):
         """The scope confirmed by an earlier `set_project_scope` call on this Kai conversation,
         looked up by `sha256(conversation_id:user_id)` (kai_session_scope RFC) rather than by
         token hash, since Kai refreshes its raw token independently and its value isn't stable
-        across that refresh. Drops (and forgets) the stored scope -- rather than auto-narrowing or
-        trusting stale access -- if a previously scoped project is no longer reachable by the
-        current token; callers see this as "no scope yet" and are steered back through
-        get_accessible_projects / set_project_scope.
+        across that refresh.
 
-        Best-effort end to end -- a Postgres outage (`DatabaseUnavailableError`) degrades the same
-        way an introspection failure already does: "no scope yet" rather than a crashed request.
+        None means that no scope is stored. A stored scope naming a project the current token no
+        longer reaches is neither narrowed nor forgotten: it stays unreadable until
+        `set_project_scope` replaces it.
+
         This is the one Postgres-touching path outside the OAuth bearer-auth flow (see
         `DatabaseUnavailableMiddleware`), reachable even without OAuth configured.
+
+        :raises KaiScopeUnreadable: When the lookup fails or the stored scope cannot be applied.
         """
         try:
             introspection = await introspect_token(
@@ -1178,14 +1185,14 @@ class SessionStateMiddleware(fmw.Middleware):
             if stored is None:
                 return None
             current_project_ids = {p.id for p in introspection.projects}
-            if not set(stored.project_ids).issubset(current_project_ids):
-                LOG.info('Persisted Kai scope references a project no longer reachable; dropping it.')
-                await store.drop(config.conversation_id, introspection.user_id)
-                return None
-            return SessionScope(project_ids=stored.project_ids, read_only=stored.read_only, confirmed=stored.confirmed)
+            if set(stored.project_ids).issubset(current_project_ids):
+                return SessionScope(
+                    project_ids=stored.project_ids, read_only=stored.read_only, confirmed=stored.confirmed
+                )
+            LOG.info('Persisted Kai scope references a project no longer reachable.')
         except Exception as e:
             LOG.warning(f'Could not resolve persisted Kai scope: {e}', exc_info=True)
-            return None
+        raise KaiScopeUnreadable()
 
     @classmethod
     def _is_local_programmatic(cls, config: Config) -> bool:

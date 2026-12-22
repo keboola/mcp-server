@@ -60,6 +60,7 @@ from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.scope import (
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
+    KaiScopeUnreadable,
     ScopeTokenUnreadable,
     SessionScope,
     resolve_provisioned_binding_aad,
@@ -1749,6 +1750,67 @@ class TestSessionStateMiddleware:
         assert captured_scopes == [SessionScope(project_ids=[18], read_only=False, confirmed=True)]
 
 
+class TestUnreadableKaiScope:
+    """A Kai conversation whose scope cannot be read back runs no tool but the bootstrap ones."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('tool', 'refused'),
+        [('update_descriptions', True), ('get_buckets', True), ('get_accessible_projects', False)],
+    )
+    @pytest.mark.parametrize('failure', ['lookup_fails', 'project_lost'])
+    async def test_tool_call(self, monkeypatch, tmp_path, tool: str, refused: bool, failure: str) -> None:
+        from fastmcp import Client
+
+        from keboola_mcp_server.server import create_server
+        from keboola_mcp_server.session_store.kai_scope import KaiScope
+
+        token_file = tmp_path / 'token'
+        token_file.write_text('sa-jwt')
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', str(token_file))
+        store = AsyncMock()
+        store.get.return_value = KaiScope(project_ids=[18], read_only=True, confirmed=True)
+        if failure == 'lookup_fails':
+            store.get.side_effect = RuntimeError('database is down')
+        monkeypatch.setattr('keboola_mcp_server.server.PostgresKaiScopeStore', lambda *_: store)
+        introspection = TestReadPersistedKaiScope._introspection([99])
+        monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', AsyncMock(return_value=introspection))
+        monkeypatch.setattr('keboola_mcp_server.tools.project.introspect_token', AsyncMock(return_value=introspection))
+        sent = []
+
+        async def _handle(_transport, request):
+            sent.append(request)
+            if request.url.path.endswith('/tokens/verify'):
+                return httpx.Response(200, json={'owner': {'id': 18}, 'admin': {'role': 'admin'}})
+            if request.url.path.endswith('/resolve-storage-token'):
+                return httpx.Response(200, json={'storageToken': 'legacy'})
+            return httpx.Response(200, json=[] if request.method == 'GET' else {})
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _handle)
+        server = create_server(
+            Config(
+                storage_api_url='https://connection.test.keboola.com',
+                storage_token='kbc_at_kai',
+                project_id='18',
+                conversation_id='conv-1',
+                postgres_dsn='postgresql://unused',
+            ),
+            runtime_info=ServerRuntimeInfo(transport='stdio'),
+        )
+        arguments = {'updates': [{'item_id': 'in.c-bucket', 'description': 'x'}]} if refused else {}
+        if tool == 'get_buckets':
+            arguments = {}
+
+        async with Client(server) as mcp_client:
+            result = await mcp_client.call_tool_mcp(tool, arguments)
+
+        assert ('could not be read' in result.content[0].text) is refused
+        if refused:
+            assert result.isError
+            # Building the session exchanges tokens; nothing of the tool itself reaches a service.
+            assert not [r for r in sent if '/metadata' in r.url.path or r.url.path.endswith('/buckets')]
+
+
 class TestReadPersistedKaiScope:
     """Kai session-scope persistence (pat_token_support/RFC.md, increment 6):
     SessionStateMiddleware._read_persisted_kai_scope."""
@@ -1786,10 +1848,8 @@ class TestReadPersistedKaiScope:
         store.drop.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_database_outage_degrades_to_no_scope(self) -> None:
-        # A Postgres outage on store.get()/drop() must degrade the same way an introspection
-        # failure already does -- "no scope yet" -- not crash the request. Regression for the
-        # gap where only the introspect_token call was wrapped, not the store calls.
+    async def test_database_outage_is_unreadable(self) -> None:
+        # A Postgres outage must not read as "no scope": the conversation may hold a read-only one.
         from keboola_mcp_server.session_store import DatabaseUnavailableError
 
         config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_x')
@@ -1797,16 +1857,17 @@ class TestReadPersistedKaiScope:
         store = AsyncMock()
         store.get.side_effect = DatabaseUnavailableError('Postgres is unavailable (OSError).')
 
-        with patch(
-            'keboola_mcp_server.mcp.introspect_token',
-            AsyncMock(return_value=self._introspection([18, 83])),
+        with (
+            patch(
+                'keboola_mcp_server.mcp.introspect_token',
+                AsyncMock(return_value=self._introspection([18, 83])),
+            ),
+            pytest.raises(KaiScopeUnreadable),
         ):
-            scope = await SessionStateMiddleware._read_persisted_kai_scope(config, store)
-
-        assert scope is None
+            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
 
     @pytest.mark.asyncio
-    async def test_drops_scope_when_a_project_is_no_longer_reachable(self) -> None:
+    async def test_keeps_scope_when_a_project_is_no_longer_reachable(self) -> None:
         from keboola_mcp_server.session_store.kai_scope import KaiScope
 
         config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_x')
@@ -1814,14 +1875,11 @@ class TestReadPersistedKaiScope:
         store = AsyncMock()
         store.get.return_value = KaiScope(project_ids=[18, 83], read_only=False, confirmed=True)
 
-        with patch(
-            'keboola_mcp_server.mcp.introspect_token',
-            AsyncMock(return_value=self._introspection([18])),  # 83 dropped out
-        ):
-            scope = await SessionStateMiddleware._read_persisted_kai_scope(config, store)
+        introspection = AsyncMock(return_value=self._introspection([18]))  # 83 dropped out
+        with patch('keboola_mcp_server.mcp.introspect_token', introspection), pytest.raises(KaiScopeUnreadable):
+            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
 
-        assert scope is None
-        store.drop.assert_awaited_once_with('conv-1', 42)
+        store.drop.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_added_projects_do_not_invalidate_the_stored_scope(self) -> None:
@@ -1873,18 +1931,20 @@ class TestReadPersistedKaiScope:
         store.get.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_introspection_failure_returns_none(self) -> None:
+    async def test_introspection_failure_is_unreadable(self) -> None:
         config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_x')
         config = dataclasses.replace(config, conversation_id='conv-1')
         store = AsyncMock()
 
-        with patch(
-            'keboola_mcp_server.mcp.introspect_token',
-            AsyncMock(side_effect=RuntimeError('network down')),
+        with (
+            patch(
+                'keboola_mcp_server.mcp.introspect_token',
+                AsyncMock(side_effect=RuntimeError('network down')),
+            ),
+            pytest.raises(KaiScopeUnreadable),
         ):
-            scope = await SessionStateMiddleware._read_persisted_kai_scope(config, store)
+            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
 
-        assert scope is None
         store.get.assert_not_awaited()
 
 
