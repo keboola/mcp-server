@@ -677,8 +677,11 @@ def remember_scope(ctx: Context, scope: SessionScope) -> None:
     """Puts a scope the user just chose into this request and, where possible, into the conversation."""
     ctx.session.state[SCOPE_KEY] = scope
     if (conversation := conversation_state(ctx)) is not None:
+        fingerprint = ctx.session.state.get(SCOPE_CREDENTIAL_KEY)
+        if fingerprint is None:
+            scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None, provisioned_session_id=None)
         conversation[SCOPE_KEY] = scope
-        conversation[SCOPE_CREDENTIAL_KEY] = ctx.session.state.get(SCOPE_CREDENTIAL_KEY)
+        conversation[SCOPE_CREDENTIAL_KEY] = fingerprint
 
 
 def credential_fingerprint(credential: str | None) -> str | None:
@@ -1116,7 +1119,13 @@ class SessionStateMiddleware(fmw.Middleware):
         """
         tools = await call_next(context)
         ctx = getattr(context, 'fastmcp_context', None)
-        if ctx is not None and isinstance(ctx, Context) and conversation_state(ctx) is not None:
+        # A caller with no credential carries a project handle in `scope_token` itself (see `remember_scope`).
+        if (
+            ctx is not None
+            and isinstance(ctx, Context)
+            and conversation_state(ctx) is not None
+            and ctx.session.state.get(SCOPE_CREDENTIAL_KEY) is not None
+        ):
             return tools
         patched: list[Tool] = []
         for tool in tools:
@@ -1677,9 +1686,13 @@ class SessionStateMiddleware(fmw.Middleware):
                         )
                         scope = cls._with_minted_token(scope, minted)
                     except Exception as e:
-                        # Don't break the session if re-minting fails; fall back to the parent token.
-                        LOG.warning(f'Could not refresh the scoped token; using the parent token: {e}', exc_info=True)
-                        scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+                        # The parent is wider than the confirmed scope, so it does not stand in. The scope keeps its
+                        # expiring token, which makes the next request try again.
+                        LOG.warning(f'Could not refresh the scoped token: {e}', exc_info=True)
+                        raise ToolError(
+                            'The access token of the confirmed scope could not be renewed, so nothing was sent. Try '
+                            'again, or call "set_project_scope" to choose the projects again.'
+                        ) from e
                 token = scope.scoped_token or parent
 
         config = dataclasses.replace(config, storage_token=token, project_id=project_id)

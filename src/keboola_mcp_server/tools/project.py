@@ -692,7 +692,9 @@ async def set_project_scope(
     On most transports the server does not remember this scope between calls: pass the returned
     `scope_token` as the `scope_token` argument on every subsequent tool call in this conversation
     to keep it in effect. Not needed for a local server or an OAuth-authenticated session, both of
-    which persist the confirmed scope server-side instead -- `scope_token` is null there.
+    which persist the confirmed scope server-side instead -- `scope_token` is null there. A local
+    server keeps it for the connection only: a new connection or a restarted server needs a new
+    confirmation.
     """
     client = KeboolaClient.from_state(ctx.session.state)
     parent_token = await _parent_subject_token(client)
@@ -753,22 +755,27 @@ async def set_project_scope(
 
     multi = len(ids) > 1
     server_state = ServerState.from_context(ctx)
-    persisted = (
-        await _persist_oauth_scope(ctx, scope)
-        or await _persist_kai_scope(ctx, scope, client, parent_token)
-        or conversation_state(ctx) is not None
-    )
+    stored = await _persist_oauth_scope(ctx, scope) or await _persist_kai_scope(ctx, scope, client, parent_token)
+    persisted = stored or conversation_state(ctx) is not None
     scope_token = (
         None
         if persisted
         else scope.to_token(resolve_scope_key(server_state.config), aad=resolve_scope_binding_aad(client.bearer_token))
     )
-    resend_instruction = (
-        'The server persists this scope server-side for the rest of the conversation -- no need to resend it.'
-        if persisted
-        else 'The server does not remember this scope between calls -- pass "scope_token" as an argument on '
-        'every subsequent tool call in this conversation.'
-    )
+    if stored:
+        resend_instruction = (
+            'The server persists this scope server-side for the rest of the conversation -- no need to resend it.'
+        )
+    elif persisted:
+        resend_instruction = (
+            'The server persists this scope server-side for this connection -- no need to resend it. A new '
+            'connection or a restarted server needs a new confirmation.'
+        )
+    else:
+        resend_instruction = (
+            'The server does not remember this scope between calls -- pass "scope_token" as an argument on every '
+            'subsequent tool call in this conversation.'
+        )
     # Read-only is always enforced by this server (its clients refuse write operations regardless of
     # scoped_token) -- and additionally by Connection when a real read-only scoped_token exists. The
     # exchange-failure fallback above has none, so say so explicitly.
