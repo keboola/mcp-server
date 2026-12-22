@@ -829,7 +829,7 @@ class CreatedProject(BaseModel):
             'Do not retry this tool on this stack -- the feature is switched off there, not '
             'temporarily unavailable. Tell the user that this Keboola stack cannot create a project '
             'for them, and that they can instead use a project they already have (run '
-            '"keboola-mcp-server login --api-url <stack-url>", or supply a Storage API token), '
+            '"keboola-mcp-server login --api-url <stack-url>", or supply a Legacy Storage token), '
             'create one in the Keboola UI, or ask their Keboola administrator to enable the '
             '"agent-provisioning" feature on the stack.'
         )

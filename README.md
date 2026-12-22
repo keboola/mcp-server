@@ -165,7 +165,7 @@ refuses, `query_data` returns as an error.
   `The statement failed. Its error text is not shown for a workspace with row-level security`.
 - **Who is the reader.** The Query Service resolves the reader from the administrator's own token of the project: the
   programmatic token this server forwards (`kbc_at_` / `kbc_pat_`, including the child PAT of a multi-project scope,
-  sent with `X-KBC-ProjectId`) or an administrator's own master Storage token. Any other token (an integration, a data
+  sent with `X-KBC-ProjectId`) or your own Legacy Storage token. Any other token (an integration, a data
   app, Kai) names no end user, has no verified identity and reads nothing from a governed table. The administrator's
   subject is `keboola|<adminId>` and the identity carries no groups, so group rules never match.
 - **Bindings.** Without a binding a workspace gets every policy of the project, and this server never creates one. To
@@ -216,7 +216,7 @@ Some of the variables are not taken from the request headers:
 
 ### Logging in
 
-Sign in once with your browser; the server stores the session and refreshes it automatically, so there are no tokens to manage:
+Sign in once with your browser; the server stores the session and refreshes it automatically. For CI and unattended runs, see [Authenticating without a browser](#authenticating-without-a-browser) below:
 
 ```bash
 uvx keboola_mcp_server login --api-url https://connection.YOUR_REGION.keboola.com
@@ -228,6 +228,7 @@ This opens your browser to sign in to Keboola, then saves the stack-wide session
 |---------|--------------|
 | `login --api-url <url>` | Sign in to a stack |
 | `login --force` | Sign in again / switch account |
+| `login --pat` | Sign in and lease a Personal Access Token (kbc_pat_) |
 | `login --show-token` | Print the current session token (debugging) |
 | `logout [--api-url <url>] [--all]` | Remove the stored session for a stack (or all stacks) |
 
@@ -250,7 +251,7 @@ switch to `/mcp` and sign in with the account that now owns it.
 
 #### Authenticating without a browser
 
-For containers or CI where a browser login isn't possible, provide a Keboola [access or personal access token](https://help.keboola.com/management/project/tokens/) directly — set `KBC_STORAGE_TOKEN` (env var) or send the `X-StorageAPI-Token` header — together with `KBC_PROJECT_ID` (or the `X-KBC-ProjectId` header) to select the project. On HTTP transports these can be supplied per request as headers, so each request carries its own credentials.
+For CI and unattended runs where a browser login isn't possible, use a Keboola [Legacy Storage token](https://help.keboola.com/management/project/tokens/) from **Settings → Legacy Storage tokens** in your project. A dedicated token per tool with a description (for example `kbagent - <name>`) is recommended. Set it as `KBC_STORAGE_TOKEN` (env var) or send the `X-StorageAPI-Token` header — together with `KBC_PROJECT_ID` (or the `X-KBC-ProjectId` header) to select the project. On HTTP transports these can be supplied per request as headers, so each request carries its own credentials.
 
 ### KBC_WORKSPACE_ID
 
@@ -458,7 +459,7 @@ uvx keboola_mcp_server --transport streamable-http
 
 ### Option D: Using Docker
 
-A container can't open a browser, so authenticate with a token (see [Authenticating without a browser](#authenticating-without-a-browser)): set `KBC_STORAGE_TOKEN` to a Keboola access/personal access token and `KBC_PROJECT_ID` to the target project. (Over HTTP you can instead pass `X-StorageAPI-Token` / `X-KBC-ProjectId` headers per request and omit these.)
+A container can't open a browser, so for CI and unattended runs authenticate with a Legacy Storage token (see [Authenticating without a browser](#authenticating-without-a-browser)): set `KBC_STORAGE_TOKEN` to a Keboola Legacy Storage token from **Settings → Legacy Storage tokens** and `KBC_PROJECT_ID` to the target project. (Over HTTP you can instead pass `X-StorageAPI-Token` / `X-KBC-ProjectId` headers per request and omit these.)
 
 ```shell
 docker pull keboola/mcp-server:latest
