@@ -13,6 +13,7 @@ from fastmcp.client.transports import StreamableHttpTransport
 from keboola_mcp_server.auth_login import Introspection, ProjectAccess, ScopedToken, TokenSet
 from keboola_mcp_server.cli import create_http_app
 from keboola_mcp_server.config import Config
+from keboola_mcp_server.scope import SessionScope, resolve_scope_key
 
 STACK = 'https://connection.test.keboola.com'
 HOST = 'kbc_at_host'
@@ -283,3 +284,18 @@ async def test_the_preview_route_answers_503_when_the_login_cannot_be_refreshed(
 
     assert response.status_code == 503
     assert 'internal detail' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_a_local_http_server_reads_no_unbound_scope_token(connection) -> None:
+    # What a server on the stdio transport, which has no presented credential to bind to, would issue.
+    unbound = SessionScope(project_ids=[18], confirmed=True, scoped_token='kbc_at_scoped').to_token(
+        resolve_scope_key(Config())
+    )
+    async with _serve() as url, Client(f'{url}/mcp') as client:
+        connection.sent.clear()
+        result = await client.call_tool_mcp('get_buckets', {'scope_token': unbound})
+
+    assert result.is_error
+    assert 'cannot be read' in result.content[0].text
+    assert not connection.carried('kbc_at_scoped')
