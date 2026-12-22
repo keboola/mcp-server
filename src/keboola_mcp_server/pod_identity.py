@@ -6,6 +6,7 @@ The server passes a caller's credential on to other Keboola services, so the ref
 import base64
 import json
 import logging
+import re
 from typing import Final
 
 from starlette.datastructures import Headers
@@ -19,6 +20,9 @@ POD_IDENTITY_REFUSED_CODE: Final[str] = 'auth.podIdentityRefused'
 _SERVICE_ACCOUNT_SUBJECT_PREFIX: Final[str] = 'system:serviceaccount:'
 # A Keboola assertion is not a pod token, although its subject may name a ServiceAccount.
 _ASSERTION_PREFIX: Final[str] = 'kbc_txn_'
+# Commas too: a proxy may join repeated headers into one value.
+_VALUE_SEPARATORS: Final[re.Pattern[str]] = re.compile(r'[\s,]+')
+_CREDENTIAL_FIELDS: Final[tuple[str, ...]] = ('storage_token', 'bearer_token')
 
 
 def is_pod_token(token: str) -> bool:
@@ -38,16 +42,17 @@ def is_pod_token(token: str) -> bool:
 
 
 def _carries_pod_token(headers: Headers) -> bool:
-    """Whether any header that can hold a credential holds a pod token, alone or behind a scheme.
+    """Whether any header that can hold a credential holds a pod token, alone, behind a scheme or in a list.
 
-    Asks `Config` which headers those are, one header at a time, so that every spelling and every repetition is seen.
+    Asks `Config` which names those are, so that every spelling and repetition is seen. Only the name decides: no
+    value is parsed here, so a malformed setting header is answered further in.
     """
     for name, value in headers.items():
-        if name != 'authorization':
-            read = Config().replace_by_headers({name: value})
-            if not (read.storage_token or read.bearer_token):
-                continue
-        if any(is_pod_token(part) for part in value.split()):
+        if name != 'authorization' and not any(
+            Config.count_header_values({name: value}, field) for field in _CREDENTIAL_FIELDS
+        ):
+            continue
+        if any(is_pod_token(part) for part in _VALUE_SEPARATORS.split(value)):
             return True
     return False
 

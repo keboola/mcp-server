@@ -46,6 +46,11 @@ OTHER_JWT = _jwt({'sub': 'user-1'})
         ('a.!!!.c', False),
         ('a.b.c', False),
         ('', False),
+        # One payload of each length modulo three: two of them need base64 padding added.
+        (_jwt({'sub': 'system:serviceaccount:a:b'}), True),
+        (_jwt({'sub': 'system:serviceaccount:a:bc'}), True),
+        (_jwt({'sub': 'system:serviceaccount:a:bcd'}), True),
+        (f"a.{base64.urlsafe_b64encode(b'[' * 100_000).decode()}.c", False),
     ],
 )
 def test_is_pod_token(token: str, expected: bool) -> None:
@@ -102,6 +107,10 @@ async def _serve():
         [('KBC_Bearer_Token', POD)],
         [('X-StorageApi-Token', POD)],
         [('X-StorageApi-Token', f'x Bearer {POD}')],
+        [('X-StorageApi-Token', f'{OTHER_JWT},{POD}')],
+        [('X-StorageApi-Token', f'{OTHER_JWT} {POD}')],
+        [('Authorization', f'Bearer {OTHER_JWT}, Bearer {POD}')],
+        [('X-Workspace-Id', 'abc'), ('X-StorageApi-Token', POD)],
         [('KBC-Storage-Token', POD)],
         [('Storage-Api-Token', POD)],
         [('X-StorageApi-Token', STORAGE_TOKEN), ('X-StorageApi-Token', POD)],
@@ -137,3 +146,14 @@ async def test_other_credentials_work_as_before(downstream, headers) -> None:
 
     assert tools
     assert downstream
+
+
+@pytest.mark.parametrize(
+    'setting', [('X-Workspace-Id', 'abc'), ('X-Workspace-Scope', 'foo'), ('X-Storage-Api-Url', '?x')]
+)
+@pytest.mark.asyncio
+async def test_a_malformed_setting_header_does_not_fail_the_refusal_check(downstream, setting) -> None:
+    async with _serve() as url, httpx.AsyncClient() as client:
+        response = await client.get(f'{url}/health-check', headers=dict([setting]))
+
+    assert response.status_code == 200
