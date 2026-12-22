@@ -46,9 +46,15 @@ credential for the request anyway, Connection re-reads it either way, and there 
 * Connection serves the exchange and the receiving services accept assertions.
 * The two ServiceAccounts hold `internal:auth-bridge:assertion-exchange-credential` and
   `storage:assertion:act`, plus the step-up scopes above.
-* Under an assertion Connection refuses to create a Storage token, so `create_oauth_url` does not work.
+* Under an assertion Connection refuses to create a Storage token, so `create_oauth_url` refuses the call and
+  sends the user to the Keboola UI.
 * Work that stores a credential for later (a job, a data app with Kai) needs its own support in the receiving
   service.
+
+## Follow-up
+
+* Connection lets this server get the token of the OAuth wizard under an assertion, for that one purpose, and
+  `create_oauth_url` works again.
 
 ## Out of scope
 

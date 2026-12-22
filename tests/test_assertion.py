@@ -448,6 +448,17 @@ class TestEntryPoints:
         assert not [r for r in stack.requests if r.url.host.startswith('sync-actions.')]
 
     @pytest.mark.asyncio
+    async def test_oauth_url_is_refused_before_a_token_is_asked_for(self, stack, switch_on) -> None:
+        async with Client(_server()) as mcp_client:
+            result = await mcp_client.call_tool_mcp(
+                'create_oauth_url', {'component_id': 'keboola.ex-gmail', 'config_id': '42'}
+            )
+
+        assert result.isError
+        assert 'Keboola UI' in result.content[0].text
+        assert not [r for r in stack.requests if r.url.path.endswith('/tokens') or 'external' in r.url.host]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ('storage_token', 'subject'),
         [(PAT, PAT), (STORAGE_TOKEN, 'oauth-bearer-secret')],
