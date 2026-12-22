@@ -5,7 +5,10 @@ MODIFY_FLOW_TOOL_NAME = 'modify_flow'
 # Tools allowed before the user has confirmed a project scope. Everything else is blocked with a
 # message telling the assistant to ask the user which projects to work on first (ask-first UX).
 # Shared by mcp.py's ToolsFilteringMiddleware and multiproject.py's MultiProjectMiddleware.
-BOOTSTRAP_TOOLS = {'get_accessible_projects', 'set_project_scope', 'create_project'}
+# The only ones also exempt when writes are refused: they change no Keboola data and are how a conversation gets a
+# usable scope again. `create_project` provisions a project, so it is a write like any other.
+SCOPE_RECOVERY_TOOLS = {'get_accessible_projects', 'set_project_scope'}
+BOOTSTRAP_TOOLS = SCOPE_RECOVERY_TOOLS | {'create_project'}
 
 # The only tools of a session with `X-Workspace-Scope: strict` (see `Config.workspace_scope`). Each of them reads
 # either the pinned workspace or Storage metadata the session's token can see; `search` is left out because it also
