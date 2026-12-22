@@ -340,6 +340,11 @@ async def test_python_js_data_app_prod_and_draft_lifecycle(
         assert prod_output.response == 'created'
         assert prod_output.repo_url is not None
         assert prod_output.branch is None
+        # A new app has no custom domain: its only OIDC callback URL is the `.hub` one.
+        assert prod_output.oidc_callback_url is not None
+        assert '.hub.' in prod_output.oidc_callback_url
+        assert prod_output.oidc_callback_url.endswith('/_proxy/callback')
+        assert prod_output.oidc_callback_urls == [prod_output.oidc_callback_url]
         prod_cfg_id = prod_output.data_app.configuration_id
 
         # Step 2: clone with a fresh credential, make sure `main` exists, push the draft branch.

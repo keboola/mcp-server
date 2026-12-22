@@ -402,22 +402,33 @@ class TestRawKeboolaClient:
             raw_client._raise_for_status(mock_http_response_500)
 
     @pytest.mark.parametrize(
-        ('response_fixture', 'expected_level'),
+        ('response_fixture', 'soft_errors', 'expected_level'),
         [
-            ('mock_http_response_404', 'WARNING'),
-            ('mock_http_response_401', 'WARNING'),
-            ('mock_http_response_500', 'ERROR'),
+            ('mock_http_response_404', False, 'WARNING'),
+            ('mock_http_response_401', False, 'WARNING'),
+            ('mock_http_response_500', False, 'ERROR'),
+            # a best-effort call whose caller falls back: a 404 is expected, nothing is an ERROR
+            ('mock_http_response_404', True, 'DEBUG'),
+            ('mock_http_response_401', True, 'WARNING'),
+            ('mock_http_response_500', True, 'WARNING'),
         ],
     )
     def test_raise_for_status_logs_api_error_by_status_class(
-        self, raw_client: RawKeboolaClient, response_fixture: str, expected_level: str, request, caplog
+        self,
+        raw_client: RawKeboolaClient,
+        response_fixture: str,
+        soft_errors: bool,
+        expected_level: str,
+        request,
+        caplog,
     ):
         """4xx is the caller's/data problem (WARNING); only 5xx is an ERROR. Error details are structured fields."""
+        caplog.set_level(logging.DEBUG)
         response = request.getfixturevalue(response_fixture)
         response.json.return_value = {'error': 'boom', 'code': 'storage.tables.notFound', 'exceptionId': 'exc-1'}
 
         with pytest.raises(httpx.HTTPStatusError):
-            raw_client._raise_for_status(response)
+            raw_client._raise_for_status(response, soft_errors=soft_errors)
 
         records = [r for r in caplog.records if r.getMessage().startswith('API error data')]
         assert [r.levelname for r in records] == [expected_level]
