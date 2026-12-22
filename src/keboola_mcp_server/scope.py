@@ -214,10 +214,26 @@ class SessionScope:
 
 
 async def persist_scope(session_store: 'SessionStore', session_id: str, scope: SessionScope) -> None:
-    """Writes ``scope`` onto the OAuth session row ``session_id`` -- shared by ``set_project_scope``
-    (a fresh confirmation) and ``SessionStateMiddleware.on_request`` (a near-expiry re-mint), so both
-    persist a refreshed ``scoped_token`` the same way."""
+    """Writes the whole of ``scope`` onto the OAuth session row ``session_id``: a confirmation by
+    ``set_project_scope``."""
     await session_store.update_scope(
+        session_id,
+        project_ids=scope.project_ids,
+        read_only=scope.read_only,
+        confirmed=scope.confirmed,
+        scoped_token=scope.scoped_token,
+        scoped_expires_at=(
+            datetime.fromtimestamp(scope.scoped_expires_at, tz=timezone.utc)
+            if scope.scoped_expires_at is not None
+            else None
+        ),
+    )
+
+
+async def persist_scoped_token(session_store: 'SessionStore', session_id: str, scope: SessionScope) -> None:
+    """Writes a re-minted ``scoped_token`` onto the OAuth session row, only while the row still holds the scope
+    the token was minted for. A scope confirmed meanwhile is kept."""
+    await session_store.update_scoped_token(
         session_id,
         project_ids=scope.project_ids,
         read_only=scope.read_only,

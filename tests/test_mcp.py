@@ -1686,8 +1686,8 @@ class TestSessionStateMiddleware:
             result = await SessionStateMiddleware().on_request(context, call_next)
 
         assert result == 'ok'
-        session_store.update_scope.assert_awaited_once()
-        call = session_store.update_scope.await_args
+        session_store.update_scoped_token.assert_awaited_once()
+        call = session_store.update_scoped_token.await_args
         assert call.args == ('session-1',)
         assert call.kwargs['project_ids'] == [18, 83]
         assert call.kwargs['scoped_token'] == 'kbc_at_reminted'

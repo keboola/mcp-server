@@ -83,7 +83,7 @@ from keboola_mcp_server.scope import (
     SCOPE_TOKEN_ARG,
     ScopeTokenUnreadable,
     SessionScope,
-    persist_scope,
+    persist_scoped_token,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
     resolve_scope_key,
@@ -769,7 +769,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     and (oauth_session_id := self._read_oauth_session_id(http_rq)) is not None
                     and server_state.session_store is not None
                 ):
-                    await persist_scope(server_state.session_store, oauth_session_id, scope)
+                    await persist_scoped_token(server_state.session_store, oauth_session_id, scope)
 
             if anonymous:
                 credential_unchanged(config, anonymous_credential)
