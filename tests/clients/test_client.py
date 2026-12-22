@@ -1150,8 +1150,8 @@ class TestKeboolaClientCreate:
     async def test_bare_storage_token_deprecation_warning(
         self, caplog, storage_token: str, bearer_token: str | None, warns: bool
     ) -> None:
-        # Only a bare per-project Storage token presented on its own is deprecated (it stops being accepted on
-        # 1 December 2026); an OAuth session carries a Storage token next to its bearer and a programmatic token
+        # Only a bare per-project Legacy Storage token presented on its own is deprecated; an OAuth session
+        # carries a Storage token next to its bearer and a programmatic token
         # is the replacement. The warning is logged once per process and never contains the token.
         client_module._warn_bare_storage_token.cache_clear()
 
@@ -1170,7 +1170,6 @@ class TestKeboolaClientCreate:
             assert len(messages) == 1
             assert messages[0] == client_module.BARE_STORAGE_TOKEN_DEPRECATION_MESSAGE
             assert storage_token not in messages[0]
-            assert '1 December 2026' in messages[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('project_id', [None, '42', 42], ids=['no_project', 'str_project', 'int_project'])
@@ -1347,7 +1346,7 @@ class TestKeboolaClientCreate:
 
     @pytest.mark.asyncio
     async def test_raises_on_missing_storage_token(self) -> None:
-        with pytest.raises(ValueError, match='Storage API token'):
+        with pytest.raises(ValueError, match='Token is not provided'):
             await KeboolaClient.create(storage_api_url='https://connection.keboola.com', storage_token='')
 
 

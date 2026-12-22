@@ -872,7 +872,7 @@ class WorkspaceManager:
                 raise
             # No workspace is created for such a token either: the workspace reads the whole Storage.
             raise InvalidArgumentError(
-                f'This Storage API token has no access to the "{component_id}" component, which holds the '
+                f'This token has no access to the "{component_id}" component, which holds the '
                 f'MCP workspace, so SQL tools are not available. Use a token that can access that component.'
             ) from e
         for config in configs:
@@ -963,10 +963,10 @@ class WorkspaceManager:
             ):
                 # A workspace without read-only access cannot read any Storage table, so there is no useful fallback.
                 raise InvalidArgumentError(
-                    'SQL tools are not available for this Storage API token: the MCP workspace reads the whole '
+                    'SQL tools are not available for this token: the MCP workspace reads the whole '
                     'Storage, and a token without admin rights and without the "canManageBuckets" permission '
-                    'cannot create a workspace with read-only Storage access. Use an admin token or a token '
-                    'with the "canManageBuckets" permission.'
+                    'cannot create a workspace with read-only Storage access. Use a token with admin '
+                    'rights or the "canManageBuckets" permission.'
                 ) from e
             raise
 

@@ -30,9 +30,8 @@ from keboola_mcp_server.config import deployed_sa_token_path, is_same_stack
 LOG = logging.getLogger(__name__)
 
 BARE_STORAGE_TOKEN_DEPRECATION_MESSAGE = (
-    'A bare per-project Storage API token is deprecated and stops being accepted on 1 December 2026 '
-    '(keboola-mcp-server 2.0.0). Sign in with "keboola-mcp-server login --api-url <stack-url>" or use a Keboola '
-    'programmatic token (kbc_at_/kbc_pat_). See https://help.keboola.com/ai/mcp-server/#migrating-from-a-storage-token'
+    'A bare per-project Legacy Storage token is deprecated. Sign in with "keboola-mcp-server login --api-url <stack-url>" '
+    'or use a Keboola programmatic token (kbc_at_/kbc_pat_). See https://help.keboola.com/ai/mcp-server/#migrating-from-a-storage-token'
 )
 
 
@@ -190,7 +189,7 @@ class KeboolaClient:
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
         if not storage_token:
-            raise ValueError('Storage API token is not provided.')
+            raise ValueError('Token is not provided.')
 
         if bearer_token is None and not is_programmatic_token(storage_token):
             # A bare token on its own; an OAuth session carries its Storage token next to a bearer.
