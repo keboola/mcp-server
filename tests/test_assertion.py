@@ -15,6 +15,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
+from keboola_mcp_server import cli
 from keboola_mcp_server.clients import assertion as assertion_module
 from keboola_mcp_server.clients.assertion import (
     STORAGE_CONFIG_CREATE_SCOPE,
@@ -460,13 +461,19 @@ class TestEntryPoints:
         _assert_no_credential(_services(stack), storage_token, 'oauth-bearer-secret')
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('mint_succeeds', [True, False])
-    async def test_preview_of_a_read_only_session(self, stack, switch_on, monkeypatch, mint_succeeds) -> None:
+    @pytest.mark.parametrize(
+        ('mint_succeeds', 'exchange_status'), [(True, 200), (False, 200), (True, 401)], ids=['ok', 'no_token', '401']
+    )
+    async def test_preview_of_a_read_only_session(
+        self, stack, switch_on, monkeypatch, mint_succeeds, exchange_status
+    ) -> None:
+        if exchange_status != 200:
+            stack.refuse_with = httpx.Response(exchange_status)
         scope = _scope(123, read_only=True, scoped=False)
         monkeypatch.setattr(SessionStateMiddleware, '_read_persisted_oauth_scope', classmethod(lambda *_: scope))
         _mint(monkeypatch, succeeds=mint_succeeds)
         config = Config(storage_api_url=STACK, storage_token=PAT, project_id='123')
-        app = Starlette()
+        app = Starlette(exception_handlers=cli._exception_handlers)
         app.state.server_state = ServerState(config=config, runtime_info=ServerRuntimeInfo(transport='stdio'))
         tools = await create_server(config, runtime_info=app.state.server_state.runtime_info).list_tools(
             run_middleware=False
@@ -488,7 +495,10 @@ class TestEntryPoints:
         with TestClient(app, raise_server_exceptions=False) as http:
             response = http.post('/preview/configuration', json=body)
 
-        if mint_succeeds:
+        if exchange_status != 200:
+            assert response.status_code == exchange_status
+            assert stack.downstream == []
+        elif mint_succeeds:
             _assert_only_assertions_of(stack, SCOPED)
         else:
             assert response.status_code == 403
