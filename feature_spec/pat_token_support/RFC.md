@@ -772,9 +772,11 @@ inbound token would therefore silently drop the persisted scope on every Kai-sid
   scoped project is no longer reachable), the scope is unreadable. Projects *added* to the token's
   reach never invalidate an existing scope, since the subset relation still holds.
 - **An unreadable scope is never "no scope".** A failed lookup or a lost project refuses every tool
-  but the two bootstrap ones: the scope is neither forgotten nor narrowed, so a confirmed read-only
-  scope cannot turn into a writable session. `get_accessible_projects` → `set_project_scope` replaces
-  it. An expired token is reported as such.
+  but `get_accessible_projects` and `set_project_scope`: the scope is neither forgotten nor narrowed,
+  so a confirmed read-only scope cannot turn into a writable session. Those two replace it. An expired
+  token is reported as such.
+- **`create_project` is a write.** It is refused with an unreadable scope, with an unresolved person
+  and under a confirmed read-only scope, although it needs no scope to run otherwise.
 - **A stored scope wins over a resent `scope_token`**, which may be older and wider.
 - **Personal access tokens** (`kbc_pat_`): introspection refuses them, so the person comes from
   `callingCredential.person.id` of `tokens/verify` in the request's project; the stored scope is then
@@ -1150,7 +1152,8 @@ against both a minimal repro and FastMCP's actual app-construction shape):
 - `mcp.py`'s `_read_persisted_kai_scope` (the one Postgres-touching path reachable **without**
   OAuth configured -- Kai's own header-token sessions) fails closed: when the lookup fails
   (introspection or database) or the stored scope names a project the token no longer reaches,
-  every tool call except the bootstrap tools is refused. "No scope" would run a write tool in a
+  every tool call except `get_accessible_projects` and `set_project_scope` is refused. "No scope" would run
+  a write tool in a
   conversation whose user confirmed a read-only scope.
 - `cli.py`'s `_exception_handlers` still gains a `DatabaseUnavailableError: ...503` entry, kept as
   a secondary, defense-in-depth path: it correctly covers a `DatabaseUnavailableError` raised
