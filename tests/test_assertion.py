@@ -191,6 +191,7 @@ class TestExchange:
         ('answer', 'status', 'message'),
         [
             (httpx.Response(401, json={'code': 'x'}), 401, 'status 401'),
+            (httpx.Response(401, json={'code': 'manage.assertion.caller'}), 401, r'\(status 401\)\.$'),
             (httpx.Response(403, text='nope'), 403, 'status 403'),
             (httpx.Response(400, json={'code': 'manage.assertion.projectRequired'}), 400, 'set_project_scope'),
             (httpx.Response(500), 502, 'status 500'),
@@ -886,12 +887,17 @@ class TestSubject:
             assert stack.requests == []
 
 
-def _counting_mint(monkeypatch: pytest.MonkeyPatch, *, status: int = 200, lifetime: int = 3600) -> list[str]:
-    """Fakes the token exchange, answering `status`. Returns the tokens it issued."""
+def _counting_mint(
+    monkeypatch: pytest.MonkeyPatch, *, status: int = 200, lifetime: int = 3600, attempts: list | None = None
+) -> list[str]:
+    """Fakes the token exchange, answering `status`. Returns the tokens it issued; `attempts` collects the projects
+    of every call."""
     minted: list[str] = []
 
     async def _exchange_scoped_token(url, *, subject_token, project_ids, read_only):
         assert read_only is True
+        if attempts is not None:
+            attempts.append(project_ids)
         await asyncio.sleep(0)
         if status != 200:
             request = httpx.Request('POST', url)
@@ -956,13 +962,43 @@ class TestReadOnlyTokenReuse:
             _assert_only_assertions_of(stack, minted[2])
 
     @pytest.mark.asyncio
-    async def test_a_refused_token_is_not_reused(self, stack, switch_on, monkeypatch) -> None:
+    async def test_waiting_calls_share_a_failed_mint(self, monkeypatch) -> None:
+        attempts: list[list[int]] = []
+        _counting_mint(monkeypatch, status=500, attempts=attempts)
+        cache = ReadOnlyTokenCache()
+
+        async def _ensure(project_id: int) -> None:
+            scope = SessionScope(project_ids=[project_id], read_only=True)
+            bounded = await ensure_read_only_token(
+                scope, parent_token=SESSION, storage_api_url=STACK, cache=cache, conversation_id='conv-1'
+            )
+            assert bounded is scope
+
+        await asyncio.gather(*(_ensure(123) for _ in range(5)))
+        assert attempts == [[123]]
+        # A call that did not wait for the failed mint tries again.
+        await _ensure(123)
+        assert attempts == [[123], [123]]
+        # The failure answers only calls for the projects it was minted for.
+        await asyncio.gather(_ensure(123), _ensure(124))
+        assert attempts[2:] == [[123], [124]]
+
+    @pytest.mark.parametrize(
+        ('code', 'mints'),
+        [
+            ('x', 2),
+            # This server's identity was refused, not the token.
+            ('manage.assertion.caller', 1),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_only_a_refused_token_is_minted_again(self, stack, switch_on, monkeypatch, code, mints) -> None:
         _kai_store(monkeypatch, [123])
         minted = _counting_mint(monkeypatch)
 
         async with Client(_server(**KAI)) as mcp_client:
             await mcp_client.call_tool_mcp('get_buckets', {})
-            stack.refuse_with = httpx.Response(401, json={'code': 'x'})
+            stack.refuse_with = httpx.Response(401, json={'code': code})
             refused = await mcp_client.call_tool_mcp('get_buckets', {})
             stack.refuse_with = None
             stack.requests.clear()
@@ -970,8 +1006,8 @@ class TestReadOnlyTokenReuse:
 
         assert refused.isError
         assert not answered.isError, answered.content[0].text
-        assert len(minted) == 2
-        _assert_only_assertions_of(stack, minted[1])
+        assert len(minted) == mints
+        _assert_only_assertions_of(stack, minted[-1])
 
     @pytest.mark.parametrize('project_ids', [[123], [123, 124]])
     @pytest.mark.asyncio

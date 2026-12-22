@@ -269,6 +269,16 @@ _TOKEN_EXPIRY_MARGIN_SECONDS = 60
 _MAX_CACHED_TOKENS = 10_000
 
 
+@dataclasses.dataclass(eq=False)
+class _Mint:
+    """What the calls minting for one cache key share while any of them is running."""
+
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    failures: int = 0
+    failure: tuple[frozenset[int], Exception] | None = None
+    """The projects of the last failed mint and what it raised."""
+
+
 class ReadOnlyTokenCache:
     """The read-only tokens of Kai conversations, whose stored scope keeps none. Connection limits how many
     tokens a person may be issued, so one is reused for its lifetime.
@@ -280,7 +290,7 @@ class ReadOnlyTokenCache:
 
     def __init__(self) -> None:
         self._tokens: dict[tuple[str, str, bytes], ScopedToken] = {}
-        self._locks: weakref.WeakValueDictionary[tuple[str, str, bytes], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._mints: weakref.WeakValueDictionary[tuple[str, str, bytes], _Mint] = weakref.WeakValueDictionary()
 
     @staticmethod
     def key(storage_api_url: str, conversation_id: str, parent_token: str) -> tuple[str, str, bytes]:
@@ -290,16 +300,26 @@ class ReadOnlyTokenCache:
         self, key: tuple[str, str, bytes], project_ids: list[int], mint: Callable[[], Awaitable[ScopedToken]]
     ) -> ScopedToken:
         """The held token of `key` for exactly `project_ids`, or a new one from `mint`. Concurrent calls of one
-        key mint once."""
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
-        async with lock:
+        key mint once, and those waiting for a mint that fails get its failure."""
+        state = self._mints.get(key)
+        if state is None:
+            state = self._mints[key] = _Mint()
+        failures_before = state.failures
+        async with state.lock:
             token = self._tokens.get(key)
             if token is not None and set(token.project_ids) == set(project_ids) and self._is_fresh(token):
                 return token
             self._tokens.pop(key, None)
-            token = await mint()
+            projects = frozenset(project_ids)
+            # A mint that failed while this call waited answers it too; a later one tries again.
+            if state.failures != failures_before and state.failure is not None and state.failure[0] == projects:
+                raise state.failure[1]
+            try:
+                token = await mint()
+            except Exception as e:
+                state.failures += 1
+                state.failure = projects, e
+                raise
             if token.read_only and self._is_fresh(token):
                 self._prune()
                 self._tokens[key] = token
