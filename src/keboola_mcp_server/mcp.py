@@ -764,9 +764,12 @@ class SessionStateMiddleware(fmw.Middleware):
             # Deployed, non-OAuth, programmatic-token sessions (Kai) carry no MCP-minted
             # identifier and no persistent ctx.session -- kai_session_scope RFC persists their
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
+            # A listing adds no auth round-trips, except with assertions: without the scope it would exchange
+            # the writable parent of a read-only conversation.
+            kai_unreadable = False
             if (
                 scope is None
-                and not is_list
+                and (not is_list or assertion_enabled())
                 and config.conversation_id
                 and deployed_sa_token_path()
                 and self._oauth_access_token(http_rq) is None
@@ -779,6 +782,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     # The bootstrap tools are how the conversation gets a readable scope again.
                     if context.method == 'tools/call' and context.message.name not in BOOTSTRAP_TOOLS:
                         raise
+                    kai_unreadable = True
             # Local sessions are scoped at `login` time now (see the "Security hardening" RFC
             # increment) -- a persisted choice, once one exists, is used as a confirmed scope with
             # no ask-first gate needed. Only a credential predating this choice (or a token
@@ -851,7 +855,10 @@ class SessionStateMiddleware(fmw.Middleware):
                         session_id = self._read_oauth_session_id(http_rq)
                         if session_id is not None and server_state.session_store is not None:
                             await persist_scope(server_state.session_store, session_id, cast(SessionScope, scope))
-                grant = exchange_grant(broker, scope, parent_token=parent_token)
+                if kai_unreadable and context.method != 'tools/call':
+                    grant = AssertionGrant(broker, refusal=str(KaiScopeUnreadable()))
+                else:
+                    grant = exchange_grant(broker, scope, parent_token=parent_token)
 
             # A read-only confirmed scope is enforced locally too (not just by the remote scoped
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
@@ -1414,9 +1421,13 @@ class SessionStateMiddleware(fmw.Middleware):
                         project_ids=scope.project_ids,
                         read_only=scope.read_only,
                     )
-                    scope = dataclasses.replace(
-                        scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at
-                    )
+                    if assertion_enabled() and scope.read_only and not minted.read_only:
+                        LOG.warning('The re-minted token of a read-only scope is writable; dropping it.')
+                        scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+                    else:
+                        scope = dataclasses.replace(
+                            scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at
+                        )
                 except Exception as e:
                     # Don't break the session if re-minting fails -- the caller keeps using the
                     # (possibly already-expired) scoped_token, same failure mode as before this fix.

@@ -37,7 +37,7 @@ ASSERTION_SWITCH_ENV = 'KEBOOLA_MCP_ASSERTION_ENABLED'
 def assertion_enabled() -> bool:
     """
     Whether this server exchanges the caller's credential for an assertion at the entry and sends only the
-    assertion downstream (DMD-3510, RFC D100). Off unless set. Turn it on only where Connection offers the
+    assertion downstream. Off unless set. Turn it on only where Connection offers the
     exchange and the receiving services accept assertions.
 
     Deployment-level only: read from the process environment, never from per-request config.

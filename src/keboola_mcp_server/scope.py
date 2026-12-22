@@ -261,6 +261,9 @@ async def ensure_read_only_token(
     except Exception as e:
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
         return scope
+    if not minted.read_only:
+        LOG.warning('Asked for a read-only scoped token and got a writable one; not using it.')
+        return scope
     return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
 
 

@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import logging
 from typing import Any, cast
 
@@ -20,7 +21,7 @@ from keboola_mcp_server.mcp import (
     WorkspaceScopeError,
     project_has_semantic_models,
 )
-from keboola_mcp_server.scope import ensure_read_only_token, exchange_grant
+from keboola_mcp_server.scope import KaiScopeUnreadable, ensure_read_only_token, exchange_grant
 from keboola_mcp_server.tools import data_apps as data_app_tools
 from keboola_mcp_server.tools.components import tools as components_tools
 from keboola_mcp_server.tools.components.model import ConfigParamUpdate, TfParamUpdate
@@ -325,7 +326,19 @@ async def preview_config_diff(rq: Request) -> Response:
     broker = server_state.assertion_broker(config.storage_api_url, rq) if config.storage_token else None
     if broker is not None:
         parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
-        scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
+        try:
+            scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state)
+        except KaiScopeUnreadable as e:
+            return JSONResponse(status_code=403, content={'message': str(e)})
+        # As for a tool call, the confirmed scope bounds the project, not the caller's header.
+        if scope is not None and scope.project_ids:
+            if not config.project_id:
+                config = dataclasses.replace(config, project_id=str(scope.active_project_id))
+            elif config.project_id not in {str(p) for p in scope.project_ids}:
+                return JSONResponse(
+                    status_code=403,
+                    content={'message': f'Project {config.project_id} is outside the confirmed scope of this session.'},
+                )
         scope = await ensure_read_only_token(
             scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
         )

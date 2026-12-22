@@ -721,6 +721,9 @@ async def set_project_scope(
             confirmed=True,
         )
         connection_enforces_read_only = minted.read_only
+        # With assertions the scoped token is the whole bound, so a writable one cannot serve a read-only scope.
+        if client.uses_assertions and read_only and not minted.read_only:
+            scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
     except Exception as e:
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 401, 403):
             # Client error (bad project_ids, invalid/insufficient token): the input or auth is wrong,

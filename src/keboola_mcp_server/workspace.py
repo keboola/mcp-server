@@ -244,6 +244,16 @@ class _Workspace(abc.ABC):
         # TODO: use a pydantic class for the 'table' param
         pass
 
+    async def _polled_job_status(self, job_id: str) -> JsonDict:
+        """The status of a running query. With assertions a poll can fail because the assertion could not be
+        renewed; the query is then cancelled rather than left running."""
+        try:
+            return await self._qsclient.get_job_status(job_id)
+        except Exception:
+            if self._client.uses_assertions:
+                await self._cancel_job_with_timeout(job_id, reason='Polling the query failed')
+            raise
+
     async def _cancel_job_with_timeout(self, job_id: str, reason: str) -> tuple[bool, bool]:
         """
         Cancel a query job and poll until cancellation is confirmed.
@@ -350,7 +360,7 @@ class _Workspace(abc.ABC):
                     raise
                 except Exception as exc:
                     LOG.warning(f'on_job_submitted callback raised for job_id={job_id}: {exc!r} — continuing')
-            while (job_status := await self._qsclient.get_job_status(job_id)) and job_status['status'] not in [
+            while (job_status := await self._polled_job_status(job_id)) and job_status['status'] not in [
                 'completed',
                 'failed',
                 'canceled',

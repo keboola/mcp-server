@@ -1,4 +1,4 @@
-"""Assertions of the caller's credential (DMD-3510, RFC object-level authorization D97/D100).
+"""Assertions of the caller's credential.
 
 This server is an entry service: it shows the caller's credential to Connection, gets a short-lived
 assertion bound to one project, and sends only the assertion to the services behind it. The wire
@@ -32,18 +32,23 @@ LOG = logging.getLogger(__name__)
 
 # The value of Connection's closed list of purposes that names this server.
 PURPOSE = 'mcpServer'
-# The header naming a right of this service that the person's role does not give (D100, rule b).
+# The header naming a right of this service that the person's role does not give.
 SERVICE_SCOPE_HEADER = 'X-KBC-Service-Scope'
 STORAGE_CONFIG_CREATE_SCOPE = 'storage:config:create'
 STORAGE_EVENTS_CREATE_SCOPE = 'storage:events:create'
 STORAGE_WORKSPACE_CREATE_SCOPE = 'storage:workspace:create'
 # An assertion this close to its expiry is exchanged again. Covers the transport's retry backoff.
 RENEW_BEFORE_EXPIRY_SECONDS = 60
+# Waits before repeating an exchange that could not reach Connection or got a gateway error.
+RETRY_DELAYS_SECONDS = (0.5, 1.0)
 ASSERTION_PREFIX = 'kbc_txn_'
 PROJECT_REQUIRED_CODE = 'manage.assertion.projectRequired'
 
 _EXCHANGE_ENDPOINT = 'manage/internal/auth-bridge/assertions/exchange'
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+_RETRY_STATUSES = frozenset(
+    {int(HTTPStatus.BAD_GATEWAY), int(HTTPStatus.SERVICE_UNAVAILABLE), int(HTTPStatus.GATEWAY_TIMEOUT)}
+)
 _PASS_THROUGH_STATUSES = frozenset(
     {int(HTTPStatus.BAD_REQUEST), int(HTTPStatus.UNAUTHORIZED), int(HTTPStatus.FORBIDDEN)}
 )
@@ -125,15 +130,7 @@ class AssertionExchanger:
             body['projectId'] = project_id
 
         requested_at = time.monotonic()
-        try:
-            response = await self._client().post(self._url, headers=headers, json=body)
-        except httpx.HTTPError as e:
-            # Not chained: the request object carries the credential.
-            raise AssertionExchangeError(
-                f'Could not reach Connection to exchange the credential ({type(e).__name__}).',
-                status_code=int(HTTPStatus.BAD_GATEWAY),
-            ) from None
-
+        response = await self._post(headers, body)
         if response.status_code != HTTPStatus.OK:
             raise self._refusal(response)
 
@@ -152,6 +149,25 @@ class AssertionExchanger:
                 status_code=int(HTTPStatus.BAD_GATEWAY),
             ) from None
         return Assertion(token=token, project_id=bound_project_id, expires_at=requested_at + expires_in)
+
+    async def _post(self, headers: dict[str, str], body: dict[str, object]) -> httpx.Response:
+        """Sends the exchange, repeating it after a transient failure; it changes nothing in Connection."""
+        delays = iter(RETRY_DELAYS_SECONDS)
+        while True:
+            delay = next(delays, None)
+            try:
+                response = await self._client().post(self._url, headers=headers, json=body)
+            except httpx.HTTPError as e:
+                if delay is None or not isinstance(e, httpx.TransportError):
+                    # Not chained: the request object carries the credential.
+                    raise AssertionExchangeError(
+                        f'Could not reach Connection to exchange the credential ({type(e).__name__}).',
+                        status_code=int(HTTPStatus.BAD_GATEWAY),
+                    ) from None
+            else:
+                if delay is None or response.status_code not in _RETRY_STATUSES:
+                    return response
+            await asyncio.sleep(delay)
 
     @staticmethod
     def _refusal(response: httpx.Response) -> AssertionExchangeError:
