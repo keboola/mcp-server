@@ -6,6 +6,7 @@ and other utilities for the MCP server.
 """
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import inspect
@@ -36,6 +37,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from keboola_mcp_server.anonymous_entry import (
+    carries_a_credential,
     credential_unchanged,
     is_anonymous_entry,
     only_provisioned_credential,
@@ -84,6 +86,7 @@ from keboola_mcp_server.scope import (
     KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
     PAT_WRITES_REFUSAL,
+    REQUEST_TOKEN_KEY,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
     WRITES_REFUSED_KEY,
@@ -702,6 +705,9 @@ class SessionStateMiddleware(fmw.Middleware):
 
             if http_rq := get_http_request_or_none():
                 config = self.apply_request_config(http_rq, config, own_stack_storage_api_url=own_stack_storage_api_url)
+            # stdio serves one person, whose stored login is kept fresh in place of the token taken from it at
+            # startup. Over HTTP the token a request arrives with is never replaced.
+            stored_login_wins = http_rq is None
             # Whether this request came in on the unauthenticated endpoint. Every "find this session
             # a credential" path below is skipped for one, because each of them would lend it an
             # identity belonging to somebody else: the operator's own token, or the local user's
@@ -723,7 +729,7 @@ class SessionStateMiddleware(fmw.Middleware):
             # read it without a network refresh. No-op when a token is provided or on the deployed
             # server (KBC_KUBERNETES_TOKEN_PATH set).
             if not anonymous:
-                config = await self._maybe_use_stored_session(config, refresh=not is_list)
+                config = await self.use_stored_login(config, http_rq, refresh=not is_list)
 
             # In-conversation multi-project scope is carried by the caller as the `scope_token` tool
             # argument (see SessionScope.to_token/from_token) rather than read back from
@@ -780,10 +786,12 @@ class SessionStateMiddleware(fmw.Middleware):
             # no ask-first gate needed. Only a credential predating this choice (or a token
             # supplied directly, never run through `login`) falls through to the old
             # auto-lease-then-ask-first default below.
-            if scope is None and not config.project_id and not is_list and not anonymous:
+            # The projects chosen at login belong to the login, not to a caller with its own token.
+            login_applies = stored_login_wins or self._is_stored_login_token(config)
+            if scope is None and not config.project_id and not is_list and not anonymous and login_applies:
                 scope = await self._read_persisted_login_scope(config)
             if scope is None and not config.project_id and not is_list and not anonymous:
-                scope = await self._autolease_default_scope(config)
+                scope = await self._autolease_default_scope(config, stored_login_wins=stored_login_wins)
             # A project provisioned by `create_project` on this (deployed) server keeps its
             # credentials in the session store, not in the caller's hands -- the caller only echoes
             # the row's handle inside `scope_token`. Resolve it into a usable token before anything
@@ -800,9 +808,14 @@ class SessionStateMiddleware(fmw.Middleware):
                 if anonymous
                 else None
             )
+            request_token: str | None = None
             if not is_list:
+                if not stored_login_wins and self._is_local_programmatic(config):
+                    request_token = strip_bearer(cast(str, config.storage_token))
                 scoped_token_before = scope.scoped_token if scope is not None else None
-                config, scope = await self._resolve_local_tokens(config, scope, anonymous=anonymous)
+                config, scope = await self._resolve_local_tokens(
+                    config, scope, anonymous=anonymous, stored_login_wins=stored_login_wins
+                )
                 # _resolve_local_tokens re-mints a near-expiry scoped_token for OAuth/deployed
                 # sessions too (not just local ones) -- persist the refresh to the OAuth session row
                 # immediately, so it's not silently re-attempted (and re-written) on every single
@@ -847,6 +860,8 @@ class SessionStateMiddleware(fmw.Middleware):
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
+            if request_token:
+                state[REQUEST_TOKEN_KEY] = request_token
             if kai_stored:
                 state[KAI_STORED_SCOPE_KEY] = True
             if writes_refused:
@@ -1013,10 +1028,13 @@ class SessionStateMiddleware(fmw.Middleware):
         # A programmatic bearer token (kbc_at_/kbc_pat_) is sent as `Authorization: Bearer <token>`,
         # never as a Storage-token header/alias -- `Config.replace_by` above has no way to route it
         # into `storage_token` (`Authorization` matches no field name or alias). Read it here, but
-        # only into an otherwise-empty slot and only when it actually looks like one of these
-        # tokens, so this never overrides an explicit X-Storage-(Api-)Token or forwards an unrelated
-        # bearer scheme downstream as if it were a Storage token.
-        if not config.storage_token and is_programmatic_token(auth_header := http_rq.headers.get('Authorization')):
+        # only when the request has no Storage token header of its own and only when it actually looks
+        # like one of these tokens, so this never overrides an explicit X-Storage-(Api-)Token or forwards
+        # an unrelated bearer scheme downstream as if it were a Storage token. It does stand above a token
+        # the server was configured with: the caller's own credential wins.
+        if not Config().replace_by_headers(http_rq.headers).storage_token and is_programmatic_token(
+            auth_header := http_rq.headers.get('Authorization')
+        ):
             config = dataclasses.replace(config, storage_token=strip_bearer(auth_header))
 
         # A workspace pin (`workspace_id`/`workspace_schema`) configured on the server fences
@@ -1277,6 +1295,23 @@ class SessionStateMiddleware(fmw.Middleware):
         )
 
     @classmethod
+    async def use_stored_login(cls, config: Config, http_rq: Request | None, *, refresh: bool = True) -> Config:
+        """`_maybe_use_stored_session`, but not for an HTTP request which presents a credential of any kind: the
+        stored login is the host's, and one request never carries both.
+        """
+        if http_rq is not None and carries_a_credential(http_rq.headers):
+            return config
+        return await cls._maybe_use_stored_session(config, refresh=refresh)
+
+    @staticmethod
+    def _is_stored_login_token(config: Config) -> bool:
+        """Whether the request runs on the access token of the stored login."""
+        if not config.storage_token or not config.storage_api_url or deployed_sa_token_path():
+            return False
+        tokens = load_tokens(config.storage_api_url)
+        return tokens is not None and tokens.access_token == strip_bearer(config.storage_token)
+
+    @classmethod
     async def _maybe_use_stored_session(cls, config: Config, *, refresh: bool = True) -> Config:
         """Populate the token from the stored PKCE session for a local, tokenless request.
 
@@ -1326,7 +1361,7 @@ class SessionStateMiddleware(fmw.Middleware):
         return SessionScope(project_ids=tokens.project_ids, read_only=tokens.read_only, confirmed=True)
 
     @classmethod
-    async def _autolease_default_scope(cls, config: Config) -> 'SessionScope | None':
+    async def _autolease_default_scope(cls, config: Config, *, stored_login_wins: bool = True) -> 'SessionScope | None':
         """
         Default to multi-project mode: scope the session to ALL accessible projects.
 
@@ -1338,10 +1373,10 @@ class SessionStateMiddleware(fmw.Middleware):
         """
         if not cls._is_local_programmatic(config):
             return None
-        try:
-            parent = await get_access_token(config.storage_api_url)
-        except RuntimeError:
-            parent = strip_bearer(config.storage_token)
+        parent = strip_bearer(config.storage_token)
+        if stored_login_wins:
+            with contextlib.suppress(RuntimeError):
+                parent = await get_access_token(config.storage_api_url)
         try:
             introspection = await introspect_token(config.storage_api_url, subject_token=parent)
         except Exception as e:
@@ -1363,7 +1398,12 @@ class SessionStateMiddleware(fmw.Middleware):
 
     @classmethod
     async def _resolve_local_tokens(
-        cls, config: Config, scope: 'SessionScope | None', *, anonymous: bool = False
+        cls,
+        config: Config,
+        scope: 'SessionScope | None',
+        *,
+        anonymous: bool = False,
+        stored_login_wins: bool = True,
     ) -> 'tuple[Config, SessionScope | None]':
         """
         For local (non-deployed) programmatic-token sessions, keep tokens fresh during usage.
@@ -1423,11 +1463,12 @@ class SessionStateMiddleware(fmw.Middleware):
         # Strip any inbound `Bearer ` scheme; introspect/exchange helpers add the scheme themselves,
         # so a pre-prefixed token would produce an `Authorization: Bearer Bearer …` header.
         parent = strip_bearer(config.storage_token)
-        try:
-            # Refreshes (and persists the rotated pair) when near expiry; raises if no stored creds.
-            parent = await get_access_token(config.storage_api_url)
-        except RuntimeError:
-            pass  # token supplied directly (no PKCE login) — use it as-is
+        if stored_login_wins:
+            try:
+                # Refreshes (and persists the rotated pair) when near expiry; raises if no stored creds.
+                parent = await get_access_token(config.storage_api_url)
+            except RuntimeError:
+                pass  # token supplied directly (no PKCE login) — use it as-is
 
         token = parent
         project_id = config.project_id

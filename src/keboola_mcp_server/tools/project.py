@@ -38,6 +38,7 @@ from keboola_mcp_server.resources.prompts import get_project_system_prompt
 from keboola_mcp_server.scope import (
     KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
+    REQUEST_TOKEN_KEY,
     SCOPE_KEY,
     ProjectIdArg,
     SessionScope,
@@ -547,7 +548,7 @@ async def get_accessible_projects(
     instructions grouped by dialect.
     """
     client = KeboolaClient.from_state(ctx.session.state)
-    subject_token = await _parent_subject_token(client)
+    subject_token = ctx.session.state.get(REQUEST_TOKEN_KEY) or await _parent_subject_token(client)
     introspection = await introspect_token(client.storage_api_url, subject_token=subject_token)
 
     scope = ctx.session.state.get(SCOPE_KEY)
@@ -676,7 +677,7 @@ async def set_project_scope(
     which persist the confirmed scope server-side instead -- `scope_token` is null there.
     """
     client = KeboolaClient.from_state(ctx.session.state)
-    parent_token = await _parent_subject_token(client)
+    parent_token = ctx.session.state.get(REQUEST_TOKEN_KEY) or await _parent_subject_token(client)
 
     # Distinguish "omit/null" (scope to all) from an explicit empty list, which is almost certainly a
     # caller mistake and must not silently broaden the scope to every project.

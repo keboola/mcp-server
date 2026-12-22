@@ -234,6 +234,8 @@ This opens your browser to sign in to Keboola, then saves the stack-wide session
 
 When you start the server over **stdio in an interactive terminal** with no stored session, it runs this browser login automatically on first start. MCP clients (Claude, Cursor, …) launch the server in the background where a browser can't open, so run `login` once yourself first.
 
+Over **HTTP**, a request that carries a credential of its own runs on that credential only; the stored session serves requests that carry none. Over stdio, which serves one person, the stored session is used even when `KBC_STORAGE_TOKEN` is also set.
+
 #### Starting without a Keboola account
 
 You can also start the server with only `KBC_STORAGE_API_URL` and no credentials at all. It comes up in *bootstrap mode*: tools that need Keboola access explain how to get a credential, and one tool works without one — `create_project`. It creates a new Keboola project, signs the session in to it, and returns a confirmation URL. Opening that URL in a browser and signing in makes the project permanently yours; until then it is temporary and Keboola may reclaim it, and once you confirm, the session the tool created is revoked and you continue with your own `login`.

@@ -46,6 +46,10 @@ ProjectIdArg = Annotated[
 # have no session row to persist against -- those keep relying on scope_token.
 OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 
+# The programmatic token of an HTTP request to a local server, kept beside the clients: they may carry a token
+# narrowed from it.
+REQUEST_TOKEN_KEY = 'request_token'
+
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
 

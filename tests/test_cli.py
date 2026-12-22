@@ -96,6 +96,16 @@ class TestLocalLoginFallback:
         auth_login.ensure_access_token.assert_awaited_once_with(STACK, allow_interactive=False)
 
     @pytest.mark.asyncio
+    async def test_makes_sure_of_the_login_without_keeping_its_token(self, monkeypatch) -> None:
+        monkeypatch.setattr(auth_login, 'ensure_access_token', AsyncMock(return_value='kbc_at_x'))
+        config = Config(storage_api_url=STACK)
+
+        result = await _local_login_fallback(config, allow_interactive=False, keep_token=False)
+
+        assert result is config
+        auth_login.ensure_access_token.assert_awaited_once_with(STACK, allow_interactive=False)
+
+    @pytest.mark.asyncio
     async def test_noop_when_token_already_set(self, monkeypatch) -> None:
         ensure = AsyncMock()
         monkeypatch.setattr(auth_login, 'ensure_access_token', ensure)

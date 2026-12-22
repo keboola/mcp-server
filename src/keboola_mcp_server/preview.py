@@ -311,6 +311,7 @@ async def preview_config_diff(rq: Request) -> Response:
         )
     except WorkspaceScopeError as e:
         return JSONResponse(status_code=403, content={'message': str(e)})
+    config = await SessionStateMiddleware.use_stored_login(config, rq)
     if config.is_strict_workspace_scope and preview_rq.tool_name not in STRICT_WORKSPACE_SCOPE_TOOLS:
         LOG.info(f'[preview_config_diff] Tool authorization denied (strict workspace scope): {preview_rq.tool_name}')
         return JSONResponse(
