@@ -27,9 +27,11 @@ from keboola_mcp_server.config import (
 from keboola_mcp_server.elicitation import UrlElicitationMiddleware
 from keboola_mcp_server.errors import SanitizedLoggingMiddleware, ValidationErrorMiddleware
 from keboola_mcp_server.mcp import (
+    DEFAULT_SESSION_EXPIRY_WARNING_DAYS,
     DirectoryProfileMiddleware,
     KeboolaMcpServer,
     ServerState,
+    SessionExpiryNoticeMiddleware,
     SessionStateMiddleware,
     ToolsFilteringMiddleware,
 )
@@ -306,6 +308,20 @@ def _resource_binding_mode(raw: str | None) -> Literal['log', 'enforce']:
     return cast(Literal['log', 'enforce'], (raw or 'log').strip().lower())
 
 
+def _session_expiry_warning_days(raw: str | None) -> int:
+    """`KBC_OAUTH_SESSION_EXPIRY_WARNING_DAYS`: the default when unset, 0 for no notice; anything else that is not a
+    non-negative integer fails the start instead of silently turning the notice off."""
+    if raw is None or not raw.strip():
+        return DEFAULT_SESSION_EXPIRY_WARNING_DAYS
+    try:
+        days = int(raw.strip())
+    except ValueError:
+        days = -1
+    if days < 0:
+        raise ValueError(f'KBC_OAUTH_SESSION_EXPIRY_WARNING_DAYS must be a non-negative integer, got {raw!r}.')
+    return days
+
+
 def create_server(
     config: Config,
     *,
@@ -433,6 +449,8 @@ def create_server(
         auth=oauth_provider,
         middleware=[
             SanitizedLoggingMiddleware(log_level=logging.DEBUG),
+            # Outside every middleware that builds or merges a result, so the notice lands on the final one.
+            SessionExpiryNoticeMiddleware(_session_expiry_warning_days(config.oauth_session_expiry_warning_days)),
             # Ahead of SessionStateMiddleware: a plugin session's call to an excluded tool is refused before any
             # session state, token or project work. It reads only the request's authenticated user.
             DirectoryProfileMiddleware(),

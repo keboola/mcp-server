@@ -33,6 +33,30 @@ async def test_create_and_get_by_access_token(store) -> None:
     assert fetched.kbc_access_token == 'kbc_at_secret'
 
 
+async def test_kbc_refresh_expires_at_is_unset_until_recorded_and_survives_a_rotation(store) -> None:
+    access_token, _rt, session = await store.create(
+        client_id='claude.ai',
+        user_email=None,
+        kbc_access_token='kbc_at_secret',
+        kbc_refresh_token='kbc_rt_secret',
+        kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    assert session.kbc_refresh_expires_at is None
+
+    refresh_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+    await store.set_kbc_refresh_expires_at(session.id, refresh_expires_at)
+    await store.rotate_kbc_tokens(
+        session.id,
+        kbc_access_token='kbc_at_new',
+        kbc_refresh_token='kbc_rt_new',
+        kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    fetched = await store.get_by_access_token(access_token)
+    assert fetched is not None
+    assert fetched.kbc_refresh_expires_at == refresh_expires_at
+
+
 async def test_get_by_access_token_unknown_returns_none(store) -> None:
     assert await store.get_by_access_token('does-not-exist') is None
 

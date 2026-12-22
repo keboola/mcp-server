@@ -23,7 +23,9 @@ from starlette.exceptions import HTTPException
 from keboola_mcp_server.auth_login import Introspection, ProjectAccess, ScopedToken
 from keboola_mcp_server.clients.auth_bridge import OAuthTokenExchangeError
 from keboola_mcp_server.oauth import (
+    RECONNECT_MESSAGE,
     DatabaseUnavailableMiddleware,
+    ExpiredSessionMiddleware,
     ProxyRefreshToken,
     SimpleOAuthProvider,
     UntrustedAuthorizeRedirectMiddleware,
@@ -129,6 +131,9 @@ class FakeSessionStore:
             scope_scoped_expires_at=scoped_expires_at,
         )
 
+    async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
+        self._sessions[session_id] = dataclasses.replace(self._sessions[session_id], kbc_refresh_expires_at=expires_at)
+
     async def revoke(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
 
@@ -169,9 +174,211 @@ class TestDatabaseUnavailableMiddleware:
         # DatabaseUnavailableMiddleware -- previously outermost -- now follows it.
         assert middleware[0].cls is UntrustedAuthorizeRedirectMiddleware
         assert middleware[1].cls is DatabaseUnavailableMiddleware
+        assert middleware[2].cls is ExpiredSessionMiddleware
         # The base class's AuthenticationMiddleware/AuthContextMiddleware must still follow --
         # confirms this wraps, rather than replaces, the inherited middleware.
-        assert any(m.cls.__name__ == 'AuthenticationMiddleware' for m in middleware[2:])
+        assert any(m.cls.__name__ == 'AuthenticationMiddleware' for m in middleware[3:])
+
+    @pytest.mark.parametrize(
+        ('request_headers', 'status', 'rewritten'),
+        [
+            # a token was presented and rejected: same 401, a description that says what to do
+            ({'Authorization': 'Bearer dead-token'}, 401, True),
+            # first contact without a token keeps the SDK's text, it is not an ended session
+            ({}, 401, False),
+            # only a rejected token is rewritten
+            ({'Authorization': 'Bearer dead-token'}, 403, False),
+        ],
+        ids=['rejected_token', 'no_token', 'other_status'],
+    )
+    def test_expired_session_middleware_rewrites_only_the_description_of_a_rejected_token(
+        self, request_headers: dict[str, str], status: int, rewritten: bool
+    ) -> None:
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import JSONResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        challenge = 'Bearer error="invalid_token", error_description="Authentication required", resource_metadata="https://mcp/.well-known/oauth-protected-resource"'
+
+        async def endpoint(request):
+            return JSONResponse(
+                {'error': 'invalid_token', 'error_description': 'Authentication required'},
+                status_code=status,
+                headers={'WWW-Authenticate': challenge},
+            )
+
+        app = Starlette(routes=[Route('/mcp', endpoint)], middleware=[Middleware(ExpiredSessionMiddleware)])
+        response = TestClient(app).get('/mcp', headers=request_headers)
+
+        assert response.status_code == status
+        if rewritten:
+            assert response.json() == {'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}
+            assert response.headers['www-authenticate'] == (
+                f'Bearer error="invalid_token", error_description="{RECONNECT_MESSAGE}", '
+                'resource_metadata="https://mcp/.well-known/oauth-protected-resource"'
+            )
+            assert int(response.headers['content-length']) == len(response.content)
+        else:
+            assert response.json()['error_description'] == 'Authentication required'
+            assert response.headers['www-authenticate'] == challenge
+
+    @pytest.mark.parametrize(
+        ('description', 'rewritten'),
+        [
+            ('Authentication required', True),
+            # only the two generic texts are rewritten: any other description is left exactly as it is. (A refused
+            # foreign resource gets the generic text from FastMCP; that case runs through the real stack in
+            # `test_expired_session_middleware_on_the_hosted_stack_...`.)
+            ('Some other invalid_token description', False),
+        ],
+        ids=['sdk_generic', 'non_generic_description'],
+    )
+    def test_expired_session_middleware_handles_a_multi_chunk_401_body(self, description: str, rewritten: bool) -> None:
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import StreamingResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        challenge = f'Bearer error="invalid_token", error_description="{description}"'
+        original = json.dumps({'error': 'invalid_token', 'error_description': description})
+
+        async def endpoint(request):
+            async def chunks():
+                for i in range(0, len(original), 10):
+                    yield original[i : i + 10].encode()
+
+            return StreamingResponse(
+                chunks(), status_code=401, media_type='application/json', headers={'WWW-Authenticate': challenge}
+            )
+
+        app = Starlette(routes=[Route('/mcp', endpoint)], middleware=[Middleware(ExpiredSessionMiddleware)])
+        response = TestClient(app).get('/mcp', headers={'Authorization': 'Bearer dead-token'})
+
+        assert response.status_code == 401
+        if rewritten:
+            # one replacement body, exactly as long as its content-length says: no original chunk follows it
+            assert response.json() == {'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}
+            assert int(response.headers['content-length']) == len(response.content)
+        else:
+            assert response.content.decode() == original
+            assert response.headers['www-authenticate'] == challenge
+
+    @pytest.mark.parametrize(
+        ('request_headers', 'rewritten'),
+        [
+            ({'Authorization': 'Bearer dead-token'}, True),
+            # no credentials and a non-Bearer scheme are not a rejected token: FastMCP's missing-auth challenge stays
+            ({}, False),
+            ({'Authorization': 'Basic Zm9vOmJhcg=='}, False),
+        ],
+        ids=['rejected_bearer', 'no_token', 'basic_scheme'],
+    )
+    def test_expired_session_middleware_rewrites_the_challenge_fastmcp_emits(
+        self, request_headers: dict[str, str], rewritten: bool
+    ) -> None:
+        from fastmcp.server.auth.middleware import RequireAuthMiddleware
+        from pydantic import AnyHttpUrl
+        from starlette.applications import Starlette
+        from starlette.middleware import Middleware
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        async def inner(scope, receive, send):
+            await PlainTextResponse('should not be reached')(scope, receive, send)
+
+        # The same guard FastMCP puts in front of the /mcp endpoint; with no AuthenticationMiddleware in front of it,
+        # every presented bearer token is a rejected one.
+        guarded = RequireAuthMiddleware(
+            inner, [], AnyHttpUrl('https://mcp/.well-known/oauth-protected-resource'), challenge_scopes=['scope']
+        )
+        app = Starlette(routes=[Route('/mcp', guarded)], middleware=[Middleware(ExpiredSessionMiddleware)])
+        response = TestClient(app).get('/mcp', headers=request_headers)
+
+        assert response.status_code == 401
+        challenge = response.headers['www-authenticate']
+        if rewritten:
+            assert response.json() == {'error': 'invalid_token', 'error_description': RECONNECT_MESSAGE}
+            assert challenge.startswith(f'Bearer error="invalid_token", error_description="{RECONNECT_MESSAGE}"')
+            assert 'resource_metadata="https://mcp/.well-known/oauth-protected-resource"' in challenge
+            assert 'scope="scope"' in challenge
+            assert int(response.headers['content-length']) == len(response.content)
+        else:
+            assert 'error=' not in challenge
+            assert RECONNECT_MESSAGE not in challenge
+
+    @pytest.mark.parametrize(
+        ('session_resource', 'known_token', 'rewritten'),
+        [
+            # a revoked or unknown token: the generic rejection is explained as an ended session
+            (None, False, True),
+            # a live session minted for this server is accepted: no 401 at all
+            ('https://mcp/mcp', True, None),
+            # a live session bound to another resource, refused under `enforce`: FastMCP's generic text stays, the
+            # session has not ended
+            ('https://elsewhere.example/mcp', True, False),
+        ],
+        ids=['unknown_token', 'own_resource', 'foreign_resource_enforced'],
+    )
+    @pytest.mark.asyncio
+    async def test_expired_session_middleware_on_the_hosted_stack_tells_an_ended_session_from_a_foreign_resource(
+        self, session_resource: str | None, known_token: bool, rewritten: bool | None
+    ) -> None:
+        from fastmcp.server.auth.middleware import RequireAuthMiddleware
+        from pydantic import AnyHttpUrl
+        from starlette.applications import Starlette
+        from starlette.responses import PlainTextResponse
+        from starlette.routing import Route
+        from starlette.testclient import TestClient
+
+        store = FakeSessionStore()
+        provider = SimpleOAuthProvider(
+            storage_api_url='https://sapi',
+            mcp_server_url='https://mcp',
+            callback_endpoint='/callback',
+            client_id='mcp-server-id',
+            client_secret='mcp-server-secret',
+            server_url='https://oauth',
+            scope='scope',
+            jwt_secret=JWT_KEY,
+            session_store=store,
+            resource_binding='enforce',
+        )
+        token = 'unknown-token'
+        if known_token:
+            token, _rt, _session = await store.create(
+                client_id='claude.ai',
+                user_email=None,
+                kbc_access_token='kbc_at_x',
+                kbc_refresh_token='kbc_rt_x',
+                kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                resource=session_resource,
+            )
+
+        async def inner(scope, receive, send):
+            await PlainTextResponse('reached')(scope, receive, send)
+
+        # The middleware stack and the guard the hosted app runs in front of /mcp: the provider's own bearer
+        # authentication decides, FastMCP's RequireAuthMiddleware writes the 401.
+        guarded = RequireAuthMiddleware(
+            inner, [], AnyHttpUrl('https://mcp/.well-known/oauth-protected-resource'), challenge_scopes=['scope']
+        )
+        app = Starlette(routes=[Route('/mcp', guarded)], middleware=provider.get_middleware())
+        response = TestClient(app).get('/mcp', headers={'Authorization': f'Bearer {token}'})
+
+        if rewritten is None:
+            assert response.status_code == 200
+            return
+        assert response.status_code == 401
+        challenge = response.headers['www-authenticate']
+        assert 'error="invalid_token"' in challenge
+        assert (RECONNECT_MESSAGE in challenge) is rewritten
+        assert (response.json()['error_description'] == RECONNECT_MESSAGE) is rewritten
+        if not rewritten:
+            assert 'Authentication failed' in response.json()['error_description']
 
     @pytest.mark.asyncio
     async def test_translates_database_unavailable_error_to_503(self) -> None:
@@ -2222,6 +2429,9 @@ class TestSimpleOAuthProvider:
         monkeypatch.setattr(
             oauth_module, 'exchange_scoped_token', mock.AsyncMock(side_effect=httpx.ConnectError('unreachable'))
         )
+        refresh_expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+        fetch_refresh_expiry = mock.AsyncMock(return_value=refresh_expires_at)
+        monkeypatch.setattr(oauth_module, 'fetch_refresh_expiry', fetch_refresh_expiry)
 
         client = _OAuthClientInformationFull(redirect_uris=[AnyHttpUrl('http://foo')], client_id='foo-client-id')
         auth_code = _ExtendedAuthorizationCode.model_validate(self.authorization_code())
@@ -2232,6 +2442,9 @@ class TestSimpleOAuthProvider:
         loaded = await oauth_provider.load_access_token(oauth_token.access_token)
         assert loaded is not None
         assert loaded.kbc_access_token == 'kbc_at_new'
+        # The date Connection reports for the end of the session is stored with it.
+        assert fetch_refresh_expiry.await_args.kwargs['access_token'] == 'kbc_at_new'
+        assert loaded.kbc_refresh_expires_at == refresh_expires_at
         # The refresh token is carried on ProxyRefreshToken only, not duplicated onto the (more
         # frequently sent/handled) access token.
         assert not hasattr(loaded, 'kbc_refresh_token')
@@ -2827,6 +3040,8 @@ class TestSimpleOAuthProvider:
         assert exc.value.error == 'invalid_grant'
         # A 401 from Connection is final: the session is ended. Anything transient leaves it for a retry.
         assert (await oauth_provider._session_store.get_by_refresh_token(_rt) is not None) is session_survives
+        # An ended session tells the user to reconnect; a transient failure must not say so.
+        assert (RECONNECT_MESSAGE in (exc.value.error_description or '')) is (not session_survives)
 
     @pytest.mark.asyncio
     async def test_exchange_refresh_token_401_after_concurrent_rotation_completes_the_grant(
@@ -2905,6 +3120,91 @@ class TestSimpleOAuthProvider:
         assert session.id in refresh_logs[0].message
         assert 'kbc_at_fresh' not in refresh_logs[0].message
         assert 'kbc_rt_fresh' not in refresh_logs[0].message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('preset', 'lookup', 'expected'),
+        [
+            (
+                None,
+                mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc)),
+                datetime(2027, 1, 20, tzinfo=timezone.utc),
+            ),
+            (None, mock.AsyncMock(side_effect=httpx.ConnectError('boom')), None),
+            (None, mock.AsyncMock(return_value=None), None),
+            (
+                datetime(2027, 1, 10, tzinfo=timezone.utc),
+                mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc)),
+                datetime(2027, 1, 10, tzinfo=timezone.utc),
+            ),
+        ],
+        ids=['recorded', 'lookup_fails', 'session_not_listed', 'already_recorded_is_not_looked_up_again'],
+    )
+    async def test_load_access_token_records_a_missing_refresh_expiry_on_refresh(
+        self,
+        oauth_provider: SimpleOAuthProvider,
+        monkeypatch: pytest.MonkeyPatch,
+        preset: datetime | None,
+        lookup: mock.AsyncMock,
+        expected: datetime | None,
+    ):
+        # A session from before the date was stored gets it at its next refresh; a failing lookup never fails the
+        # request. A session that already has the date never calls Connection for it again.
+        from keboola_mcp_server import oauth as oauth_module
+        from keboola_mcp_server.auth_login import TokenSet
+
+        access_token, _rt, session = await oauth_provider._session_store.create(
+            client_id='foo-client-id',
+            user_email=None,
+            kbc_access_token='kbc_at_stale',
+            kbc_refresh_token='kbc_rt_stale',
+            kbc_access_expires_at=datetime.now(timezone.utc),
+        )
+        if preset is not None:
+            await oauth_provider._session_store.set_kbc_refresh_expires_at(session.id, preset)
+
+        async def _fake_refresh_tokens(storage_api_url: str, *, refresh_token: str, transport=None):
+            return TokenSet(access_token='kbc_at_fresh', refresh_token='kbc_rt_fresh', expires_at=time.time() + 3600)
+
+        monkeypatch.setattr(oauth_module, 'refresh_tokens', _fake_refresh_tokens)
+        monkeypatch.setattr(oauth_module, 'fetch_refresh_expiry', lookup)
+
+        loaded = await oauth_provider.load_access_token(access_token)
+
+        assert loaded is not None
+        if preset is None:
+            assert lookup.await_args.kwargs['access_token'] == 'kbc_at_fresh'
+        else:
+            lookup.assert_not_awaited()
+        assert loaded.kbc_refresh_expires_at == expected
+        stored = await oauth_provider._session_store.get_by_access_token(access_token)
+        assert stored is not None
+        assert stored.kbc_refresh_expires_at == expected
+
+    @pytest.mark.asyncio
+    async def test_load_access_token_without_a_refresh_does_not_look_up_the_refresh_expiry(
+        self, oauth_provider: SimpleOAuthProvider, monkeypatch: pytest.MonkeyPatch
+    ):
+        # The sessions list is audited by Connection: a live token whose date is still unknown must not trigger it on
+        # the /mcp requests that need no refresh; only the hourly refresh looks it up.
+        from keboola_mcp_server import oauth as oauth_module
+
+        access_token, _rt, _session = await oauth_provider._session_store.create(
+            client_id='foo-client-id',
+            user_email=None,
+            kbc_access_token='kbc_at_live',
+            kbc_refresh_token='kbc_rt_live',
+            kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        lookup = mock.AsyncMock(return_value=datetime(2027, 1, 20, tzinfo=timezone.utc))
+        monkeypatch.setattr(oauth_module, 'fetch_refresh_expiry', lookup)
+
+        for _ in range(3):
+            loaded = await oauth_provider.load_access_token(access_token)
+            assert loaded is not None
+            assert loaded.kbc_refresh_expires_at is None
+
+        lookup.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
