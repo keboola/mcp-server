@@ -44,8 +44,9 @@ RENEW_BEFORE_EXPIRY_SECONDS = 60
 RETRY_DELAYS_SECONDS = (0.5, 1.0)
 ASSERTION_PREFIX = 'kbc_txn_'
 PROJECT_REQUIRED_CODE = 'manage.assertion.projectRequired'
-# Connection refuses this server's own identity, which says nothing about the caller's credential.
-CALLER_REFUSED_CODE = 'manage.assertion.caller'
+# The only 401 that is about the caller's credential. Any other one, with or without a code, refuses this
+# server's own identity.
+CREDENTIAL_REFUSED_CODE = 'manage.authBridge.authenticationFailed'
 
 _EXCHANGE_ENDPOINT = 'manage/internal/auth-bridge/assertions/exchange'
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
@@ -189,11 +190,11 @@ class AssertionExchanger:
             answer = None
         code = answer.get('code') if isinstance(answer, dict) else None
         code = code if isinstance(code, str) else None
-        # A pass-through status is about the caller's credential, not about this server.
+        # A status that is not passed through is a failure of this server or of Connection.
         log = LOG.error if mapped == int(HTTPStatus.BAD_GATEWAY) else LOG.warning
         log(f'Credential exchange failed: Connection status {status}, code {code}.')
         message = f'Connection refused to exchange the credential for an assertion (status {status}).'
-        if status == HTTPStatus.UNAUTHORIZED and code != CALLER_REFUSED_CODE:
+        if status == HTTPStatus.UNAUTHORIZED and code == CREDENTIAL_REFUSED_CODE:
             message += ' The session or token has expired or was revoked: sign in again and retry.'
         if code == PROJECT_REQUIRED_CODE:
             message = (
@@ -245,7 +246,7 @@ class AssertionBroker:
                     )
                 except AssertionExchangeError as e:
                     self._failures[key] = (failures + 1, e)
-                    refused = e.status_code == HTTPStatus.UNAUTHORIZED and e.code != CALLER_REFUSED_CODE
+                    refused = e.status_code == HTTPStatus.UNAUTHORIZED and e.code == CREDENTIAL_REFUSED_CODE
                     if refused and (expired := self._on_expired.get(credential)):
                         expired()
                     raise

@@ -190,7 +190,9 @@ class TestExchange:
     @pytest.mark.parametrize(
         ('answer', 'status', 'message'),
         [
-            (httpx.Response(401, json={'code': 'x'}), 401, 'status 401'),
+            (httpx.Response(401, json={'code': 'manage.authBridge.authenticationFailed'}), 401, 'sign in again'),
+            # This server's identity was refused before any code was set.
+            (httpx.Response(401, json={'error': 'Unauthorized'}), 401, r'\(status 401\)\.$'),
             (httpx.Response(401, json={'code': 'manage.assertion.caller'}), 401, r'\(status 401\)\.$'),
             (httpx.Response(403, text='nope'), 403, 'status 403'),
             (httpx.Response(400, json={'code': 'manage.assertion.projectRequired'}), 400, 'set_project_scope'),
@@ -655,7 +657,7 @@ class TestScopeAndExchangeBounds:
 
     @pytest.mark.asyncio
     async def test_expired_credential(self, stack, switch_on) -> None:
-        stack.refuse_with = httpx.Response(401, json={'code': 'x'})
+        stack.refuse_with = httpx.Response(401, json={'code': 'manage.authBridge.authenticationFailed'})
 
         async with Client(_server()) as mcp_client:
             names = {tool.name for tool in await mcp_client.list_tools()}
@@ -984,21 +986,22 @@ class TestReadOnlyTokenReuse:
         assert attempts[2:] == [[123], [124]]
 
     @pytest.mark.parametrize(
-        ('code', 'mints'),
+        ('answer', 'mints'),
         [
-            ('x', 2),
+            ({'code': 'manage.authBridge.authenticationFailed'}, 2),
             # This server's identity was refused, not the token.
-            ('manage.assertion.caller', 1),
+            ({'code': 'manage.assertion.caller'}, 1),
+            ({'error': 'Unauthorized'}, 1),
         ],
     )
     @pytest.mark.asyncio
-    async def test_only_a_refused_token_is_minted_again(self, stack, switch_on, monkeypatch, code, mints) -> None:
+    async def test_only_a_refused_token_is_minted_again(self, stack, switch_on, monkeypatch, answer, mints) -> None:
         _kai_store(monkeypatch, [123])
         minted = _counting_mint(monkeypatch)
 
         async with Client(_server(**KAI)) as mcp_client:
             await mcp_client.call_tool_mcp('get_buckets', {})
-            stack.refuse_with = httpx.Response(401, json={'code': code})
+            stack.refuse_with = httpx.Response(401, json=answer)
             refused = await mcp_client.call_tool_mcp('get_buckets', {})
             stack.refuse_with = None
             stack.requests.clear()
