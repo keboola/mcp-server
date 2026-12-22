@@ -9,17 +9,19 @@ import json
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
-from fastmcp import Client
+from fastmcp import Client, Context
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from keboola_mcp_server import cli
-from keboola_mcp_server.auth_login import Introspection, ProjectAccess
+from keboola_mcp_server.auth_login import Introspection, ProjectAccess, ScopedToken
 from keboola_mcp_server.clients import assertion as assertion_module
 from keboola_mcp_server.clients.assertion import (
     STORAGE_CONFIG_CREATE_SCOPE,
@@ -40,9 +42,14 @@ from keboola_mcp_server.mcp import (
     is_semantic_tool,
 )
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
-from keboola_mcp_server.oauth import forwarded_address
+from keboola_mcp_server.oauth import ProxyAccessToken, forwarded_address
 from keboola_mcp_server.preview import preview_config_diff
-from keboola_mcp_server.scope import SessionScope, ensure_read_only_token, exchange_grant
+from keboola_mcp_server.scope import (
+    ReadOnlyTokenCache,
+    SessionScope,
+    ensure_read_only_token,
+    exchange_grant,
+)
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.session_store.kai_scope import KaiScope
 from keboola_mcp_server.workspace import WorkspaceManager, _SnowflakeWorkspace
@@ -364,7 +371,9 @@ def _mint(monkeypatch: pytest.MonkeyPatch, *, succeeds: bool, parent: str = PAT)
         assert (subject_token, read_only) == (parent, True)
         if not succeeds:
             raise RuntimeError('refused')
-        return type('T', (), {'access_token': SCOPED, 'expires_at': time.time() + 3600, 'read_only': read_only})()
+        return ScopedToken(
+            access_token=SCOPED, expires_at=time.time() + 3600, project_ids=project_ids, read_only=read_only
+        )
 
     monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange_scoped_token)
 
@@ -875,6 +884,206 @@ class TestSubject:
             with pytest.raises(AssertionRefusedError, match='read-only'):
                 await client.jobs_queue_client.get('jobs')
             assert stack.requests == []
+
+
+def _counting_mint(monkeypatch: pytest.MonkeyPatch, *, status: int = 200, lifetime: int = 3600) -> list[str]:
+    """Fakes the token exchange, answering `status`. Returns the tokens it issued."""
+    minted: list[str] = []
+
+    async def _exchange_scoped_token(url, *, subject_token, project_ids, read_only):
+        assert read_only is True
+        await asyncio.sleep(0)
+        if status != 200:
+            request = httpx.Request('POST', url)
+            httpx.Response(status, request=request).raise_for_status()
+        minted.append(f'kbc_at_minted-{len(minted)}')
+        return ScopedToken(
+            access_token=minted[-1], expires_at=time.time() + lifetime, project_ids=project_ids, read_only=True
+        )
+
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange_scoped_token)
+    return minted
+
+
+def _kai_store(monkeypatch: pytest.MonkeyPatch, project_ids: list[int]) -> AsyncMock:
+    """A Kai conversation with a stored read-only scope; the store is returned to change the scope."""
+    _kai(monkeypatch, stored=None)
+    store = AsyncMock()
+    store.get.return_value = KaiScope(project_ids=project_ids, read_only=True, confirmed=True)
+    monkeypatch.setattr('keboola_mcp_server.server.PostgresKaiScopeStore', lambda *_: store)
+    introspection = Introspection(
+        user_id=42, user_email=None, user_name=None, projects=[ProjectAccess(id=123), ProjectAccess(id=124)]
+    )
+    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', AsyncMock(return_value=introspection))
+    return store
+
+
+class TestReadOnlyTokenReuse:
+    @pytest.mark.asyncio
+    async def test_a_kai_conversation_mints_once_per_scope(self, stack, switch_on, monkeypatch) -> None:
+        store = _kai_store(monkeypatch, [123])
+        minted = _counting_mint(monkeypatch)
+
+        def _stored(project_ids: list[int], read_only: bool) -> None:
+            store.get.return_value = KaiScope(project_ids=project_ids, read_only=read_only, confirmed=True)
+
+        async with Client(_server(**KAI)) as mcp_client:
+
+            async def _read() -> None:
+                stack.requests.clear()
+                result = await mcp_client.call_tool_mcp('get_buckets', {})
+                assert not result.isError, result.content[0].text
+
+            await asyncio.gather(*(mcp_client.call_tool_mcp('get_buckets', {}) for _ in range(5)))
+            for _ in range(25):
+                await mcp_client.list_tools()
+                await _read()
+            assert len(minted) == 1
+            _assert_only_assertions_of(stack, minted[0])
+
+            _stored([123, 124], True)
+            await _read()
+            await _read()
+            assert len(minted) == 2
+            _assert_only_assertions_of(stack, minted[1])
+
+            _stored([123, 124], False)
+            await _read()
+            _assert_only_assertions_of(stack, SESSION)
+            _stored([123, 124], True)
+            await _read()
+            assert len(minted) == 3
+            _assert_only_assertions_of(stack, minted[2])
+
+    @pytest.mark.asyncio
+    async def test_a_refused_token_is_not_reused(self, stack, switch_on, monkeypatch) -> None:
+        _kai_store(monkeypatch, [123])
+        minted = _counting_mint(monkeypatch)
+
+        async with Client(_server(**KAI)) as mcp_client:
+            await mcp_client.call_tool_mcp('get_buckets', {})
+            stack.refuse_with = httpx.Response(401, json={'code': 'x'})
+            refused = await mcp_client.call_tool_mcp('get_buckets', {})
+            stack.refuse_with = None
+            stack.requests.clear()
+            answered = await mcp_client.call_tool_mcp('get_buckets', {})
+
+        assert refused.isError
+        assert not answered.isError, answered.content[0].text
+        assert len(minted) == 2
+        _assert_only_assertions_of(stack, minted[1])
+
+    @pytest.mark.parametrize('project_ids', [[123], [123, 124]])
+    @pytest.mark.asyncio
+    async def test_the_issuance_limit_is_named(self, stack, switch_on, monkeypatch, project_ids) -> None:
+        _kai_store(monkeypatch, project_ids)
+        _counting_mint(monkeypatch, status=429)
+
+        async with Client(_server(**KAI)) as mcp_client:
+            result = await mcp_client.call_tool_mcp('get_buckets', {})
+
+        text = ' '.join(c.text for c in result.content)
+        assert 'limit of newly issued tokens' in text
+        assert 'set_project_scope' not in text
+        assert stack.requests == []
+
+    @pytest.mark.parametrize(
+        ('conversation_id', 'credential', 'lifetime', 'mints'),
+        [
+            ('conv-1', SESSION, 3600, 1),
+            ('conv-2', SESSION, 3600, 2),
+            # Another caller, or a narrower credential of the same person.
+            ('conv-1', PAT, 3600, 2),
+            # Too close to its expiry to be reused.
+            ('conv-1', SESSION, 30, 2),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_token_is_reused_only_by_its_conversation_and_credential(
+        self, monkeypatch, conversation_id, credential, lifetime, mints
+    ) -> None:
+        minted = _counting_mint(monkeypatch, lifetime=lifetime)
+        cache = ReadOnlyTokenCache()
+        scope = SessionScope(project_ids=[123], read_only=True)
+
+        for conversation, parent in (('conv-1', SESSION), (conversation_id, credential)):
+            bounded = await ensure_read_only_token(
+                scope, parent_token=parent, storage_api_url=STACK, cache=cache, conversation_id=conversation
+            )
+            assert bounded.scoped_token == minted[-1]
+
+        assert len(minted) == mints
+
+    @pytest.mark.asyncio
+    async def test_an_oauth_session_stores_only_the_minted_token(self, switch_on, monkeypatch) -> None:
+        minted = _counting_mint(monkeypatch)
+        access_token = ProxyAccessToken(
+            token='mcp_proxy',
+            client_id='claude.ai',
+            scopes=['claudai'],
+            expires_at=int(time.time() + 3600),
+            kbc_access_token=SESSION,
+            session_id='session-1',
+            scope_project_ids=[123],
+            scope_read_only=True,
+            scope_confirmed=True,
+        )
+        http_rq = Request({'type': 'http', 'headers': [], 'user': AuthenticatedUser(access_token)})
+        monkeypatch.setattr('keboola_mcp_server.mcp.get_http_request_or_none', lambda: http_rq)
+        monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', AsyncMock(return_value={}))
+        session_store = AsyncMock()
+        ctx = MagicMock(spec=Context)
+        ctx.session = SimpleNamespace(state={})
+        ctx.request_context.lifespan_context = ServerState(
+            config=Config(storage_api_url=STACK),
+            runtime_info=ServerRuntimeInfo(transport='http-compat/streamable-http'),
+            session_store=session_store,
+        )
+        context = SimpleNamespace(message=SimpleNamespace(arguments={}), method='tools/call', fastmcp_context=ctx)
+
+        await SessionStateMiddleware().on_request(context, AsyncMock())
+
+        session_store.update_scope.assert_not_awaited()
+        call = session_store.update_scoped_token.await_args
+        assert call.args == ('session-1',)
+        assert (call.kwargs['project_ids'], call.kwargs['read_only'], call.kwargs['confirmed']) == ([123], True, True)
+        assert call.kwargs['scoped_token'] == minted[0]
+
+    @pytest.mark.parametrize('assertions', [True, False])
+    @pytest.mark.asyncio
+    async def test_a_sent_token_of_an_unknown_person(self, stack, sa_token_path, monkeypatch, assertions: bool) -> None:
+        """A sent scope is read-only for a person nobody can name. Its writable token is never exchanged; without
+        assertions the per-project clients still get it."""
+        if assertions:
+            monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+        _kai(monkeypatch, stored=None)
+        stack.user_id = ''
+        request = httpx.Request('GET', STACK)
+        refusal = httpx.HTTPStatusError('refused', request=request, response=httpx.Response(403, request=request))
+        monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', AsyncMock(side_effect=refusal))
+        minted = _counting_mint(monkeypatch)
+        writable = 'kbc_at_sent-writable'
+        # Two projects, so the calls fan out with the credential of the scope.
+        _use_scope(monkeypatch, SessionScope(project_ids=[123, 124], scoped_token=writable, confirmed=True))
+
+        swap = MultiProjectMiddleware._swap_project.__func__
+        given: set[str] = set()
+
+        async def _swap(cls, state, server_state, storage_api_url, base_token, *args, **kwargs):
+            given.add(base_token)
+            await swap(cls, state, server_state, storage_api_url, base_token, *args, **kwargs)
+
+        monkeypatch.setattr(MultiProjectMiddleware, '_swap_project', classmethod(_swap))
+
+        async with Client(_server(**{**KAI, 'storage_token': PAT})) as mcp_client:
+            for _ in range(3):
+                result = await mcp_client.call_tool_mcp('get_buckets', {})
+                assert not result.isError, result.content[0].text
+
+        assert len(minted) == (1 if assertions else 0)
+        assert given == ({minted[0]} if assertions else {writable})
+        if assertions:
+            assert not any(writable in str(r.headers) for r in stack.requests)
 
 
 class TestDeployment:

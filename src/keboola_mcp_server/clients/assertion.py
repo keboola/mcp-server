@@ -19,7 +19,7 @@ import asyncio
 import dataclasses
 import logging
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from http import HTTPStatus
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
@@ -210,6 +210,13 @@ class AssertionBroker:
         self._assertions: dict[tuple[str, int | None], Assertion] = {}
         self._locks: dict[tuple[str, int | None], asyncio.Lock] = {}
         self._failures: dict[tuple[str, int | None], tuple[int, AssertionExchangeError]] = {}
+        self._on_expired: dict[str, Callable[[], None]] = {}
+        self.read_only_refusal: str | None = None
+        """Why this request got no read-only token, when the reason is worth telling the caller."""
+
+    def on_expired(self, credential: str, callback: Callable[[], None]) -> None:
+        """Calls `callback` when Connection refuses `credential` as expired or revoked."""
+        self._on_expired[credential] = callback
 
     @property
     def storage_api_url(self) -> str:
@@ -236,6 +243,8 @@ class AssertionBroker:
                     )
                 except AssertionExchangeError as e:
                     self._failures[key] = (failures + 1, e)
+                    if e.status_code == HTTPStatus.UNAUTHORIZED and (expired := self._on_expired.get(credential)):
+                        expired()
                     raise
                 self._assertions[key] = assertion
             return assertion

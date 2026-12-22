@@ -98,11 +98,13 @@ from keboola_mcp_server.scope import (
     WRITES_REFUSED_KEY,
     KaiScopeUnreadable,
     KaiUserUnknown,
+    ReadOnlyTokenCache,
     ScopeTokenUnreadable,
     SessionScope,
     ensure_read_only_token,
     exchange_grant,
     persist_scope,
+    persist_scoped_token,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
     resolve_scope_key,
@@ -347,6 +349,9 @@ class ServerState:
     runtime_info: ServerRuntimeInfo
     session_store: SessionStore | None = None
     kai_scope_store: KaiScopeStore | None = None
+    read_only_tokens: ReadOnlyTokenCache = dataclasses.field(
+        default_factory=ReadOnlyTokenCache, compare=False, repr=False
+    )
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
@@ -797,7 +802,10 @@ class SessionStateMiddleware(fmw.Middleware):
                 except KaiUserUnknown:
                     writes_refused = PAT_WRITES_REFUSAL
                     if scope is not None:
-                        scope = dataclasses.replace(scope, read_only=True, scoped_token=None, scoped_expires_at=None)
+                        scope = dataclasses.replace(scope, read_only=True)
+                        if assertion_enabled():
+                            # A writable token is never exchanged for a read-only scope.
+                            scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                 except KaiScopeUnreadable:
                     # The bootstrap tools are how the conversation gets a readable scope again.
                     if context.method == 'tools/call' and context.message.name not in BOOTSTRAP_TOOLS:
@@ -875,14 +883,22 @@ class SessionStateMiddleware(fmw.Middleware):
                 # `tools/list` calls services, so it mints the read-only token too. The other listings call none,
                 # and an unbounded read-only scope is refused there.
                 if not is_list or context.method == 'tools/list':
+                    # A Kai conversation has nowhere to keep the token but this process.
                     bounded = await ensure_read_only_token(
-                        scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
+                        scope,
+                        parent_token=parent_token,
+                        storage_api_url=cast(str, config.storage_api_url),
+                        broker=broker,
+                        cache=server_state.read_only_tokens,
+                        conversation_id=config.conversation_id if self._oauth_access_token(http_rq) is None else None,
                     )
                     if bounded is not scope:
                         scope = bounded
                         session_id = self._read_oauth_session_id(http_rq)
                         if session_id is not None and server_state.session_store is not None:
-                            await persist_scope(server_state.session_store, session_id, cast(SessionScope, scope))
+                            await persist_scoped_token(
+                                server_state.session_store, session_id, cast(SessionScope, scope)
+                            )
                 if kai_unreadable and context.method != 'tools/call':
                     grant = AssertionGrant(broker, refusal=str(KaiScopeUnreadable()))
                 else:

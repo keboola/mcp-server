@@ -22,6 +22,11 @@ Behind `KEBOOLA_MCP_ASSERTION_ENABLED` (deployment level, off unless set). Off: 
 * A read-only scope exchanges its read-only scoped token, never the writable parent. Without such a token one
   is minted; when that fails, nothing is sent. One exception: `get_accessible_projects` lists what the login
   reaches, so it exchanges the login's own credential for a `tokens/verify` of each project.
+* A Kai conversation's stored scope keeps no token and Connection limits how many tokens a person may be issued,
+  so the minted read-only token is reused for its lifetime by the same conversation, caller credential and
+  projects. It is dropped when the stored scope changes or the token is refused as expired or revoked. A writable
+  token is never held. It is held in process memory, so each replica and each renewed caller credential mints
+  once. A mint refused by the issuance limit says so and sends nothing.
 * A failed exchange ends the call, after a short retry when the connection failed or dropped or Connection answered 502 to
   504. There is no fallback to the credential or to another identity.
 * A Kai scope that cannot be read back refuses every tool but the bootstrap ones; a listing and the preview

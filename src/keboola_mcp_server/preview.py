@@ -345,7 +345,12 @@ async def preview_config_diff(rq: Request) -> Response:
                     content={'message': f'Project {config.project_id} is outside the confirmed scope of this session.'},
                 )
         scope = await ensure_read_only_token(
-            scope, parent_token=parent_token, storage_api_url=cast(str, config.storage_api_url)
+            scope,
+            parent_token=parent_token,
+            storage_api_url=cast(str, config.storage_api_url),
+            broker=broker,
+            cache=server_state.read_only_tokens,
+            conversation_id=config.conversation_id if SessionStateMiddleware._oauth_access_token(rq) is None else None,
         )
         grant = exchange_grant(broker, scope, parent_token=parent_token)
         if grant.refusal is not None:

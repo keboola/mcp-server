@@ -5,20 +5,26 @@ Split out of ``mcp.py`` so that module can stay focused on the middleware/server
 (``mcp.py``'s ``SessionStateMiddleware``/``MultiProjectMiddleware`` both depend on this).
 """
 
+import asyncio
 import base64
 import dataclasses
+import functools
 import gzip
 import hashlib
 import json
 import logging
 import time
+import weakref
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated
 
+import httpx
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from keboola_mcp_server.auth_login import exchange_scoped_token
+from keboola_mcp_server.auth_login import ScopedToken, exchange_scoped_token
 from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
 from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
 from keboola_mcp_server.config import Config, deployed_sa_token_path
@@ -253,6 +259,69 @@ class SessionScope:
         return cls(**{k: v for k, v in data.items() if k in known_fields})
 
 
+READ_ONLY_TOKEN_LIMIT_REFUSAL = (
+    'Connection refused to issue a read-only token for this read-only conversation: the limit of newly issued '
+    'tokens for your user is reached. Nothing was run. Wait up to 15 minutes and retry.'
+)
+# A token this close to its expiry is minted again.
+_TOKEN_EXPIRY_MARGIN_SECONDS = 60
+# The oldest token is dropped above this; a token of a personal access token can live as long as its parent.
+_MAX_CACHED_TOKENS = 10_000
+
+
+class ReadOnlyTokenCache:
+    """The read-only tokens of Kai conversations, whose stored scope keeps none. Connection limits how many
+    tokens a person may be issued, so one is reused for its lifetime.
+
+    A token is found only by the same stack, conversation and caller credential (hence the same person, and no
+    wider credential than the one that minted it), and only for the projects it was minted for. Held in the
+    memory of one process; no writable token is ever held.
+    """
+
+    def __init__(self) -> None:
+        self._tokens: dict[tuple[str, str, bytes], ScopedToken] = {}
+        self._locks: weakref.WeakValueDictionary[tuple[str, str, bytes], asyncio.Lock] = weakref.WeakValueDictionary()
+
+    @staticmethod
+    def key(storage_api_url: str, conversation_id: str, parent_token: str) -> tuple[str, str, bytes]:
+        return storage_api_url, conversation_id, hashlib.sha256(strip_bearer(parent_token).encode('utf-8')).digest()
+
+    async def get_or_mint(
+        self, key: tuple[str, str, bytes], project_ids: list[int], mint: Callable[[], Awaitable[ScopedToken]]
+    ) -> ScopedToken:
+        """The held token of `key` for exactly `project_ids`, or a new one from `mint`. Concurrent calls of one
+        key mint once."""
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = self._locks[key] = asyncio.Lock()
+        async with lock:
+            token = self._tokens.get(key)
+            if token is not None and set(token.project_ids) == set(project_ids) and self._is_fresh(token):
+                return token
+            self._tokens.pop(key, None)
+            token = await mint()
+            if token.read_only and self._is_fresh(token):
+                self._prune()
+                self._tokens[key] = token
+            return token
+
+    def discard(self, key: tuple[str, str, bytes], access_token: str | None = None) -> None:
+        """Forgets the token of `key`; with `access_token` only while it is still that one."""
+        token = self._tokens.get(key)
+        if token is not None and (access_token is None or token.access_token == access_token):
+            del self._tokens[key]
+
+    @staticmethod
+    def _is_fresh(token: ScopedToken) -> bool:
+        return time.time() < token.expires_at - _TOKEN_EXPIRY_MARGIN_SECONDS
+
+    def _prune(self) -> None:
+        for key in [k for k, t in self._tokens.items() if not self._is_fresh(t)]:
+            del self._tokens[key]
+        while len(self._tokens) >= _MAX_CACHED_TOKENS:
+            del self._tokens[next(iter(self._tokens))]
+
+
 # Sent nowhere: what a client of an unbounded read-only session fails with.
 READ_ONLY_SCOPE_UNBOUNDED_REFUSAL = (
     'This session is read-only but holds no read-only scoped token, and one could not be obtained from the '
@@ -262,26 +331,53 @@ READ_ONLY_SCOPE_UNBOUNDED_REFUSAL = (
 
 
 async def ensure_read_only_token(
-    scope: SessionScope | None, *, parent_token: str, storage_api_url: str
+    scope: SessionScope | None,
+    *,
+    parent_token: str,
+    storage_api_url: str,
+    broker: AssertionBroker | None = None,
+    cache: ReadOnlyTokenCache | None = None,
+    conversation_id: str | None = None,
 ) -> SessionScope | None:
     """``scope`` with a read-only scoped token when it is read-only and holds none (a scope restored from a
     store that keeps no token, or an earlier failed exchange). Returned unchanged when the mint fails;
-    `exchange_grant` then refuses it."""
-    if scope is None or not scope.read_only or scope.scoped_token or not is_programmatic_token(parent_token):
+    `exchange_grant` then refuses it, naming the reason when `broker` was given one.
+
+    With `cache` and `conversation_id` the token is reused by later requests of the conversation, until it
+    nears expiry, the scope changes or `broker` finds it refused."""
+    key = None
+    if cache is not None and conversation_id:
+        key = cache.key(storage_api_url, conversation_id, parent_token)
+    if scope is None:
         return scope
-    try:
-        minted = await exchange_scoped_token(
+    if not scope.read_only:
+        if key is not None:
+            cache.discard(key)
+        return scope
+    if scope.scoped_token or not is_programmatic_token(parent_token):
+        return scope
+
+    async def _mint() -> ScopedToken:
+        return await exchange_scoped_token(
             storage_api_url,
             subject_token=strip_bearer(parent_token),
             project_ids=scope.project_ids,
             read_only=True,
         )
+
+    try:
+        minted = await (_mint() if key is None else cache.get_or_mint(key, scope.project_ids, _mint))
     except Exception as e:
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
+        limited = isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
+        if limited and broker is not None:
+            broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
         return scope
     if not minted.read_only:
         LOG.warning('Asked for a read-only scoped token and got a writable one; not using it.')
         return scope
+    if key is not None and broker is not None:
+        broker.on_expired(minted.access_token, functools.partial(cache.discard, key, minted.access_token))
     return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
 
 
@@ -291,7 +387,7 @@ def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, paren
     if scope is not None and scope.scoped_token:
         return AssertionGrant(broker, credential=strip_bearer(scope.scoped_token))
     if scope is not None and scope.read_only:
-        return AssertionGrant(broker, refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
+        return AssertionGrant(broker, refusal=broker.read_only_refusal or READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
     return AssertionGrant(broker, credential=strip_bearer(parent_token))
 
 
@@ -300,6 +396,23 @@ async def persist_scope(session_store: 'SessionStore', session_id: str, scope: S
     (a fresh confirmation) and ``SessionStateMiddleware.on_request`` (a near-expiry re-mint), so both
     persist a refreshed ``scoped_token`` the same way."""
     await session_store.update_scope(
+        session_id,
+        project_ids=scope.project_ids,
+        read_only=scope.read_only,
+        confirmed=scope.confirmed,
+        scoped_token=scope.scoped_token,
+        scoped_expires_at=(
+            datetime.fromtimestamp(scope.scoped_expires_at, tz=timezone.utc)
+            if scope.scoped_expires_at is not None
+            else None
+        ),
+    )
+
+
+async def persist_scoped_token(session_store: 'SessionStore', session_id: str, scope: SessionScope) -> None:
+    """Writes a re-minted ``scoped_token`` onto the OAuth session row, only while the row still holds the scope
+    the token was minted for. A scope confirmed meanwhile is kept."""
+    await session_store.update_scoped_token(
         session_id,
         project_ids=scope.project_ids,
         read_only=scope.read_only,
