@@ -19,7 +19,7 @@ dependencies = [
     "jsonschema ~= 4.26",
     "pyjwt ~= 2.13",
     "json-log-formatter ~= 1.1",
-    "cryptography ~= 50.0",
+    "cryptography>=50,<52",
     "asyncpg ~= 0.32",
     "pydantic ~= 2.14.0",
     # Since 30.34.0 the Snowflake tokenizer reads stage paths as one STAGE_PATH token, which breaks quoted
