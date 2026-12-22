@@ -18,9 +18,18 @@ from pydantic import ValidationError as PydanticValidationError
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import build_tracing_headers, deployed_sa_token_path
 from keboola_mcp_server.errors import sanitized_failure
-from keboola_mcp_server.mcp import ServerState, is_read_only_tool, is_strict_workspace_scope
+from keboola_mcp_server.mcp import (
+    ServerState,
+    is_read_only_tool,
+    is_strict_workspace_scope,
+    refuse_write_tool,
+)
 from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope
-from keboola_mcp_server.tools.constants import BOOTSTRAP_TOOLS, MERGE_REQUEST_SESSION_BOUND_TOOLS
+from keboola_mcp_server.tools.constants import (
+    BOOTSTRAP_TOOLS,
+    MERGE_REQUEST_SESSION_BOUND_TOOLS,
+    SCOPE_RECOVERY_TOOLS,
+)
 from keboola_mcp_server.workspace import WorkspaceManager
 
 LOG = logging.getLogger(__name__)
@@ -78,6 +87,10 @@ class MultiProjectMiddleware(fmw.Middleware):
         state = ctx.session.state
         scope = state.get(SCOPE_KEY) if isinstance(state, dict) else None
         name = context.message.name
+
+        # A bootstrap tool that writes passes through below, so it is checked here.
+        if name in BOOTSTRAP_TOOLS - SCOPE_RECOVERY_TOOLS:
+            refuse_write_tool(state, await ctx.fastmcp.get_tool(name))
 
         # A strict workspace scope keeps every call on the pinned workspace: swapping in another project's
         # client would also swap in that project's MCP-managed workspace.

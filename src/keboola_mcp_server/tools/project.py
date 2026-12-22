@@ -38,6 +38,7 @@ from keboola_mcp_server.mcp import PlainFunctionTool as FunctionTool
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.resources.prompts import get_project_system_prompt
 from keboola_mcp_server.scope import (
+    KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
     SCOPE_KEY,
     ProjectIdArg,
@@ -617,7 +618,11 @@ async def get_accessible_projects(
         )
         is_persisted = False
     else:
-        is_persisted = bool(ctx.session.state.get(OAUTH_SESSION_ID_KEY)) or conversation_state(ctx) is not None
+        is_persisted = (
+            bool(ctx.session.state.get(OAUTH_SESSION_ID_KEY))
+            or bool(ctx.session.state.get(KAI_STORED_SCOPE_KEY))
+            or conversation_state(ctx) is not None
+        )
         instruction = (
             f'Session is currently scoped to {len(scoped_ids)} project(s). Call "set_project_scope" to '
             'change the scope.'
@@ -690,17 +695,24 @@ async def set_project_scope(
     # Mint a token narrowed to the chosen projects. If the exchange endpoint is unavailable on the
     # stack, fall back to the whole-stack parent token (still narrowed per request by X-KBC-ProjectId)
     # so scoping/fan-out keeps working without the security narrowing.
+    connection_enforces_read_only = False
+    unenforced_reason = 'the scoped-token exchange was unavailable'
     try:
         minted = await exchange_scoped_token(
             client.storage_api_url, subject_token=parent_token, project_ids=ids, read_only=read_only
         )
+        # A writable token is not kept for a read-only scope; what was asked for holds either way.
+        usable = minted.read_only or not read_only
+        if not usable:
+            unenforced_reason = 'Connection answered with a writable token, which is not used'
         scope = SessionScope(
             project_ids=ids,
-            read_only=minted.read_only,
-            scoped_token=minted.access_token,
-            scoped_expires_at=minted.expires_at,
+            read_only=read_only or minted.read_only,
+            scoped_token=minted.access_token if usable else None,
+            scoped_expires_at=minted.expires_at if usable else None,
             confirmed=True,
         )
+        connection_enforces_read_only = minted.read_only
     except Exception as e:
         if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 401, 403):
             # Client error (bad project_ids, invalid/insufficient token): the input or auth is wrong,
@@ -744,9 +756,9 @@ async def set_project_scope(
     # scoped_token) -- and additionally by Connection when a real read-only scoped_token exists. The
     # exchange-failure fallback above has none, so say so explicitly.
     read_only_note = (
-        ' (enforced by this server only -- the scoped-token exchange was unavailable, so Connection '
-        'itself does not additionally restrict this token.)'
-        if scope.read_only and scope.scoped_token is None
+        f' (enforced by this server only -- {unenforced_reason}, so Connection itself does not additionally '
+        'restrict this session.)'
+        if scope.read_only and not connection_enforces_read_only
         else ''
     )
     return ProjectScope(

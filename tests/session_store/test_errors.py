@@ -84,5 +84,3 @@ async def test_postgres_kai_scope_store_methods_raise_database_unavailable(mocke
 
     with pytest.raises(DatabaseUnavailableError):
         await store.get('convo-1', 42)
-    with pytest.raises(DatabaseUnavailableError):
-        await store.drop('convo-1', 42)

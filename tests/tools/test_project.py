@@ -23,6 +23,7 @@ from keboola_mcp_server.links import Link, ProjectLinksManager
 from keboola_mcp_server.mcp import STORAGE_API_URL, ServerState, SessionStateMiddleware
 from keboola_mcp_server.resources.prompts import get_project_system_prompt
 from keboola_mcp_server.scope import (
+    KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
@@ -477,6 +478,16 @@ async def test_get_accessible_projects(mcp_context_client: Context, mocker: Mock
     assert [(p.id, p.in_scope) for p in result.projects] == [(18, False), (83, True)]
     assert result.scope_token is None
 
+    # A scope read from the Kai store is kept server-side on every transport, so no scope_token is issued.
+    mocker.patch(
+        'keboola_mcp_server.tools.project.ServerState.from_context',
+        return_value=SimpleNamespace(
+            config=Config(), runtime_info=ServerRuntimeInfo(transport='http-compat/streamable-http')
+        ),
+    )
+    mcp_context_client.session.state[KAI_STORED_SCOPE_KEY] = True
+    assert (await get_accessible_projects(mcp_context_client)).scope_token is None
+
 
 @pytest.mark.asyncio
 async def test_get_accessible_projects_llm_instructions_grouped_by_dialect(
@@ -606,8 +617,8 @@ async def test_set_project_scope_subset_exchanges_and_stores(
     scope = mcp_context_client.session.state[SCOPE_KEY]
     assert scope.scoped_token == 'kbc_at_scoped'
     assert scope.project_ids == [18, 83]
-    # mcp_context_client's runtime is transport='stdio', which persists ctx.session.state across
-    # requests (ServerRuntimeInfo.session_state_persists) -- no scope_token needed to keep it in effect.
+    # mcp_context_client's runtime is transport='stdio', which keeps the scope for the conversation
+    # (`conversation_state`) -- no scope_token needed to keep it in effect.
     assert result.scope_token is None
     assert 'persists this scope server-side' in result.llm_instruction
 
@@ -862,6 +873,23 @@ async def test_set_project_scope_read_only_success_omits_local_only_note(
 
     assert result.read_only is True
     assert 'enforced by this server only' not in result.llm_instruction
+
+
+@pytest.mark.asyncio
+async def test_set_project_scope_stores_the_requested_read_only(
+    mcp_context_client: Context, mocker: MockerFixture
+) -> None:
+    # Connection answering with a writable token must not turn a read-only request into a writable scope.
+    _prep_client(mcp_context_client, mocker)
+    minted = SimpleNamespace(access_token='kbc_at_scoped', expires_at=time.time() + 3600, read_only=False)
+    mocker.patch('keboola_mcp_server.tools.project.exchange_scoped_token', new=mocker.AsyncMock(return_value=minted))
+
+    result = await set_project_scope(mcp_context_client, project_ids=[18], read_only=True)
+
+    assert result.read_only is True
+    assert mcp_context_client.session.state[SCOPE_KEY].read_only is True
+    assert mcp_context_client.session.state[SCOPE_KEY].scoped_token is None
+    assert 'Connection answered with a writable token' in result.llm_instruction
 
 
 @pytest.mark.asyncio
