@@ -329,6 +329,8 @@ class ServerState:
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
+    stdio_conversation: dict[str, object] = dataclasses.field(default_factory=dict, compare=False, repr=False)
+    """What the requests of a stdio server share: it has one client. See `conversation_state`."""
 
     def storage_token_resolver(self, storage_api_url: str | None) -> StorageTokenResolver | None:
         """The auth-bridge resolver for `storage_api_url`, or None when this process is not the
@@ -592,6 +594,33 @@ _CALLER_FACING_ERRORS = (
 )
 
 
+def conversation_state(ctx: Context) -> dict[str, Any] | None:
+    """What outlives the requests of this conversation, or None when nothing does; the caller then has to resend it.
+
+    `ctx.session` and its `.state` last one request only. Over stdio the process serves one client. Over
+    streamable-http with `--no-stateless-http` the requests of a client that did the `initialize` handshake share a
+    connection; a client that sends a self-contained request each time shares nothing. The deployed server keeps
+    nothing here, as a connection is not bound to the caller's credential.
+    """
+    server_state = ServerState.from_context(ctx)
+    if server_state.runtime_info.transport == 'stdio':
+        return server_state.stdio_conversation
+    if deployed_sa_token_path():
+        return None
+    # The SDK has no public accessor for the connection.
+    connection = getattr(ctx.session, '_connection', None)
+    if isinstance(getattr(connection, 'session_id', None), str):
+        return connection.state
+    return None
+
+
+def remember_scope(ctx: Context, scope: SessionScope) -> None:
+    """Puts a scope the user just chose into this request and, where possible, into the conversation."""
+    ctx.session.state[SCOPE_KEY] = scope
+    if (conversation := conversation_state(ctx)) is not None:
+        conversation[SCOPE_KEY] = scope
+
+
 class SessionStateMiddleware(fmw.Middleware):
     """
     FastMCP middleware that manages session state in the Context parameter.
@@ -710,14 +739,11 @@ class SessionStateMiddleware(fmw.Middleware):
             # SessionStore.update_scope) is read back here instead of round-tripping it as an argument.
             if scope is None:
                 scope = self._read_persisted_oauth_scope(http_rq)
-            # stdio and --no-stateless-http streamable-http reuse the same ctx.session object (and
-            # its .state dict) across every request in the conversation, unlike the stateless-http
-            # default where FastMCP hands out a fresh session per request. On those transports, a
-            # scope already confirmed by an earlier set_project_scope call is still sitting in
-            # ctx.session.state -- reuse it instead of falling back to scope_token/auto-lease, so
-            # the caller never needs to resend scope_token at all.
-            if scope is None and runtime_info.session_state_persists:
-                scope = self._read_persisted_local_scope(ctx)
+            # A scope confirmed earlier in this conversation, where the server can keep one (see
+            # `conversation_state`); the caller then never resends a scope_token.
+            conversation_scope: SessionScope | None = None
+            if scope is None:
+                scope = conversation_scope = self._read_persisted_local_scope(ctx)
             # Deployed, non-OAuth, programmatic-token sessions (Kai) carry no MCP-minted
             # identifier and no persistent ctx.session -- kai_session_scope RFC persists their
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
@@ -770,6 +796,15 @@ class SessionStateMiddleware(fmw.Middleware):
                     and server_state.session_store is not None
                 ):
                     await persist_scope(server_state.session_store, oauth_session_id, scope)
+                # Keep a re-minted token, unless another scope was confirmed while it was minted.
+                if (
+                    conversation_scope is not None
+                    and scope is not None
+                    and scope is not conversation_scope
+                    and (conversation := conversation_state(ctx)) is not None
+                    and conversation.get(SCOPE_KEY) is conversation_scope
+                ):
+                    conversation[SCOPE_KEY] = scope
 
             if anonymous:
                 credential_unchanged(config, anonymous_credential)
@@ -892,17 +927,12 @@ class SessionStateMiddleware(fmw.Middleware):
         the parameter always costs nothing when unused and is what lets the caller learn about it
         before ever calling `set_project_scope`.
 
-        Skipped entirely when this session's transport persists `ctx.session.state` across requests
-        (stdio, or streamable-http with `--no-stateless-http`) -- there, `on_request` reuses the
-        already-confirmed scope straight from that state, so `scope_token` is dead weight.
+        Skipped entirely where the server keeps the scope of the conversation itself (see
+        `conversation_state`), so `scope_token` is dead weight there.
         """
         tools = await call_next(context)
         ctx = getattr(context, 'fastmcp_context', None)
-        if (
-            ctx is not None
-            and isinstance(ctx, Context)
-            and ServerState.from_context(ctx).runtime_info.session_state_persists
-        ):
+        if ctx is not None and isinstance(ctx, Context) and conversation_state(ctx) is not None:
             return tools
         patched: list[Tool] = []
         for tool in tools:
@@ -1141,16 +1171,11 @@ class SessionStateMiddleware(fmw.Middleware):
 
     @staticmethod
     def _read_persisted_local_scope(ctx: Context) -> 'SessionScope | None':
-        """The scope confirmed by an earlier ``set_project_scope`` call on this same, still-live
-        ``ctx.session`` -- only ever meaningful when the transport pins one session object across
-        requests (see ``ServerRuntimeInfo.session_state_persists``); callers must check that first.
+        """The scope confirmed by an earlier ``set_project_scope`` call of this conversation, where the server keeps
+        one (see ``conversation_state``).
         """
-        # Real session objects (e.g. MiddlewareServerSession) have no `.state` attribute at all
-        # until this middleware sets one on a prior request -- getattr, not direct access.
-        state = getattr(ctx.session, 'state', None)
-        if not isinstance(state, dict):
-            return None
-        scope = state.get(SCOPE_KEY)
+        conversation = conversation_state(ctx)
+        scope = conversation.get(SCOPE_KEY) if conversation is not None else None
         return scope if isinstance(scope, SessionScope) else None
 
     @classmethod

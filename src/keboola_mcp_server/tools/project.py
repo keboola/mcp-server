@@ -29,8 +29,10 @@ from keboola_mcp_server.mcp import (
     CONVERSATION_ID,
     STORAGE_API_URL,
     ServerState,
+    conversation_state,
     is_directory_session,
     process_concurrently,
+    remember_scope,
 )
 from keboola_mcp_server.mcp import PlainFunctionTool as FunctionTool
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
@@ -615,9 +617,7 @@ async def get_accessible_projects(
         )
         is_persisted = False
     else:
-        is_persisted = (
-            bool(ctx.session.state.get(OAUTH_SESSION_ID_KEY)) or server_state.runtime_info.session_state_persists
-        )
+        is_persisted = bool(ctx.session.state.get(OAUTH_SESSION_ID_KEY)) or conversation_state(ctx) is not None
         instruction = (
             f'Session is currently scoped to {len(scoped_ids)} project(s). Call "set_project_scope" to '
             'change the scope.'
@@ -712,7 +712,7 @@ async def set_project_scope(
         # without the extra token-scoping security narrowing.
         LOG.warning('Scoped-token exchange failed; scoping with the whole-stack token instead.', exc_info=True)
         scope = SessionScope(project_ids=ids, read_only=read_only, confirmed=True)
-    ctx.session.state[SCOPE_KEY] = scope
+    remember_scope(ctx, scope)
 
     # Scope-first UX: the tool list is filtered to scoping-only until a scope is confirmed. Now that
     # it is, tell the client to re-fetch so the full tool set appears. Best-effort — clients that
@@ -727,7 +727,7 @@ async def set_project_scope(
     persisted = (
         await _persist_oauth_scope(ctx, scope)
         or await _persist_kai_scope(ctx, scope, client, parent_token)
-        or server_state.runtime_info.session_state_persists
+        or conversation_state(ctx) is not None
     )
     scope_token = (
         None
@@ -933,7 +933,7 @@ async def create_project(
             )
             aad = resolve_scope_binding_aad(caller_bearer)
         scope_token = scope.to_token(resolve_scope_key(ServerState.from_context(ctx).config), aad=aad)
-        ctx.session.state[SCOPE_KEY] = scope
+        remember_scope(ctx, scope)
     else:
         # Local: the per-user credential file. `_maybe_use_stored_session` reads it on the next
         # request, `get_access_token` refreshes it before the 1h access token expires, and

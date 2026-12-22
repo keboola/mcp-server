@@ -440,7 +440,9 @@ async def test_get_accessible_projects(mcp_context_client: Context, mocker: Mock
     # X-KBC-ProjectId; mock that.
     mocker.patch(
         'keboola_mcp_server.tools.project.ServerState.from_context',
-        return_value=SimpleNamespace(config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio')),
+        return_value=SimpleNamespace(
+            config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio'), stdio_conversation={}
+        ),
     )
     verify_info = {18: ('BigQuery', 'org-1', 'Org One', True), 83: ('Snowflake', 'org-2', 'Org Two', False)}
     mocker.patch(
