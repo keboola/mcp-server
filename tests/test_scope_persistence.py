@@ -6,10 +6,12 @@ import socket
 import time
 
 import httpx
+import httpx2
 import pytest
 from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 
-from keboola_mcp_server.auth_login import ScopedToken
+from keboola_mcp_server.auth_login import ScopedToken, TokenSet
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
 from keboola_mcp_server.server import create_server
 
@@ -39,10 +41,11 @@ def connection_fake(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _serve(transport: str):
+async def _serve(transport: str, storage_token: str | None = 'kbc_at_x'):
     """Yields what a `Client` connects to."""
     info = ServerRuntimeInfo(transport=transport, stateless_http=False)
-    server = create_server(Config(storage_api_url=STACK, storage_token='kbc_at_x', project_id='18'), runtime_info=info)
+    config = Config(storage_api_url=STACK, storage_token=storage_token, project_id='18')
+    server = create_server(config, runtime_info=info)
     if transport == 'stdio':
         yield server
         return
@@ -134,10 +137,8 @@ async def test_a_reminted_token_never_replaces_a_scope_confirmed_meanwhile(
 
     async def _remint(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
         reminted.append(project_ids)
-        # Only the older request waits; the confirmation re-mints too before it replaces the scope.
-        if not minting.is_set():
-            minting.set()
-            await release.wait()
+        minting.set()
+        await release.wait()
         return ScopedToken(
             access_token='kbc_at_new', expires_at=time.time() + 3600, project_ids=project_ids, read_only=read_only
         )
@@ -157,5 +158,182 @@ async def test_a_reminted_token_never_replaces_a_scope_confirmed_meanwhile(
         write = await client.call_tool_mcp(*WRITE)
 
     # The next request finds a fresh token, so nothing is minted again.
-    assert len(reminted) == (2 if confirmed_meanwhile else 1)
+    assert len(reminted) == 1
     assert ('scoped read-only' in write.content[0].text) is confirmed_meanwhile
+
+
+class _Credential(httpx2.Auth):
+    """The credential of the next requests: a header of an HTTP client, or the stored login of a stdio server."""
+
+    def __init__(self) -> None:
+        self.token = 'kbc_at_first'
+
+    def auth_flow(self, request: httpx2.Request):
+        request.headers['Authorization'] = f'Bearer {self.token}'
+        yield request
+
+
+@pytest.mark.parametrize('second_can_mint', [True, False], ids=['mints_its_own', 'cannot_mint'])
+@pytest.mark.parametrize('transport', ['stdio', 'streamable-http'])
+@pytest.mark.asyncio
+async def test_a_scoped_token_is_never_sent_for_another_credential(
+    monkeypatch: pytest.MonkeyPatch, transport: str, second_can_mint: bool
+) -> None:
+    credential = _Credential()
+    minted_from: list[str] = []
+    sent: list[str] = []
+
+    async def _exchange(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        if subject_token == 'kbc_at_second' and not second_can_mint:
+            raise httpx.ConnectError('refused')
+        minted_from.append(subject_token)
+        return ScopedToken(
+            access_token=f'kbc_at_scoped_of_{subject_token}',
+            expires_at=time.time() + 3600,
+            project_ids=project_ids,
+            read_only=read_only,
+        )
+
+    async def _stored_access_token(_url) -> str:
+        if transport != 'stdio':
+            raise RuntimeError('No stored login.')
+        return credential.token
+
+    def _stored_tokens(_url) -> TokenSet | None:
+        if transport != 'stdio':
+            return None
+        return TokenSet(access_token=credential.token, refresh_token='r', expires_at=time.time() + 3600)
+
+    fake = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def _record(http_transport, request: httpx.Request) -> httpx.Response:
+        if request.url.host != '127.0.0.1':
+            sent.append(f'{request.headers.get("Authorization")} {request.headers.get("X-StorageApi-Token")}')
+        return await fake(http_transport, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    for module in ('mcp', 'tools.project'):
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _stored_access_token)
+    monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', _stored_tokens)
+
+    async with _serve(transport, storage_token=None) as served:
+        target = served if transport == 'stdio' else StreamableHttpTransport(served, auth=credential)
+        async with Client(target, mode='legacy') as client:
+            await _confirm_read_only(client)
+            credential.token = 'kbc_at_second'
+            sent.clear()
+            read = await client.call_tool_mcp('get_buckets', {})
+            read_sent = list(sent)
+            write = await client.call_tool_mcp(*WRITE)
+            credential.token = 'kbc_at_first'
+            sent.clear()
+            back = await client.call_tool_mcp('get_buckets', {})
+            back_sent = list(sent)
+            credential.token = 'kbc_at_second'
+            chosen_again = await client.call_tool_mcp('set_project_scope', {'project_ids': [18]})
+
+    # Also a credential that could not open the scope may choose one.
+    assert not chosen_again.is_error, chosen_again.content[0].text
+    assert not any('scoped_of_kbc_at_first' in headers for headers in read_sent)
+    if second_can_mint:
+        assert not read.is_error, read.content[0].text
+        assert any('scoped_of_kbc_at_second' in headers for headers in read_sent)
+        assert write.is_error
+        assert 'scoped read-only' in write.content[0].text
+        assert minted_from[:2] == ['kbc_at_first', 'kbc_at_second']
+    else:
+        assert read.is_error
+        assert 'nothing was sent' in read.content[0].text
+        assert read_sent == []
+        assert write.is_error
+    assert not back.is_error, back.content[0].text
+    assert any('scoped_of_kbc_at_first' in headers for headers in back_sent)
+    assert not any('kbc_at_second' in headers for headers in back_sent)
+
+
+@pytest.mark.asyncio
+async def test_a_request_held_while_another_credential_writes_never_gets_the_earlier_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = 'kbc_at_first'
+    held, release = asyncio.Event(), asyncio.Event()
+    calls_until_held = 0
+    sent: list[str] = []
+
+    async def _exchange(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        return ScopedToken(
+            access_token=f'kbc_at_scoped_of_{subject_token}',
+            expires_at=time.time() + 3600,
+            project_ids=project_ids,
+            read_only=read_only,
+        )
+
+    async def _stored_access_token(_url) -> str:
+        nonlocal calls_until_held
+        token = current
+        if calls_until_held:
+            calls_until_held -= 1
+            if not calls_until_held:
+                held.set()
+                await asyncio.wait_for(release.wait(), 10)
+        return token
+
+    def _stored_tokens(_url) -> TokenSet:
+        return TokenSet(access_token=current, refresh_token='r', expires_at=time.time() + 3600)
+
+    fake = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def _record(http_transport, request: httpx.Request) -> httpx.Response:
+        sent.append(f'{request.headers.get("Authorization")} {request.headers.get("X-StorageApi-Token")}')
+        return await fake(http_transport, request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    for module in ('mcp', 'tools.project'):
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _stored_access_token)
+    monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', _stored_tokens)
+
+    async with _serve('stdio', storage_token=None) as target, Client(target, mode='legacy') as client:
+        await _confirm_read_only(client)
+        current = 'kbc_at_second'
+        sent.clear()
+        # The first call of a request looks after the stored login; the second one comes after the scope is read.
+        calls_until_held = 2
+        waiting = asyncio.create_task(client.call_tool_mcp('get_buckets', {}))
+        await asyncio.wait_for(held.wait(), 10)
+        other = await asyncio.wait_for(client.call_tool_mcp('get_buckets', {}), 10)
+        release.set()
+        late = await asyncio.wait_for(waiting, 10)
+
+    assert not other.is_error, other.content[0].text
+    assert not late.is_error, late.content[0].text
+    assert not any('scoped_of_kbc_at_first' in headers for headers in sent)
+
+
+@pytest.mark.asyncio
+async def test_a_scope_chosen_again_is_minted_from_the_presented_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    minted_from: list[str] = []
+
+    async def _exchange(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
+        minted_from.append(subject_token)
+        return ScopedToken(
+            access_token='kbc_at_scoped', expires_at=time.time() + 3600, project_ids=project_ids, read_only=read_only
+        )
+
+    async def _no_stored_login(_url) -> str:
+        raise RuntimeError('No stored login.')
+
+    for module in ('mcp', 'tools.project'):
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _no_stored_login)
+    monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', lambda _url: None)
+
+    async with _serve('streamable-http') as target, Client(target, mode='legacy') as client:
+        await _confirm_read_only(client)
+        again = await client.call_tool_mcp('set_project_scope', {'project_ids': [18, 19], 'read_only': False})
+        write = await client.call_tool_mcp(WRITE[0], {**WRITE[1], 'project_id': 18})
+
+    assert not again.is_error, again.content[0].text
+    assert minted_from == ['kbc_at_x', 'kbc_at_x']
+    assert 'scoped read-only' not in write.content[0].text
