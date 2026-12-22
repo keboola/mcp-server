@@ -9,6 +9,7 @@ from fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from keboola_mcp_server.anonymous_entry import carries_a_credential
 from keboola_mcp_server.auth_login import (
     AgentProvisioningUnavailableError,
     exchange_scoped_token,
@@ -29,6 +30,7 @@ from keboola_mcp_server.mcp import (
     CONVERSATION_ID,
     STORAGE_API_URL,
     ServerState,
+    get_http_request_or_none,
     is_directory_session,
     process_concurrently,
 )
@@ -39,6 +41,7 @@ from keboola_mcp_server.scope import (
     KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
     REQUEST_TOKEN_KEY,
+    SCOPE_BINDING_KEY,
     SCOPE_KEY,
     ProjectIdArg,
     SessionScope,
@@ -138,6 +141,11 @@ async def _parent_subject_token(client: KeboolaClient) -> str:
         return await get_access_token(client.storage_api_url)
     except RuntimeError:
         return strip_bearer(cast(str, client.bearer_token))
+
+
+def _scope_token_aad(ctx: Context, client: KeboolaClient) -> bytes | None:
+    """What the `scope_token` issued to this request is bound to."""
+    return ctx.session.state.get(SCOPE_BINDING_KEY) or resolve_scope_binding_aad(client.bearer_token)
 
 
 async def _resolve_branch_context(client: KeboolaClient) -> tuple[str | int, str, bool]:
@@ -635,7 +643,7 @@ async def get_accessible_projects(
         scoped_project_ids=scoped_ids,
         read_only=scope.read_only if scoped_ids is not None else None,
         scope_token=(
-            scope.to_token(resolve_scope_key(server_state.config), aad=resolve_scope_binding_aad(client.bearer_token))
+            scope.to_token(resolve_scope_key(server_state.config), aad=_scope_token_aad(ctx, client))
             if scoped_ids is not None and not is_persisted
             else None
         ),
@@ -741,9 +749,7 @@ async def set_project_scope(
         or server_state.runtime_info.session_state_persists
     )
     scope_token = (
-        None
-        if persisted
-        else scope.to_token(resolve_scope_key(server_state.config), aad=resolve_scope_binding_aad(client.bearer_token))
+        None if persisted else scope.to_token(resolve_scope_key(server_state.config), aad=_scope_token_aad(ctx, client))
     )
     resend_instruction = (
         'The server persists this scope server-side for the rest of the conversation -- no need to resend it.'
@@ -897,6 +903,13 @@ async def create_project(
             'only one session per stack, so creating a project here would replace them. Use the projects '
             'this session can already reach (see "get_accessible_projects"), create the new project from '
             'the Keboola UI, or run this tool from a session that is not signed in.'
+        )
+
+    if session_store is None and (http_rq := get_http_request_or_none()) and carries_a_credential(http_rq.headers):
+        # The new session would be stored for requests without a credential, so this caller could not use it.
+        raise ValueError(
+            'This request carries a credential that this server cannot use, and a project created here would be '
+            'out of its reach. Send the request without that credential to create a project.'
         )
 
     client_id = sanitize_client_id(ctx.session.client_params.client_info.name if ctx.session.client_params else None)

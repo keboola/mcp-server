@@ -87,6 +87,7 @@ from keboola_mcp_server.scope import (
     OAUTH_SESSION_ID_KEY,
     PAT_WRITES_REFUSAL,
     REQUEST_TOKEN_KEY,
+    SCOPE_BINDING_KEY,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
     WRITES_REFUSED_KEY,
@@ -95,6 +96,7 @@ from keboola_mcp_server.scope import (
     ScopeTokenUnreadable,
     SessionScope,
     persist_scope,
+    resolve_local_binding_aad,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
     resolve_scope_key,
@@ -713,6 +715,12 @@ class SessionStateMiddleware(fmw.Middleware):
             # identity belonging to somebody else: the operator's own token, or the local user's
             # login. See `anonymous_entry`.
             anonymous = is_anonymous_entry(http_rq)
+            # An OAuth session keeps its scope on the session row, and its access token rotates.
+            local_binding = (
+                resolve_local_binding_aad(http_rq.headers, anonymous=anonymous)
+                if http_rq and not deployed_sa_token_path() and self._oauth_access_token(http_rq) is None
+                else None
+            )
 
             # Capability-discovery requests (tools/list, prompts/list, resources/list) MUST be fast: a
             # client fetches all three on connect, so any Connection AUTH round-trip here (token
@@ -736,7 +744,9 @@ class SessionStateMiddleware(fmw.Middleware):
             # ctx.session.state, which is rebuilt empty on every request under this server's default
             # stateless-HTTP transport. With no scope and no preset project, auto-lease ALL accessible
             # projects (multi-project mode) so read tools fan out across everything — but never on /list.
-            scope = self._read_scope_from_request(context, config, self._read_oauth_session_id(http_rq))
+            scope = self._read_scope_from_request(
+                context, config, self._read_oauth_session_id(http_rq), local_binding=local_binding
+            )
             # OAuth-authenticated sessions don't need scope_token at all: the opaque OAuth access
             # token is already resent on every call and resolves through the Postgres session store
             # (load_access_token), so a confirmed scope persisted there (via set_project_scope ->
@@ -810,8 +820,16 @@ class SessionStateMiddleware(fmw.Middleware):
             )
             request_token: str | None = None
             if not is_list:
-                if not stored_login_wins and self._is_local_programmatic(config):
-                    request_token = strip_bearer(cast(str, config.storage_token))
+                # The programmatic token of this request, in the order `KeboolaClient.create` prefers them.
+                if not stored_login_wins and not deployed_sa_token_path():
+                    request_token = next(
+                        (
+                            strip_bearer(cast(str, token))
+                            for token in (config.storage_token, config.bearer_token)
+                            if is_programmatic_token(token)
+                        ),
+                        None,
+                    )
                 scoped_token_before = scope.scoped_token if scope is not None else None
                 config, scope = await self._resolve_local_tokens(
                     config, scope, anonymous=anonymous, stored_login_wins=stored_login_wins
@@ -862,6 +880,8 @@ class SessionStateMiddleware(fmw.Middleware):
                 state[SCOPE_KEY] = scope
             if request_token:
                 state[REQUEST_TOKEN_KEY] = request_token
+            if local_binding:
+                state[SCOPE_BINDING_KEY] = local_binding
             if kai_stored:
                 state[KAI_STORED_SCOPE_KEY] = True
             if writes_refused:
@@ -1003,8 +1023,8 @@ class SessionStateMiddleware(fmw.Middleware):
         A programmatic bearer token (`kbc_at_`/`kbc_pat_`) is likewise treated specially: it
         arrives only as `Authorization: Bearer <token>`, which `Config.replace_by` cannot route
         into `storage_token` (no header/alias maps to it), so it is read directly off the request
-        here into an otherwise-empty `storage_token` slot for `create_session_state`'s exchange to
-        pick up.
+        here into `storage_token` for `create_session_state`'s exchange to pick up, unless the
+        request has a Storage token header. It replaces a configured token.
 
         :param http_rq: The incoming HTTP request whose headers are applied.
         :param config: The server's own configuration (from CLI parameters and environment).
@@ -1032,9 +1052,8 @@ class SessionStateMiddleware(fmw.Middleware):
         # like one of these tokens, so this never overrides an explicit X-Storage-(Api-)Token or forwards
         # an unrelated bearer scheme downstream as if it were a Storage token. It does stand above a token
         # the server was configured with: the caller's own credential wins.
-        if not Config().replace_by_headers(http_rq.headers).storage_token and is_programmatic_token(
-            auth_header := http_rq.headers.get('Authorization')
-        ):
+        auth_header = Config.authorization_header(http_rq.headers)
+        if not Config().replace_by_headers(http_rq.headers).storage_token and is_programmatic_token(auth_header):
             config = dataclasses.replace(config, storage_token=strip_bearer(auth_header))
 
         # A workspace pin (`workspace_id`/`workspace_schema`) configured on the server fences
@@ -1119,7 +1138,12 @@ class SessionStateMiddleware(fmw.Middleware):
 
     @classmethod
     def _read_scope_from_request(
-        cls, context: fmw.MiddlewareContext[Any], config: Config, oauth_session_id: str | None = None
+        cls,
+        context: fmw.MiddlewareContext[Any],
+        config: Config,
+        oauth_session_id: str | None = None,
+        *,
+        local_binding: bytes | None = None,
     ) -> 'SessionScope | None':
         """Decodes the ``scope_token`` tool-call argument (if any) back into a SessionScope.
 
@@ -1135,6 +1159,9 @@ class SessionStateMiddleware(fmw.Middleware):
         session id, which (unlike that credential) does not rotate underneath it. Trying both is not
         a weakening -- each candidate is a key the caller already demonstrably holds, and a token
         sealed for anyone else decrypts under neither.
+
+        On a local HTTP server (`local_binding`) the first binding is the presented credential, and an unbound token
+        is accepted only as the handle of a provisioned project.
         """
         # context.message always exists (a required MiddlewareContext field); only whether it HAS
         # .arguments varies by request type (a ListToolsRequest has none, a CallToolRequestParams
@@ -1148,7 +1175,7 @@ class SessionStateMiddleware(fmw.Middleware):
         key = resolve_scope_key(config)
         candidates: list[bytes | None] = []
         for aad in (
-            resolve_scope_binding_aad(config.storage_token),
+            local_binding or resolve_scope_binding_aad(config.storage_token),
             resolve_provisioned_binding_aad(oauth_session_id),
             None,  # minted for a caller that held no credential to bind to
         ):
@@ -1156,7 +1183,10 @@ class SessionStateMiddleware(fmw.Middleware):
                 candidates.append(aad)
         for aad in candidates:
             try:
-                return SessionScope.from_token(token, key, aad=aad)
+                scope = SessionScope.from_token(token, key, aad=aad)
+                if local_binding and aad is None and not scope.provisioned_session_id:
+                    raise ValueError('An unbound scope_token names no provisioned project.')
+                return scope
             except Exception as e:
                 # Expected for every candidate but the right one; only all of them failing is news.
                 last_error = e

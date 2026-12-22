@@ -219,6 +219,16 @@ class Config:
         return sum(1 for key, _ in headers.items() if cls._normalize(key) in spellings)
 
     @staticmethod
+    def authorization_header(headers: Mapping[str, str]) -> str | None:
+        """The first `Authorization` value that is not empty."""
+        return next((v for k, v in headers.items() if k.lower() == 'authorization' and v.strip()), None)
+
+    @classmethod
+    def is_credential_header(cls, name: str) -> bool:
+        """Whether a header of this name sets a credential, under any accepted spelling."""
+        return any(cls.count_header_values({name: ''}, field) for field in ('storage_token', 'bearer_token'))
+
+    @staticmethod
     def _normalize(name: str) -> str:
         """Removes dashes and underscores from the input string and turns it into lowercase."""
         return name.lower().replace('_', '').replace('-', '')
@@ -306,8 +316,12 @@ class Config:
         configuration and must never be settable by a caller-supplied header, under any of the
         exact/`KBC_`/`X-` name spellings `_read_options` accepts -- see the "Security hardening"
         RFC increment.
+
+        An empty credential header counts as not sent (an unset header template is forwarded that way), so that it
+        neither hides the same credential under another header nor erases a configured one.
         """
-        return dataclasses.replace(self, **self._read_options(headers, allowed_fields=self._HEADER_ELIGIBLE_FIELDS))
+        sent = {k: v for k, v in headers.items() if v.strip() or not self.is_credential_header(k)}
+        return dataclasses.replace(self, **self._read_options(sent, allowed_fields=self._HEADER_ELIGIBLE_FIELDS))
 
     def __repr__(self) -> str:
         params: list[str] = []

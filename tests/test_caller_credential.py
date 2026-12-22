@@ -134,6 +134,7 @@ async def test_the_projects_chosen_at_login_do_not_apply_to_a_caller_with_its_ow
     # The login of the host chose a project; this caller has not chosen any yet.
     assert result.is_error
     assert 'no scope has been confirmed' in result.content[0].text
+    assert set(connection.subjects) == {CALLER}
     assert not connection.carried(HOST)
 
 
@@ -166,3 +167,119 @@ async def test_the_preview_route_follows_the_same_rule(connection, headers, expe
 
     assert connection.carried(expected)
     assert not connection.carried(CALLER if expected == HOST else HOST)
+
+
+@pytest.mark.parametrize('server_config', [{}, {'storage_token': '18-configured'}], ids=['login', 'legacy_configured'])
+@pytest.mark.parametrize(
+    'own_token', [[('X-StorageApi-Token', '18-caller')], []], ids=['beside_a_legacy_token', 'alone']
+)
+@pytest.mark.parametrize(
+    ('tool', 'arguments'), [('get_accessible_projects', {}), ('set_project_scope', {'project_ids': [18]})]
+)
+@pytest.mark.asyncio
+async def test_the_scope_tools_never_read_the_login_for_a_caller_with_a_credential(
+    connection, server_config, own_token, tool, arguments
+) -> None:
+    headers = dict([*own_token, ('X-Bearer-Token', CALLER), ('X-KBC-ProjectId', '18')])
+    async with _serve(**server_config) as url, Client(StreamableHttpTransport(f'{url}/mcp', headers=headers)) as client:
+        connection.sent.clear()
+        await client.call_tool_mcp(tool, arguments)
+
+    assert not connection.carried(HOST)
+    assert HOST not in connection.subjects
+
+
+@pytest.mark.parametrize(
+    ('headers', 'expected'),
+    [
+        ([('X-Storage-Token', ''), ('X-StorageApi-Token', '18-caller')], '18-caller'),
+        ([('X-StorageApi-Token', '18-caller'), ('X-StorageApi-Token', '')], '18-caller'),
+        ([('Authorization', ''), ('Authorization', f'Bearer {CALLER}')], CALLER),
+        ([('X-StorageApi-Token', '')], '18-configured'),
+    ],
+    ids=['other_spelling', 'repeated', 'authorization', 'configured_token_kept'],
+)
+@pytest.mark.asyncio
+async def test_an_empty_header_hides_nothing(connection, headers, expected) -> None:
+    body = {'toolName': 'update_config', 'toolParams': {'component_id': 'c', 'configuration_id': '1'}}
+    async with _serve(storage_token='18-configured') as url, httpx.AsyncClient() as client:
+        await client.post(f'{url}/preview/configuration', json=body, headers=headers)
+
+    assert connection.carried(expected)
+    assert not connection.carried(HOST)
+
+
+_FIRST = {'Authorization': 'Bearer kbc_at_first'}
+_SECOND = {'Authorization': 'Bearer kbc_at_second'}
+
+
+@pytest.mark.parametrize(
+    ('issued_to', 'resent_by', 'accepted'),
+    [
+        ({}, {}, True),
+        (_FIRST, _FIRST, True),
+        ({}, _FIRST, False),
+        (_FIRST, _SECOND, False),
+        (_FIRST, {}, False),
+        ({}, {'Authorization': 'Basic abc'}, False),
+    ],
+    ids=['login_to_login', 'same_caller', 'login_to_caller', 'another_caller', 'caller_to_login', 'login_to_basic'],
+)
+@pytest.mark.asyncio
+async def test_a_scope_token_serves_only_the_credential_it_was_issued_to(
+    connection, monkeypatch, issued_to, resent_by, accepted
+) -> None:
+    host_token = [HOST]
+
+    async def _rotating_access_token(_url, **_kwargs) -> str:
+        return host_token[0]
+
+    for module in ('mcp', 'tools.project'):
+        monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _rotating_access_token)
+
+    async with _serve() as url:
+        async with Client(StreamableHttpTransport(f'{url}/mcp', headers=issued_to)) as client:
+            scoped = await client.call_tool_mcp('set_project_scope', {'project_ids': [18, 19]})
+        assert not scoped.is_error, scoped.content[0].text
+        # The login rotates its token between the two calls.
+        host_token[0] = f'{HOST}_rotated'
+        async with Client(StreamableHttpTransport(f'{url}/mcp', headers=resent_by)) as client:
+            connection.sent.clear()
+            result = await client.call_tool_mcp(
+                'get_buckets', {'scope_token': scoped.structured_content['scope_token']}
+            )
+
+    if accepted:
+        assert not result.is_error, result.content[0].text
+        assert connection.carried('kbc_at_scoped_of_')
+    else:
+        assert result.is_error
+        assert 'cannot be read' in result.content[0].text
+        assert not connection.carried('kbc_at_scoped_of_')
+
+
+@pytest.mark.asyncio
+async def test_a_caller_whose_credential_the_server_cannot_use_creates_no_project(connection, monkeypatch) -> None:
+    # A host without a login, where nothing else stands in the way of provisioning.
+    monkeypatch.setattr('keboola_mcp_server.tools.project.load_tokens', lambda _url, **_kwargs: None)
+    headers = {'Authorization': 'Basic abc'}
+    async with _serve() as url, Client(StreamableHttpTransport(f'{url}/mcp', headers=headers)) as client:
+        result = await client.call_tool_mcp('create_project', {})
+
+    assert result.is_error
+    assert 'cannot use' in result.content[0].text
+    assert connection.sent == []
+
+
+@pytest.mark.asyncio
+async def test_the_preview_route_answers_503_when_the_login_cannot_be_refreshed(connection, monkeypatch) -> None:
+    async def _unreachable(_url, **_kwargs) -> str:
+        raise httpx.ConnectError('internal detail')
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_access_token', _unreachable)
+    body = {'toolName': 'update_config', 'toolParams': {'component_id': 'c', 'configuration_id': '1'}}
+    async with _serve() as url, httpx.AsyncClient() as client:
+        response = await client.post(f'{url}/preview/configuration', json=body)
+
+    assert response.status_code == 503
+    assert 'internal detail' not in response.text
