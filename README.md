@@ -236,9 +236,9 @@ When you start the server over **stdio in an interactive terminal** with no stor
 
 Over **HTTP**, which credential a request runs on depends on what it carries:
 
-- A Storage token header, or an `Authorization: Bearer` session or personal access token (`kbc_at_`/`kbc_pat_`): that one.
+- A Storage token header, or an `Authorization: Bearer` session or personal access token (`kbc_at_`/`kbc_pat_`): that one. With a Legacy Storage token header and `X-Bearer-Token` beside it, Storage gets the bearer.
 - Nothing: `KBC_STORAGE_TOKEN` if set, otherwise the stored session.
-- Another kind of credential (for example `Authorization: Basic`): never the stored session, but a configured `KBC_STORAGE_TOKEN` still serves it.
+- Another kind of credential (for example `Authorization: Basic`): never the stored session, but a configured `KBC_STORAGE_TOKEN` still serves it. With `X-Bearer-Token` beside a configured Legacy Storage token, Storage gets the bearer.
 
 A `scope_token` is bound to the credential of the request that got it. When that credential changes, confirm the scope again.
 

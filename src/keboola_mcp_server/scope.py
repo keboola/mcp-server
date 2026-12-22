@@ -177,8 +177,7 @@ def resolve_provisioned_binding_aad(oauth_session_id: str | None) -> bytes | Non
     is just as unavailable to a different caller, so it binds exactly as tightly.
 
     A no-op (returns None) on a local server, and for a caller with no OAuth session at all -- the
-    newcomer this feature exists for holds no credential to bind to. See `resolve_scope_binding_aad`
-    for why a local server needs no binding.
+    newcomer this feature exists for holds no credential to bind to.
 
     Unlike that function this does not hash, because here hashing would protect nothing. AAD is
     never transmitted (`crypto.encrypt`): it is bound into the auth tag and must be re-supplied by

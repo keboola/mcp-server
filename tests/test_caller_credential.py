@@ -212,6 +212,7 @@ async def test_an_empty_header_hides_nothing(connection, headers, expected) -> N
 
 _FIRST = {'Authorization': 'Bearer kbc_at_first'}
 _SECOND = {'Authorization': 'Bearer kbc_at_second'}
+_STORAGE_HEADER = {'X-StorageApi-Token': 'kbc_at_first'}
 
 
 @pytest.mark.parametrize(
@@ -223,8 +224,19 @@ _SECOND = {'Authorization': 'Bearer kbc_at_second'}
         (_FIRST, _SECOND, False),
         (_FIRST, {}, False),
         ({}, {'Authorization': 'Basic abc'}, False),
+        ({}, _STORAGE_HEADER, False),
+        (_STORAGE_HEADER, _STORAGE_HEADER | {'X-Bearer-Token': 'other'}, False),
     ],
-    ids=['login_to_login', 'same_caller', 'login_to_caller', 'another_caller', 'caller_to_login', 'login_to_basic'],
+    ids=[
+        'login_to_login',
+        'same_caller',
+        'login_to_caller',
+        'another_caller',
+        'caller_to_login',
+        'login_to_basic',
+        'login_to_storage_header',
+        'another_bearer_header',
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_scope_token_serves_only_the_credential_it_was_issued_to(
