@@ -39,7 +39,8 @@ STORAGE_EVENTS_CREATE_SCOPE = 'storage:events:create'
 STORAGE_WORKSPACE_CREATE_SCOPE = 'storage:workspace:create'
 # An assertion this close to its expiry is exchanged again. Covers the transport's retry backoff.
 RENEW_BEFORE_EXPIRY_SECONDS = 60
-# Waits before repeating an exchange that could not reach Connection or got a gateway error.
+# Waits before repeating an exchange whose connection failed or that got a gateway error. A read timeout is
+# not repeated: a client gives up on a listing after 30 s.
 RETRY_DELAYS_SECONDS = (0.5, 1.0)
 ASSERTION_PREFIX = 'kbc_txn_'
 PROJECT_REQUIRED_CODE = 'manage.assertion.projectRequired'
@@ -49,6 +50,8 @@ _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _RETRY_STATUSES = frozenset(
     {int(HTTPStatus.BAD_GATEWAY), int(HTTPStatus.SERVICE_UNAVAILABLE), int(HTTPStatus.GATEWAY_TIMEOUT)}
 )
+# The connection was not made, or was dropped.
+_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
 _PASS_THROUGH_STATUSES = frozenset(
     {int(HTTPStatus.BAD_REQUEST), int(HTTPStatus.UNAUTHORIZED), int(HTTPStatus.FORBIDDEN)}
 )
@@ -158,7 +161,7 @@ class AssertionExchanger:
             try:
                 response = await self._client().post(self._url, headers=headers, json=body)
             except httpx.HTTPError as e:
-                if delay is None or not isinstance(e, httpx.TransportError):
+                if delay is None or not isinstance(e, _RETRY_ERRORS):
                     # Not chained: the request object carries the credential.
                     raise AssertionExchangeError(
                         f'Could not reach Connection to exchange the credential ({type(e).__name__}).',

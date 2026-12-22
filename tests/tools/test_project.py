@@ -863,11 +863,12 @@ async def test_set_project_scope_read_only_success_omits_local_only_note(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('assertions', 'stored_token'), [(False, 'kbc_at_scoped'), (True, None)])
 async def test_set_project_scope_stores_the_requested_read_only(
-    mcp_context_client: Context, mocker: MockerFixture
+    mcp_context_client: Context, mocker: MockerFixture, assertions: bool, stored_token: str | None
 ) -> None:
     # Connection answering with a writable token must not turn a read-only request into a writable scope.
-    _prep_client(mcp_context_client, mocker)
+    _prep_client(mcp_context_client, mocker).uses_assertions = assertions
     minted = SimpleNamespace(access_token='kbc_at_scoped', expires_at=time.time() + 3600, read_only=False)
     mocker.patch('keboola_mcp_server.tools.project.exchange_scoped_token', new=mocker.AsyncMock(return_value=minted))
 
@@ -875,6 +876,7 @@ async def test_set_project_scope_stores_the_requested_read_only(
 
     assert result.read_only is True
     assert mcp_context_client.session.state[SCOPE_KEY].read_only is True
+    assert mcp_context_client.session.state[SCOPE_KEY].scoped_token == stored_token
     assert 'enforced by this server only' in result.llm_instruction
 
 

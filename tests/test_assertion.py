@@ -9,7 +9,7 @@ import json
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -545,7 +545,7 @@ def _kai(monkeypatch: pytest.MonkeyPatch, *, stored: KaiScope | None, introspect
 KAI = {'conversation_id': 'conv-1', 'postgres_dsn': 'postgresql://unused'}
 
 
-class TestReviewFindings:
+class TestScopeAndExchangeBounds:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('failure', ['lookup_fails', 'project_lost'])
     async def test_unreadable_kai_scope_sends_nothing(self, stack, switch_on, monkeypatch, failure) -> None:
@@ -670,6 +670,63 @@ class TestReviewFindings:
 
         assert scope.scoped_token is None
         assert exchange_grant(_broker(sa_token_path), scope, parent_token=PAT).refusal
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('error', 'attempts'),
+        [(httpx.ConnectTimeout, 3), (httpx.RemoteProtocolError, 3), (httpx.ReadTimeout, 1)],
+    )
+    async def test_exchange_retries_only_a_failed_or_dropped_connection(
+        self, stack, sa_token_path, monkeypatch, error, attempts
+    ) -> None:
+        monkeypatch.setattr(assertion_module, 'RETRY_DELAYS_SECONDS', (0, 0))
+        sent = []
+
+        async def _fail(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            raise error('down', request=request)
+
+        stack.handle = _fail
+
+        with pytest.raises(AssertionExchangeError):
+            await _broker(sa_token_path).get(PAT, 123)
+
+        assert len(sent) == attempts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('assertions', 'cancel_fails'), [(True, False), (True, True), (False, False)])
+    async def test_failed_poll_cancels_the_query_only_with_assertions(self, assertions, cancel_fails) -> None:
+        workspace = _SnowflakeWorkspace(1, 'schema', Mock(spec=KeboolaClient, uses_assertions=assertions))
+        query_client = AsyncMock()
+        query_client.get_job_status.side_effect = AssertionExchangeError('renewal failed', status_code=502)
+        if cancel_fails:
+            query_client.cancel_job.side_effect = AssertionExchangeError('still down', status_code=502)
+        workspace._qsclient = query_client
+
+        with pytest.raises(AssertionExchangeError, match='renewal failed'):
+            await workspace._polled_job_status('job-1')
+
+        assert query_client.cancel_job.await_count == int(assertions)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('assertions', 'kept'), [(True, None), (False, 'kbc_at_reminted')])
+    async def test_writable_remint_of_a_read_only_scope(
+        self, stack, sa_token_path, monkeypatch, assertions, kept
+    ) -> None:
+        if assertions:
+            monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+
+        async def _writable(url, *, subject_token, project_ids, read_only):
+            return type('T', (), {'access_token': 'kbc_at_reminted', 'expires_at': 2.0, 'read_only': False})()
+
+        monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _writable)
+        scope = SessionScope(project_ids=[123], read_only=True, scoped_token=SCOPED, scoped_expires_at=1.0)
+
+        _, refreshed = await SessionStateMiddleware._resolve_local_tokens(
+            Config(storage_api_url=STACK, storage_token=PAT), scope
+        )
+
+        assert refreshed.scoped_token == kept
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('failure', ['connection_error', 502, 503, 504])

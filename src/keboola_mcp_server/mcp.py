@@ -728,7 +728,8 @@ class SessionStateMiddleware(fmw.Middleware):
             # client fetches all three on connect, so any Connection AUTH round-trip here (token
             # introspect, refresh, or scoped-exchange) makes connecting hang until the client's 30s
             # timeout. For /list we skip all that extra auth work — no auto-lease, no token refresh, no
-            # scoped re-mint — and use the stored session token as-is. (create_session_state below may
+            # scoped re-mint — and use the stored session token as-is (with assertions, `tools/list` of a Kai
+            # conversation still reads its scope, see below). (create_session_state below may
             # still make ordinary Storage calls, e.g. WorkspaceManager.create; the point is /list adds
             # none of the introspect/refresh/exchange round-trips.) Scope and fresh tokens are
             # established on the first real (non-list) tool call.
@@ -764,12 +765,12 @@ class SessionStateMiddleware(fmw.Middleware):
             # Deployed, non-OAuth, programmatic-token sessions (Kai) carry no MCP-minted
             # identifier and no persistent ctx.session -- kai_session_scope RFC persists their
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
-            # A listing adds no auth round-trips, except with assertions: without the scope it would exchange
-            # the writable parent of a read-only conversation.
+            # With assertions `tools/list` reads the scope too: it calls services, and without the scope would
+            # exchange the writable parent of a read-only conversation. The other listings call none.
             kai_unreadable = False
             if (
                 scope is None
-                and (not is_list or assertion_enabled())
+                and (not is_list or (context.method == 'tools/list' and assertion_enabled()))
                 and config.conversation_id
                 and deployed_sa_token_path()
                 and self._oauth_access_token(http_rq) is None
