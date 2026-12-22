@@ -470,7 +470,7 @@ class TestMultiProjectMiddleware:
         )
         seen: list = []
 
-        async def fake_client_for_project(_ss, _url, token, pid, ro, resolution_subject=None):
+        async def fake_client_for_project(_ss, _url, token, pid, ro, resolution_subject=None, queue_family=None):
             seen.append((pid, token, ro, resolution_subject))
             return f'client-{pid}'
 
@@ -580,6 +580,55 @@ class TestMultiProjectMiddleware:
             assert headers.get('X-KBC-ProjectId') in {'11', '22'}
             assert 'kbc_at_whole_stack' not in str(headers)
             assert 'X-StorageAPI-Token' not in headers
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'tool_read_only', 'arguments', 'expected_calls'),
+        [
+            ('update_config', False, {'project_id': '22'}, 1),  # non-active project write
+            ('get_tables', True, {}, 2),  # fan-out read over both scoped projects
+        ],
+        ids=['non_active_write', 'fan_out_read'],
+    )
+    @pytest.mark.asyncio
+    async def test_read_only_scope_without_token_with_pass_on_refuses_the_targets_and_never_sends_the_parent(
+        self, monkeypatch, tool_name, tool_read_only, arguments, expected_calls
+    ) -> None:
+        # Review finding 1 (artifact a-9208a2a28042) in the multiproject swap path: a read-only
+        # scope still WITHOUT a scoped token (on_request's mint failed or was not allowed on this
+        # request) gets the refusal here too -- the swap path mints nothing (allow_mint=False adds
+        # no auth round-trip). Every per-project client's three targets fail with the clear error,
+        # the auth-bridge is never called, and the writable parent is never sent anywhere.
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        scope = SessionScope(project_ids=[11, 22], read_only=True, confirmed=True)
+        context, state = self._ctx(scope, tool_name, read_only=tool_read_only, arguments=dict(arguments))
+        state[KeboolaClient.STATE_KEY] = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='legacy-project-11-token',
+            bearer_token='kbc_at_whole_stack',
+        )
+        resolver = MagicMock()
+        resolver.resolve = AsyncMock(return_value='legacy-token')
+        refusals: list = []
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(state)
+            for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+                with pytest.raises(RuntimeError, match='read-only'):
+                    getattr(client, prop)
+                refusals.append(prop)
+            for raw in (client._jobs_queue_client, client._ai_service_client, client._sync_actions_client):
+                assert 'kbc_at_whole_stack' not in str(raw.raw_client.headers)
+                assert not raw.raw_client.headers.get('Authorization')
+            return self._result('rows')
+
+        with (
+            patch.object(ServerState, 'storage_token_resolver', MagicMock(return_value=resolver)),
+            patch.object(WorkspaceManager, 'create', AsyncMock(return_value='wsm')),
+        ):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        assert len(refusals) == 3 * expected_calls
+        resolver.resolve.assert_not_awaited()
 
     @pytest.mark.parametrize('read_only', [True, False], ids=['read_only', 'writable'])
     @pytest.mark.asyncio

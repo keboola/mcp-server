@@ -28,6 +28,7 @@ from keboola_mcp_server.clients.storage import AsyncStorageClient
 from keboola_mcp_server.config import ServerRuntimeInfo, pass_on_bearer_enabled
 from keboola_mcp_server.errors import is_caller_error
 from keboola_mcp_server.mcp import build_tracing_headers
+from keboola_mcp_server.scope import READ_ONLY_SCOPE_UNBOUNDED_REFUSAL
 
 # The calls that repeat only a provably unprocessed request (RETRY_UNPROCESSED).
 _UNPROCESSED_ONLY_CALLS = [
@@ -1553,6 +1554,136 @@ class TestQueueFamilyTokenPassOn:
             monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', value)
 
         assert pass_on_bearer_enabled() is expected
+
+
+class TestQueueFamilyRefusal:
+    """DMD-3510 security-review follow-up (artifact a-9208a2a28042, finding 1): a read-only scope
+    that could not be bounded -- no scoped token, and minting one failed or was not allowed on this
+    request -- gives the jobs-queue/AI-service/sync-actions targets NO credential at all. Any call
+    through the three clients fails with the clear refusal error; the writable parent is never sent
+    as a fall back. Honored on the bearer path (the pass-on switch on, or a local server, which
+    never exchanges); the switched-off deployed path (the auth-bridge exchange) stays as today."""
+
+    @pytest.mark.asyncio
+    async def test_bearer_path_refusal_fails_the_three_targets_with_the_clear_error(self, monkeypatch) -> None:
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        resolver = AsyncMock(spec=StorageTokenResolver)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_parent',
+            project_id='42',
+            token_resolver=resolver,
+            headers={'X-KBC-ProjectId': '42'},
+            readonly=True,
+            queue_family_refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL,
+        )
+
+        for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+            with pytest.raises(RuntimeError, match='read-only'):
+                getattr(client, prop)
+        # The refusal is lazy and queue-family only: Storage calls are unaffected.
+        assert client.storage_client is not None
+        # No credential at all reached the three targets -- above all not the writable parent.
+        for raw in (client._jobs_queue_client, client._ai_service_client, client._sync_actions_client):
+            assert 'kbc_at_parent' not in str(raw.raw_client.headers)
+            assert not raw.raw_client.headers.get('Authorization')
+            assert not raw.raw_client.headers.get('X-StorageAPI-Token')
+        resolver.resolve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_local_server_honors_the_refusal_with_the_switch_off(self, monkeypatch) -> None:
+        # A local server never exchanges, so its bearer fallback is a credential-sending path: the
+        # refusal binds there with the switch off too.
+        monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
+        monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_parent',
+            project_id='42',
+            readonly=True,
+            queue_family_refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL,
+        )
+
+        for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+            with pytest.raises(RuntimeError, match='read-only'):
+                getattr(client, prop)
+        for raw in (client._jobs_queue_client, client._ai_service_client, client._sync_actions_client):
+            assert 'kbc_at_parent' not in str(raw.raw_client.headers)
+
+    @pytest.mark.asyncio
+    async def test_switched_off_deployed_path_ignores_the_refusal(self, monkeypatch) -> None:
+        # Class B of the freeze rules: with the switch off on a deployed server the three targets
+        # keep the exchanged legacy token exactly as today; the refusal is a bearer-path bound only.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.delenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', raising=False)
+        resolver = AsyncMock(spec=StorageTokenResolver)
+        resolver.resolve = AsyncMock(return_value='legacy-project-42-token')
+
+        client = await KeboolaClient.create(
+            storage_api_url='https://connection.keboola.com',
+            storage_token='kbc_at_parent',
+            project_id='42',
+            token_resolver=resolver,
+            readonly=True,
+            queue_family_refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL,
+        )
+
+        headers = client.jobs_queue_client.raw_client.headers
+        assert headers.get('X-StorageAPI-Token') == 'legacy-project-42-token'
+        assert client.ai_service_client is not None
+        assert client.sync_actions_client is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('branch_id', [None, 'feature-1'], ids=['production_rebuild', 'dev_branch_rebuild'])
+    async def test_with_branch_id_keeps_the_refusal(self, monkeypatch, mocker, branch_id) -> None:
+        # Review finding 3: with_branch_id rebuilds the client at two sites and previously dropped
+        # the queue-family bound -- a branched client must keep the refusal.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        client = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='kbc_at_parent',
+            branch_id='999',
+            readonly=True,
+            queue_family_refusal=READ_ONLY_SCOPE_UNBOUNDED_REFUSAL,
+        )
+        client.storage_client.dev_branch_detail = mocker.AsyncMock(return_value={'isDefault': False})
+
+        branched = await client.with_branch_id(branch_id)
+
+        assert branched is not client
+        for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+            with pytest.raises(RuntimeError, match='read-only'):
+                getattr(branched, prop)
+        for raw in (branched._jobs_queue_client, branched._ai_service_client, branched._sync_actions_client):
+            assert 'kbc_at_parent' not in str(raw.raw_client.headers)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('branch_id', [None, 'feature-1'], ids=['production_rebuild', 'dev_branch_rebuild'])
+    async def test_with_branch_id_keeps_the_scoped_credential(self, monkeypatch, mocker, branch_id) -> None:
+        # The same two rebuild sites must keep the bounding scoped credential, not fall back to
+        # the session's own bearer.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        client = KeboolaClient(
+            storage_api_url='https://connection.keboola.com',
+            legacy_storage_token='kbc_at_parent',
+            branch_id='999',
+            readonly=True,
+            queue_family_credential='kbc_at_scoped_readonly',
+        )
+        client.storage_client.dev_branch_detail = mocker.AsyncMock(return_value={'isDefault': False})
+
+        branched = await client.with_branch_id(branch_id)
+
+        assert branched is not client
+        for service_client in (branched.jobs_queue_client, branched.ai_service_client, branched.sync_actions_client):
+            headers = service_client.raw_client.headers
+            assert headers.get('Authorization') == 'Bearer kbc_at_scoped_readonly'
+            assert 'kbc_at_parent' not in str(headers)
 
 
 class TestStepUpStorageClient:

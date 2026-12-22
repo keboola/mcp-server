@@ -155,6 +155,7 @@ class KeboolaClient:
         own_stack_storage_api_url: str | None = None,
         resolution_subject: str | None = None,
         queue_family_credential: str | None = None,
+        queue_family_refusal: str | None = None,
     ) -> 'KeboolaClient':
         """
         Builds a client from the credential a caller was handed, classifying it and -- when it is
@@ -193,8 +194,13 @@ class KeboolaClient:
         :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions clients
             send instead of the session's own bearer when the session is bounded by a narrower one --
             a read-only scope's scoped token (DMD-3510: the three targets get the credential that
-            bounds the session, never its writable parent). Honored only when the pass-on switch is
-            on; with it off the three targets keep the exchanged legacy token exactly as today.
+            bounds the session, never its writable parent). Honored only on the bearer path (the
+            pass-on switch on, or a local server); the switched-off deployed path keeps the exchanged
+            legacy token exactly as today. Chosen in one place: `scope.choose_queue_family_credential`.
+        :param queue_family_refusal: Set when the three targets must get no credential at all -- a
+            read-only scope that could not be bounded (no scoped token, and minting one failed).
+            Any call through the three clients then fails with this clear error; the parent is
+            never sent as a fall back. Honored only on the bearer path, like the credential.
         """
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
@@ -256,6 +262,7 @@ class KeboolaClient:
             readonly=readonly,
             own_stack_storage_api_url=own_stack_storage_api_url,
             queue_family_credential=queue_family_credential,
+            queue_family_refusal=queue_family_refusal,
         )
         try:
             return await client.with_branch_id(branch_id)
@@ -282,6 +289,7 @@ class KeboolaClient:
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
                 queue_family_credential=self._queue_family_credential,
+                queue_family_refusal=self._queue_family_refusal,
             )
         else:
             try:
@@ -313,6 +321,7 @@ class KeboolaClient:
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
                 queue_family_credential=self._queue_family_credential,
+                queue_family_refusal=self._queue_family_refusal,
             )
 
     def __init__(
@@ -326,6 +335,7 @@ class KeboolaClient:
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
         queue_family_credential: str | None = None,
+        queue_family_refusal: str | None = None,
     ) -> None:
         """
         Initialize the client from two already-classified credentials. A raw, not-yet-classified
@@ -355,12 +365,16 @@ class KeboolaClient:
             (a read-only scope's scoped token). Honored only on the bearer branch below -- i.e. with
             the pass-on switch on (or on a local server, which never exchanges); a deployed server
             with the switch off keeps the legacy token exactly as today. See `create()`.
+        :param queue_family_refusal: Set when the three targets must get no credential (a read-only
+            scope that could not be bounded). The three client properties then raise this clear
+            error on access; honored only on the bearer branch, like the credential. See `create()`.
         """
         self._legacy_storage_token = legacy_storage_token
         self._bearer_token = bearer_token
         self._branch_id = branch_id
         self._own_stack_storage_api_url = own_stack_storage_api_url
         self._queue_family_credential = queue_family_credential
+        self._queue_family_refusal: str | None = None  # set on the bearer branch below
         self._headers = dict(headers) if headers else None
         self._features_cache: set[str] | None = None
         # Session-scoped cache of flow configuration schemas keyed by flow type (component id).
@@ -406,18 +420,30 @@ class KeboolaClient:
         #
         # With the pass-on switch on (DMD-3510) a deployed server does the same: the three targets
         # verify the bearer with `X-KBC-ProjectId` on their own (api-bundle 6.4.1+) and `create()`
-        # skips the auth-bridge exchange for this use. A read-only session bounded by a narrower
-        # credential (its scoped token) sends that one to the three targets, never the writable
-        # parent the base client is built from. Any other credential -- a genuine legacy Storage
-        # token, an OAuth session's separately-supplied bearer -- keeps the present path.
-        if is_programmatic_token(self._legacy_storage_token) and (
+        # skips the auth-bridge exchange for this use. The credential itself is chosen in ONE
+        # place -- `scope.choose_queue_family_credential` -- and arrives here as
+        # `queue_family_credential` (the bounding scoped token, never the writable parent of a
+        # read-only session) or as `queue_family_refusal` (a read-only scope that could not be
+        # bounded: the three clients get no credential and fail with that clear error on use --
+        # never a fall back to the parent). Any other credential -- a genuine legacy Storage
+        # token, an OAuth session's separately-supplied bearer -- keeps the present path, and so
+        # does the switched-off deployed path (the auth-bridge exchange), which ignores both.
+        queue_family_bearer_path = is_programmatic_token(self._legacy_storage_token) and (
             pass_on_bearer_enabled() or not deployed_sa_token_path()
-        ):
-            queue_family_token = (
-                f'Bearer {strip_bearer(queue_family_credential)}' if queue_family_credential else bearer_or_sapi_token
-            )
+        )
+        if queue_family_bearer_path:
+            if queue_family_refusal is not None:
+                # No credential at all: the clients are built without one and the properties
+                # below refuse every call with the clear error.
+                queue_family_token = ''
+            elif queue_family_credential:
+                queue_family_token = f'Bearer {strip_bearer(queue_family_credential)}'
+            else:
+                queue_family_token = bearer_or_sapi_token
+            self._queue_family_refusal = queue_family_refusal
         else:
             queue_family_token = self._legacy_storage_token
+            self._queue_family_refusal = None
         self._jobs_queue_client = JobsQueueClient.create(
             root_url=queue_api_url,
             token=queue_family_token,
@@ -590,12 +616,21 @@ class KeboolaClient:
             readonly=None,
         )
 
+    def _raise_if_queue_family_refused(self) -> None:
+        """Raises the clear refusal error when the three queue-family targets must get no
+        credential (a read-only scope that could not be bounded -- DMD-3510 review follow-up).
+        The writable parent is never sent as a fall back."""
+        if self._queue_family_refusal is not None:
+            raise RuntimeError(self._queue_family_refusal)
+
     @property
     def jobs_queue_client(self) -> 'JobsQueueClient':
+        self._raise_if_queue_family_refused()
         return self._jobs_queue_client
 
     @property
     def ai_service_client(self) -> 'AIServiceClient':
+        self._raise_if_queue_family_refused()
         return self._ai_service_client
 
     @property
@@ -616,6 +651,7 @@ class KeboolaClient:
 
     @property
     def sync_actions_client(self) -> 'SyncActionsClient':
+        self._raise_if_queue_family_refused()
         return self._sync_actions_client
 
     @property

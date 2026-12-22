@@ -19,7 +19,13 @@ from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import build_tracing_headers, deployed_sa_token_path
 from keboola_mcp_server.errors import sanitized_failure
 from keboola_mcp_server.mcp import ServerState, is_read_only_tool, is_strict_workspace_scope
-from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope
+from keboola_mcp_server.scope import (
+    PROJECT_ID_ARG,
+    SCOPE_KEY,
+    QueueFamilyChoice,
+    SessionScope,
+    choose_queue_family_credential,
+)
 from keboola_mcp_server.tools.constants import BOOTSTRAP_TOOLS, MERGE_REQUEST_SESSION_BOUND_TOOLS
 from keboola_mcp_server.workspace import WorkspaceManager
 
@@ -155,6 +161,16 @@ class MultiProjectMiddleware(fmw.Middleware):
         # The active client's own URL — the current request/session's, not the startup config's
         # (which can differ or be unset for streamable-HTTP setups that supply it per request).
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
+        # The queue-family credential is chosen in ONE place (scope.choose_queue_family_credential).
+        # on_request already minted a read-only scoped token when one was missing, so the scope
+        # carries it here; allow_mint=False keeps this swap path free of auth round-trips -- a
+        # read-only scope still without a token gets the refusal (never the writable parent).
+        queue_family = await choose_queue_family_credential(
+            scope,
+            parent_token=parent_token,
+            storage_api_url=storage_api_url,
+            allow_mint=False,
+        )
 
         # A single target (scope of one, or narrowed to one via the filter) runs once against that
         # project only — one call, that project's X-KBC-ProjectId, no per-project envelope.
@@ -172,6 +188,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, target),
                     resolution_subject=resolution_subject,
+                    queue_family=queue_family,
                 )
                 return await call_next(context)
             finally:
@@ -191,6 +208,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     scope.read_only,
                     self._pinned_workspace_id(scope, original_workspace, project_id),
                     resolution_subject=resolution_subject,
+                    queue_family=queue_family,
                 )
                 # Isolate per-project failures: one project's error (e.g. Queue 401, a transient 5xx)
                 # must not discard the other projects' good results. Collect it and keep going, so the
@@ -295,6 +313,14 @@ class MultiProjectMiddleware(fmw.Middleware):
         base_token = scope.storage_bearer(parent_token)
         resolution_subject = scope.bridge_subject(parent_token)
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
+        # Same single choice as on_call_tool above (allow_mint=False: on_request already minted
+        # when it could; a read-only scope still without a token gets the refusal, never the parent).
+        queue_family = await choose_queue_family_credential(
+            scope,
+            parent_token=parent_token,
+            storage_api_url=storage_api_url,
+            allow_mint=False,
+        )
         try:
             await self._swap_project(
                 state,
@@ -305,6 +331,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 scope.read_only,
                 self._pinned_workspace_id(scope, original_workspace, target),
                 resolution_subject=resolution_subject,
+                queue_family=queue_family,
             )
             return await call_next(context)
         finally:
@@ -372,6 +399,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         read_only: bool,
         workspace_id: str | int | None = None,
         resolution_subject: str | None = None,
+        queue_family: QueueFamilyChoice | None = None,
     ) -> None:
         """Points the session state at `project_id` for the duration of one fanned-out tool call.
 
@@ -383,7 +411,13 @@ class MultiProjectMiddleware(fmw.Middleware):
         per-request state rebuild — add if provisioning latency shows up in practice.
         """
         client = await cls.client_for_project(
-            server_state, storage_api_url, base_token, project_id, read_only, resolution_subject=resolution_subject
+            server_state,
+            storage_api_url,
+            base_token,
+            project_id,
+            read_only,
+            resolution_subject=resolution_subject,
+            queue_family=queue_family,
         )
         state[KeboolaClient.STATE_KEY] = client
         state[WorkspaceManager.STATE_KEY] = await WorkspaceManager.create(
@@ -414,6 +448,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         project_id: int,
         read_only: bool,
         resolution_subject: str | None = None,
+        queue_family: QueueFamilyChoice | None = None,
     ) -> KeboolaClient:
         # `storage_api_url` is the current request/session URL (e.g. the active `KeboolaClient`'s),
         # not `server_state.config.storage_api_url` — that's the startup/lifespan config, which can
@@ -422,7 +457,8 @@ class MultiProjectMiddleware(fmw.Middleware):
         # programmatic token with the pass-on switch off, resolves this project's legacy Storage
         # token so a fanned-out call doesn't 401 on jobs-queue/AI-service/sync-actions (INC-02580 /
         # PSGO-261); with pass-on on (DMD-3510) no exchange runs and the three targets get the
-        # bearer itself -- `base_token`, i.e. a read-only scope's scoped token, never the parent.
+        # queue-family choice -- the scope's scoped token, or no credential at all with a clear
+        # refusal error when a read-only scope could not be bounded. Never the writable parent.
         return await KeboolaClient.create(
             storage_api_url=storage_api_url,
             storage_token=token,
@@ -435,6 +471,8 @@ class MultiProjectMiddleware(fmw.Middleware):
             },
             readonly=read_only or None,
             resolution_subject=resolution_subject,
+            queue_family_credential=queue_family.credential if queue_family else None,
+            queue_family_refusal=queue_family.refusal if queue_family else None,
         )
 
     @staticmethod

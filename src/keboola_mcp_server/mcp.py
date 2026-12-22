@@ -64,7 +64,6 @@ from keboola_mcp_server.config import (
     build_tracing_headers,
     deployed_sa_token_path,
     is_same_stack,
-    pass_on_bearer_enabled,
 )
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.provisioned_session import (
@@ -84,6 +83,7 @@ from keboola_mcp_server.scope import (
     SCOPE_TOKEN_ARG,
     ScopeTokenUnreadable,
     SessionScope,
+    choose_queue_family_credential,
     persist_scope,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
@@ -757,20 +757,45 @@ class SessionStateMiddleware(fmw.Middleware):
                 if anonymous
                 else None
             )
+            scoped_token_before = scope.scoped_token if scope is not None else None
             if not is_list:
-                scoped_token_before = scope.scoped_token if scope is not None else None
                 config, scope = await self._resolve_local_tokens(config, scope, anonymous=anonymous)
-                # _resolve_local_tokens re-mints a near-expiry scoped_token for OAuth/deployed
-                # sessions too (not just local ones) -- persist the refresh to the OAuth session row
-                # immediately, so it's not silently re-attempted (and re-written) on every single
-                # request for the rest of this token's lifetime, only once per actual expiry.
-                if (
-                    scope is not None
-                    and scope.scoped_token != scoped_token_before
-                    and (oauth_session_id := self._read_oauth_session_id(http_rq)) is not None
-                    and server_state.session_store is not None
-                ):
-                    await persist_scope(server_state.session_store, oauth_session_id, scope)
+
+            # DMD-3510 security-review follow-up: the ONE place that chooses the credential for
+            # the queue-family targets (jobs-queue/AI-service/sync-actions) is
+            # `scope.choose_queue_family_credential`. A read-only scope never yields the writable
+            # parent `config.storage_token` carries: with a scoped token it sends that one; without
+            # one it first mints a read-only scoped token, and when the mint fails (or is not
+            # allowed on this /list request) the three targets get no credential and fail with a
+            # clear error -- never a fall back. The switched-off deployed path (the auth-bridge
+            # exchange) is untouched: the choice comes back empty there. Computed after
+            # `_resolve_local_tokens`, so a near-expiry re-mint is already reflected in the scope.
+            #
+            # allow_mint=not is_list: capability-discovery requests must add no Connection auth
+            # round-trips, so they never mint -- they get the refusal instead (nothing is called
+            # on /list anyway).
+            queue_family = await choose_queue_family_credential(
+                scope,
+                parent_token=config.storage_token or '',
+                storage_api_url=config.storage_api_url or '',
+                allow_mint=not is_list,
+            )
+            if queue_family.scope is not None:
+                # A read-only scoped token was just minted: carry it on the scope so the
+                # fanned-out per-project clients (multiproject.py) choose the same credential.
+                scope = queue_family.scope
+
+            # Persist a changed scoped_token (a near-expiry re-mint by _resolve_local_tokens, or
+            # the fresh mint above) to the OAuth session row immediately, so it is not silently
+            # re-attempted (and re-written) on every single request for the rest of this token's
+            # lifetime, only once per actual expiry/mint. A scope only changes when not is_list.
+            if (
+                scope is not None
+                and scope.scoped_token != scoped_token_before
+                and (oauth_session_id := self._read_oauth_session_id(http_rq)) is not None
+                and server_state.session_store is not None
+            ):
+                await persist_scope(server_state.session_store, oauth_session_id, scope)
 
             if anonymous:
                 credential_unchanged(config, anonymous_credential)
@@ -792,16 +817,10 @@ class SessionStateMiddleware(fmw.Middleware):
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
             # the "Security hardening" RFC increment): the base session client itself is built
             # read-only whenever the scope requests it, success or failure of the token exchange.
+            # The local guard stays: runner-sync-api does not refuse a read-only scoped credential
+            # on POST /actions (its permission check sees the owner's project role, not the
+            # token's read-only scope), so these read-only clients keep refusing writes locally.
             readonly = True if scope is not None and scope.read_only else None
-            # DMD-3510: a read-only session is bounded by its scoped token. With the pass-on switch
-            # on, the queue-family targets (jobs-queue/AI-service/sync-actions) get that credential
-            # from the base client too -- never the writable parent `config.storage_token` carries
-            # (the fanned-out per-project clients already send it via `scope.storage_bearer`).
-            queue_family_credential = (
-                scope.scoped_token
-                if scope is not None and scope.read_only and scope.scoped_token and pass_on_bearer_enabled()
-                else None
-            )
             state = await self.create_session_state(
                 config,
                 runtime_info,
@@ -810,7 +829,8 @@ class SessionStateMiddleware(fmw.Middleware):
                 # /list must add no Connection auth round-trips (see the is_list comment above):
                 # no resolver means no auth-bridge exchange. Mirrors `refresh=not is_list` above.
                 token_resolver=None if is_list else server_state.storage_token_resolver(config.storage_api_url),
-                queue_family_credential=queue_family_credential,
+                queue_family_credential=queue_family.credential,
+                queue_family_refusal=queue_family.refusal,
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
@@ -1286,6 +1306,35 @@ class SessionStateMiddleware(fmw.Middleware):
         return SessionScope(project_ids=project_ids)
 
     @classmethod
+    async def read_persisted_scope(
+        cls, config: Config, http_rq: Request | None, server_state: ServerState
+    ) -> 'SessionScope | None':
+        """The confirmed scope persisted server-side for this request's session, if any -- the
+        OAuth session row, the Kai scope store, or the local login store.
+
+        For raw routes outside the MCP middleware chain (the preview route) that must apply the
+        same read-only bound as `on_request` (DMD-3510 security-review follow-up). The
+        request-scoped readers (the `scope_token` tool argument, `ctx.session.state`) and the
+        auto-lease default do not apply on such a route.
+        """
+        scope = cls._read_persisted_oauth_scope(http_rq)
+        if (
+            scope is None
+            and config.conversation_id
+            and deployed_sa_token_path()
+            and cls._oauth_access_token(http_rq) is None
+            and is_programmatic_token(config.storage_token)
+            and server_state.kai_scope_store is not None
+        ):
+            # Deployed, non-OAuth, programmatic-token sessions (Kai): the confirmed scope lives in
+            # the Kai scope store, keyed by (conversation_id, token user id) -- kai_session_scope RFC.
+            scope = await cls._read_persisted_kai_scope(config, server_state.kai_scope_store)
+        if scope is None and not config.project_id:
+            # Local sessions are scoped at `login` time (the "Security hardening" RFC increment).
+            scope = await cls._read_persisted_login_scope(config)
+        return scope
+
+    @classmethod
     async def _resolve_local_tokens(
         cls, config: Config, scope: 'SessionScope | None', *, anonymous: bool = False
     ) -> 'tuple[Config, SessionScope | None]':
@@ -1390,6 +1439,7 @@ class SessionStateMiddleware(fmw.Middleware):
         own_stack_storage_api_url: str | None,
         token_resolver: StorageTokenResolver | None = None,
         queue_family_credential: str | None = None,
+        queue_family_refusal: str | None = None,
     ) -> dict[str, Any]:
         """
         Creates `KeboolaClient` and `WorkspaceManager` instances and returns them in the session state.
@@ -1410,8 +1460,11 @@ class SessionStateMiddleware(fmw.Middleware):
             skips the exchange for every request).
         :param queue_family_credential: The credential the jobs-queue/AI-service/sync-actions
             clients of the base client send instead of the session's own bearer when the session is
-            bounded by a narrower one -- a read-only scope's scoped token (DMD-3510). Honored only
-            with the pass-on switch on; see `KeboolaClient.create`.
+            bounded by a narrower one -- a scope's scoped token (DMD-3510). Chosen in one place:
+            `scope.choose_queue_family_credential`; honored only on the bearer path.
+        :param queue_family_refusal: Set when the three targets must get no credential (a read-only
+            scope that could not be bounded): any call through them fails with this clear error,
+            and the writable parent is never sent as a fall back. Honored only on the bearer path.
         :return: The session state dictionary containing the created client and workspace manager instances.
         """
         _PROJECT_ID_LOG_CTX.set(config.project_id)
@@ -1457,6 +1510,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     readonly=readonly,
                     own_stack_storage_api_url=own_stack_storage_api_url,
                     queue_family_credential=queue_family_credential,
+                    queue_family_refusal=queue_family_refusal,
                 )
             except BranchNotFoundError as e:
                 if e.production_client is None:

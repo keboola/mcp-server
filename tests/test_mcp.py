@@ -22,7 +22,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from keboola_mcp_server import auth_login
-from keboola_mcp_server.auth_login import TokenSet, save_tokens
+from keboola_mcp_server.auth_login import ScopedToken, TokenSet, save_tokens
 from keboola_mcp_server.clients.auth_bridge import StorageTokenResolver
 from keboola_mcp_server.clients.base import JsonDict
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID, BranchNotFoundError, KeboolaClient
@@ -1245,6 +1245,7 @@ class TestSessionStateMiddleware:
             own_stack_storage_api_url,
             token_resolver=None,
             queue_family_credential=None,
+            queue_family_refusal=None,
         ):
             captured_configs.append(cfg)
             captured_own_stack_urls.append(own_stack_storage_api_url)
@@ -1308,6 +1309,7 @@ class TestSessionStateMiddleware:
             own_stack_storage_api_url,
             token_resolver=None,
             queue_family_credential=None,
+            queue_family_refusal=None,
         ):
             captured_resolvers.append(token_resolver)
             return {'fake': 'state'}
@@ -1361,6 +1363,7 @@ class TestSessionStateMiddleware:
             own_stack_storage_api_url,
             token_resolver=None,
             queue_family_credential=None,
+            queue_family_refusal=None,
         ):
             captured_readonly.append(readonly)
             return {}
@@ -1747,6 +1750,7 @@ class TestSessionStateMiddleware:
             own_stack_storage_api_url,
             token_resolver=None,
             queue_family_credential=None,
+            queue_family_refusal=None,
         ):
             return {}
 
@@ -1771,6 +1775,158 @@ class TestSessionStateMiddleware:
         assert result == 'ok'
         kai_scope_store.get.assert_awaited_once_with('conv-1', 42)
         assert captured_scopes == [SessionScope(project_ids=[18], read_only=False, confirmed=True)]
+
+    @pytest.mark.asyncio
+    async def test_on_request_read_only_scope_without_token_refuses_the_targets_when_the_mint_fails(
+        self, monkeypatch
+    ) -> None:
+        # Review finding 1 (artifact a-9208a2a28042), with REAL clients: a read-only scope WITHOUT
+        # a scoped token -- the set_project_scope exchange-failure fallback, handed back to the
+        # caller as the scope_token argument -- must never yield the writable parent to the three
+        # targets. With the pass-on switch on and the mint failing, they get no credential at all
+        # and any call through them fails with the clear refusal error.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_parent')
+        server_state = ServerState(config=config, runtime_info=ServerRuntimeInfo(transport='stdio'))
+        session = SimpleNamespace(state={})
+        ctx = MagicMock(spec=Context)
+        ctx.session = session
+        ctx.request_context.lifespan_context = server_state
+        scope = SessionScope(project_ids=[42], read_only=True, confirmed=True)
+        args = {SCOPE_TOKEN_ARG: scope.to_token(resolve_scope_key(config))}
+        context = SimpleNamespace(message=SimpleNamespace(arguments=args), method='tools/call', fastmcp_context=ctx)
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(ctx.session.state)
+            for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+                with pytest.raises(RuntimeError, match='read-only'):
+                    getattr(client, prop)
+            # Storage calls are unaffected -- the refusal is queue-family only and lazy.
+            assert client.storage_client is not None
+            for raw in (client._jobs_queue_client, client._ai_service_client, client._sync_actions_client):
+                assert 'kbc_at_parent' not in str(raw.raw_client.headers)
+                assert not raw.raw_client.headers.get('Authorization')
+            return 'ok'
+
+        with patch('keboola_mcp_server.mcp.get_http_request_or_none', return_value=None):
+            result = await SessionStateMiddleware().on_request(context, call_next)
+
+        assert result == 'ok'
+        assert ctx.session.state[SCOPE_KEY].scoped_token is None
+
+    @pytest.mark.asyncio
+    async def test_on_request_read_only_scope_without_token_carries_the_minted_token(self, monkeypatch) -> None:
+        # The obtain-first half of the same rule: when the mint succeeds, the freshly minted
+        # read-only scoped token -- never the writable parent -- is what the three targets get,
+        # and the scope in the session state carries it for the fanned-out per-project clients.
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        mint = AsyncMock(
+            return_value=ScopedToken(
+                access_token='kbc_at_minted_readonly', expires_at=9_999_999_999.0, project_ids=[42], read_only=True
+            )
+        )
+        monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', mint)
+        config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_parent')
+        server_state = ServerState(config=config, runtime_info=ServerRuntimeInfo(transport='stdio'))
+        session = SimpleNamespace(state={})
+        ctx = MagicMock(spec=Context)
+        ctx.session = session
+        ctx.request_context.lifespan_context = server_state
+        scope = SessionScope(project_ids=[42], read_only=True, confirmed=True)
+        args = {SCOPE_TOKEN_ARG: scope.to_token(resolve_scope_key(config))}
+        context = SimpleNamespace(message=SimpleNamespace(arguments=args), method='tools/call', fastmcp_context=ctx)
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(ctx.session.state)
+            for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+                headers = service_client.raw_client.headers
+                assert headers.get('Authorization') == 'Bearer kbc_at_minted_readonly'
+                assert 'kbc_at_parent' not in str(headers)
+            return 'ok'
+
+        with patch('keboola_mcp_server.mcp.get_http_request_or_none', return_value=None):
+            result = await SessionStateMiddleware().on_request(context, call_next)
+
+        assert result == 'ok'
+        assert ctx.session.state[SCOPE_KEY].scoped_token == 'kbc_at_minted_readonly'
+        mint.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mint_succeeds', [False, True], ids=['mint_fails_refuses', 'mint_succeeds_carries_minted'])
+    async def test_on_request_restored_kai_read_only_scope_without_token_never_sends_the_parent(
+        self, monkeypatch, mint_succeeds
+    ) -> None:
+        # Review finding 1, the Kai restore path, with REAL clients: _read_persisted_kai_scope
+        # rebuilds the scope from project_ids/read_only/confirmed only -- the store holds no
+        # scoped token by design -- so every request after set_project_scope(read_only=true) in
+        # such a conversation arrives without one. The bound must hold there too: mint first,
+        # refuse when the mint fails, never the writable parent.
+        from starlette.requests import Request
+
+        from keboola_mcp_server.auth_login import Introspection, ProjectAccess
+        from keboola_mcp_server.session_store.kai_scope import KaiScope
+
+        monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
+        monkeypatch.setenv('KEBOOLA_API_PASS_ON_BEARER_ENABLED', 'true')
+        if mint_succeeds:
+            monkeypatch.setattr(
+                'keboola_mcp_server.scope.exchange_scoped_token',
+                AsyncMock(
+                    return_value=ScopedToken(
+                        access_token='kbc_at_minted_readonly',
+                        expires_at=9_999_999_999.0,
+                        project_ids=[18],
+                        read_only=True,
+                    )
+                ),
+            )
+        http_rq = Request({'type': 'http', 'headers': [(b'x-conversation-id', b'conv-1')], 'user': None})
+        kai_scope_store = AsyncMock()
+        kai_scope_store.get.return_value = KaiScope(project_ids=[18], read_only=True, confirmed=True)
+        config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_kai')
+        server_state = ServerState(
+            config=config,
+            runtime_info=ServerRuntimeInfo(transport='http-compat/streamable-http'),
+            kai_scope_store=kai_scope_store,
+        )
+        session = SimpleNamespace(state={})
+        ctx = MagicMock(spec=Context)
+        ctx.session = session
+        ctx.request_context.lifespan_context = server_state
+        context = SimpleNamespace(message=SimpleNamespace(arguments={}), method='tools/call', fastmcp_context=ctx)
+
+        async def call_next(_):
+            client = KeboolaClient.from_state(ctx.session.state)
+            if mint_succeeds:
+                for service_client in (client.jobs_queue_client, client.ai_service_client, client.sync_actions_client):
+                    headers = service_client.raw_client.headers
+                    assert headers.get('Authorization') == 'Bearer kbc_at_minted_readonly'
+                    assert 'kbc_at_kai' not in str(headers)
+            else:
+                for prop in ('jobs_queue_client', 'ai_service_client', 'sync_actions_client'):
+                    with pytest.raises(RuntimeError, match='read-only'):
+                        getattr(client, prop)
+                for raw in (client._jobs_queue_client, client._ai_service_client, client._sync_actions_client):
+                    assert 'kbc_at_kai' not in str(raw.raw_client.headers)
+            return 'ok'
+
+        with (
+            patch('keboola_mcp_server.mcp.get_http_request_or_none', return_value=http_rq),
+            patch(
+                'keboola_mcp_server.mcp.introspect_token',
+                AsyncMock(
+                    return_value=Introspection(
+                        user_id=42, user_email=None, user_name=None, projects=[ProjectAccess(id=18)]
+                    )
+                ),
+            ),
+        ):
+            result = await SessionStateMiddleware().on_request(context, call_next)
+
+        assert result == 'ok'
+        kai_scope_store.get.assert_awaited_once_with('conv-1', 42)
 
 
 class TestReadPersistedKaiScope:
