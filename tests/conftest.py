@@ -37,6 +37,7 @@ def keboola_client(mocker) -> KeboolaClient:
     client.bearer_token = None  # Default to no bearer token
     client.hostname_suffix = 'test.keboola.com'
     client.headers = {}
+    client.uses_assertions = False
     client.with_branch_id = mocker.AsyncMock(return_value=client)
     # No project feature unless a test turns it on (an awaited mock attribute would otherwise be truthy).
     client.has_feature = mocker.AsyncMock(return_value=False)

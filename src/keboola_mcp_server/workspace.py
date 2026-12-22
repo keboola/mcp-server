@@ -538,7 +538,8 @@ class _Workspace(abc.ABC):
             token=token,
             headers=self._client.headers,
         )
-        self._client.authorize(query_client.raw_client)
+        if self._client.uses_assertions:
+            self._client.authorize(query_client.raw_client)
         return query_client
 
     def _format_error_message(self, message: str | None) -> str | None:
