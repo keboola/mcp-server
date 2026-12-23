@@ -470,7 +470,7 @@ async def test_get_accessible_projects(mcp_context_client: Context, mocker: Mock
     assert all(not p.in_scope for p in result.projects)
 
     # Once scoped, the current scope is surfaced on the projects and at the top level. On this
-    # (stdio) transport ctx.session.state persists across requests, so no scope_token is needed.
+    # (stdio) transport the server keeps the scope for the conversation, so no scope_token is needed.
     mcp_context_client.session.state[SCOPE_KEY] = SessionScope(project_ids=[83], read_only=True, confirmed=True)
     result = await get_accessible_projects(mcp_context_client)
     assert result.scoped_project_ids == [83]

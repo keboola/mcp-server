@@ -2891,7 +2891,7 @@ class TestScopeToken:
 
     @pytest.mark.asyncio
     async def test_on_list_tools_skips_scope_token_when_the_conversation_keeps_it(self) -> None:
-        # stdio (and --no-stateless-http streamable-http) keep ctx.session.state across requests --
+        # stdio (and --no-stateless-http streamable-http) keep the scope for the conversation --
         # on_request reuses an already-confirmed scope straight from it, so there's nothing for the
         # caller to resend and advertising scope_token would just be clutter.
         tool = _tool('get_tables', read_only=True)

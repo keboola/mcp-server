@@ -705,6 +705,16 @@ def refuse_write_tool(state: Any, tool: Tool) -> None:
         raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))
 
 
+def _ended_credential_error(error: Exception) -> ToolError | None:
+    """What to say when Connection refused to mint because the credential itself has ended, else None."""
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == HTTPStatus.UNAUTHORIZED:
+        return ToolError(
+            'The access token of this session has ended or was revoked, so nothing was sent. A new token is '
+            'needed: sign in again ("keboola-mcp-server login") or configure a new one.'
+        )
+    return None
+
+
 class SessionStateMiddleware(fmw.Middleware):
     """
     FastMCP middleware that manages session state in the Context parameter.
@@ -1571,6 +1581,11 @@ class SessionStateMiddleware(fmw.Middleware):
         if refresh and not anonymous and cls._is_local_programmatic(config):
             with contextlib.suppress(RuntimeError):
                 return await get_access_token(cast(str, config.storage_api_url))
+        # A local server mints from the programmatic token, which may be the bearer beside a Legacy Storage token.
+        if not deployed_sa_token_path():
+            for token in (config.storage_token, config.bearer_token):
+                if is_programmatic_token(token):
+                    return strip_bearer(cast(str, token))
         return strip_bearer(config.storage_token) if config.storage_token else None
 
     @classmethod
@@ -1597,6 +1612,8 @@ class SessionStateMiddleware(fmw.Middleware):
             LOG.warning(f'Could not mint a scoped token for another credential of a conversation: {e}')
             if context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS:
                 return scope
+            if ended := _ended_credential_error(e):
+                raise ended from e
             raise ToolError(
                 'This conversation is scoped to projects that could not be opened with the current credential, so '
                 'nothing was sent. Call "set_project_scope" to choose the projects again.'
@@ -1689,6 +1706,8 @@ class SessionStateMiddleware(fmw.Middleware):
                         # The parent is wider than the confirmed scope, so it does not stand in. The scope keeps its
                         # expiring token, which makes the next request try again.
                         LOG.warning(f'Could not refresh the scoped token: {e}', exc_info=True)
+                        if ended := _ended_credential_error(e):
+                            raise ended from e
                         raise ToolError(
                             'The access token of the confirmed scope could not be renewed, so nothing was sent. Try '
                             'again, or call "set_project_scope" to choose the projects again.'
