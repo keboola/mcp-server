@@ -32,6 +32,7 @@ from keboola_mcp_server.mcp import (
     is_read_only_tool,
     is_semantic_tool,
 )
+from keboola_mcp_server.pod_identity import PodIdentityRefusalMiddleware
 from keboola_mcp_server.server import CustomRoutes, create_server
 from keboola_mcp_server.session_store import DatabaseUnavailableError
 
@@ -343,6 +344,8 @@ def build_http_app(
 
     app = Starlette(
         middleware=[
+            # First: nothing may read a credential it refuses.
+            Middleware(PodIdentityRefusalMiddleware),
             Middleware(LegacySsePathMiddleware, public_url=public_url),
             Middleware(ForwardSlashMiddleware, mount_paths=tuple(mount_paths)),
         ],
