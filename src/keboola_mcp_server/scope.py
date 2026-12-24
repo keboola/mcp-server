@@ -49,9 +49,6 @@ OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
 
-# Set on the session state when the kept scope is enforced (see `Config.scope_enforcement`).
-SCOPE_ENFORCED_KEY = 'scope_enforced'
-
 # Set on the session state, to the reason, when the request may run read tools only.
 WRITES_REFUSED_KEY = 'writes_refused'
 

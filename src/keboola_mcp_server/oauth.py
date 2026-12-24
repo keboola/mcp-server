@@ -1309,7 +1309,6 @@ class SimpleOAuthProvider(OAuthProvider):
         resource_binding: Literal['log', 'enforce'] = 'log',
         stack_key: str | None = None,
         router_url: str | None = None,
-        record_refresh_expiry: bool = False,
     ) -> None:
         """
         Creates OAuth provider implementation.
@@ -1371,7 +1370,6 @@ class SimpleOAuthProvider(OAuthProvider):
         self._session_store = session_store
 
         self._storage_api_url = storage_api_url
-        self._records_refresh_expiry = record_refresh_expiry
         self._mcp_callback_url = urljoin(mcp_server_url, callback_endpoint)
         self._oauth_client_id = client_id
         self._oauth_client_secret = client_secret
@@ -2183,10 +2181,8 @@ class SimpleOAuthProvider(OAuthProvider):
         reconnect before that happens.
 
         Best-effort: without the date the session simply carries no notice, so a failure here never fails the sign-in
-        or the request that triggered it. Nothing is asked unless the notice is on.
+        or the request that triggered it.
         """
-        if not self._records_refresh_expiry:
-            return None
         try:
             expires_at = await fetch_refresh_expiry(self._storage_api_url, access_token=access_token)
             if expires_at is not None:

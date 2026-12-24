@@ -78,10 +78,9 @@ def downstream(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
 
 
 @contextlib.asynccontextmanager
-async def _serve(switch: str | None = 'true'):
+async def _serve():
     """The HTTP server as `run_server` wires it; yields its base URL."""
-    config = Config(storage_api_url=STACK, keboola_mcp_assertion_enabled=switch)
-    _, app = create_http_app(config, stateless_http=True)
+    _, app = create_http_app(Config(storage_api_url=STACK), stateless_http=True)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -147,31 +146,6 @@ async def test_other_credentials_work_as_before(downstream, headers) -> None:
 
     assert tools
     assert downstream
-
-
-@pytest.mark.parametrize(
-    'headers',
-    [
-        {'Authorization': f'Bearer {POD}'},
-        {'X-StorageApi-Token': POD},
-        {'X-Bearer-Token': POD},
-    ],
-    ids=['authorization', 'storage_header', 'bearer_header'],
-)
-@pytest.mark.parametrize('switch', [None, 'false', 'treu'])
-@pytest.mark.asyncio
-async def test_without_the_switch_a_pod_token_is_not_looked_for(downstream, switch, headers) -> None:
-    initialize = {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'initialize',
-        'params': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}},
-    }
-    accept = {'Accept': 'application/json, text/event-stream'}
-    async with _serve(switch) as url, httpx.AsyncClient() as client:
-        response = await client.post(f'{url}/mcp', json=initialize, headers={**headers, **accept})
-
-    assert response.status_code == 200
 
 
 @pytest.mark.parametrize(

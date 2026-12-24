@@ -1346,6 +1346,7 @@ class TestKeboolaClientCreate:
 
     @pytest.mark.asyncio
     async def test_raises_on_missing_storage_token(self) -> None:
+        # kai-agent matches this text: REFUSED_CREDENTIAL in apps/kai-agent/src/hosts/keboola/mcp/client.ts of keboola/ui.
         with pytest.raises(ValueError, match='Storage API token is not provided'):
             await KeboolaClient.create(storage_api_url='https://connection.keboola.com', storage_token='')
 

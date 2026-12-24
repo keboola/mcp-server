@@ -342,11 +342,10 @@ def build_http_app(
                 await stack.enter_async_context(_inner_app.lifespan(_app))
             yield
 
-    # First: nothing may read a credential it refuses.
-    refusal = [Middleware(PodIdentityRefusalMiddleware)] if custom_routes.server_state.assertion_enabled is True else []
     app = Starlette(
         middleware=[
-            *refusal,
+            # First: nothing may read a credential it refuses.
+            Middleware(PodIdentityRefusalMiddleware),
             Middleware(LegacySsePathMiddleware, public_url=public_url),
             Middleware(ForwardSlashMiddleware, mount_paths=tuple(mount_paths)),
         ],

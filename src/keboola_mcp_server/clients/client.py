@@ -189,6 +189,7 @@ class KeboolaClient:
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
         if not storage_token:
+            # kai-agent (keboola/ui) recognises a refused credential by this text.
             raise ValueError('Storage API token is not provided.')
 
         if bearer_token is None and not is_programmatic_token(storage_token):

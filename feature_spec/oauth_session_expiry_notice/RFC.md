@@ -17,7 +17,7 @@ stops without a visible reason (see https://github.com/anthropics/claude-code/is
 
 | Situation | Behavior |
 |---|---|
-| A tool call succeeds while the session ends within the warning window (`KBC_OAUTH_SESSION_EXPIRY_WARNING_DAYS` days, default `0` = off) | The result gets one extra text block naming the end date and asking to reconnect the connector. `structured_content` is untouched. |
+| A tool call succeeds while the session ends within the warning window (default 7 days, `KBC_OAUTH_SESSION_EXPIRY_WARNING_DAYS`, `0` = off) | The result gets one extra text block naming the end date and asking to reconnect the connector. `structured_content` is untouched. |
 | The date is not known (session created before this change, lookup failed) | No notice. |
 | A request presents a bearer token that is rejected (unknown, revoked, ended session) | Still HTTP 401 with `WWW-Authenticate` (this is what makes an MCP client restart OAuth), but `error_description` says the Keboola session has ended and the connector must be reconnected. A request with no token keeps the SDK text. |
 | The OAuth refresh grant finds the session ended | `invalid_grant` with the same reconnect text. |
