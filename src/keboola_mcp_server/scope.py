@@ -49,6 +49,9 @@ OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
 
+# Set on the session state, to the confirmed project ids, when this request narrowed the scope.
+SCOPE_NARROWED_KEY = 'scope_narrowed'
+
 # Set on the session state, to the reason, when the request may run read tools only.
 WRITES_REFUSED_KEY = 'writes_refused'
 
@@ -270,6 +273,29 @@ async def persist_scoped_token(session_store: 'SessionStore', session_id: str, s
     the token was minted for. A scope confirmed meanwhile is kept."""
     await session_store.update_scoped_token(
         session_id,
+        project_ids=scope.project_ids,
+        read_only=scope.read_only,
+        confirmed=scope.confirmed,
+        scoped_token=scope.scoped_token,
+        scoped_expires_at=(
+            datetime.fromtimestamp(scope.scoped_expires_at, tz=timezone.utc)
+            if scope.scoped_expires_at is not None
+            else None
+        ),
+    )
+
+
+async def persist_narrowed_scope(
+    session_store: 'SessionStore', session_id: str, scope: SessionScope, *, previous_project_ids: list[int]
+) -> bool:
+    """Writes a scope narrowed to the projects the person still has, with its token, onto the OAuth session row,
+    only while the row still holds `previous_project_ids`.
+
+    :return: True if this call changed the row.
+    """
+    return await session_store.narrow_scope(
+        session_id,
+        previous_project_ids=previous_project_ids,
         project_ids=scope.project_ids,
         read_only=scope.read_only,
         confirmed=scope.confirmed,

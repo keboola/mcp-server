@@ -24,7 +24,7 @@ from keboola_mcp_server.mcp import (
     is_strict_workspace_scope,
     refuse_write_tool,
 )
-from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope
+from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SCOPE_NARROWED_KEY, SessionScope
 from keboola_mcp_server.tools.constants import (
     BOOTSTRAP_TOOLS,
     MERGE_REQUEST_SESSION_BOUND_TOOLS,
@@ -107,6 +107,21 @@ class MultiProjectMiddleware(fmw.Middleware):
                 'whether to work across ALL of them or a subset. Then call "set_project_scope" '
                 '(no arguments = all projects, or pass the chosen project ids, optionally read_only=true). '
                 'This confirmation is required once per session.'
+            )
+
+        # The default project of a write may not be the one the caller had in mind when this request has just
+        # dropped projects, so such a write has to be sent again.
+        confirmed_ids = state.get(SCOPE_NARROWED_KEY) if isinstance(state, dict) else None
+        if (
+            confirmed_ids
+            and isinstance(scope, SessionScope)
+            and name not in BOOTSTRAP_TOOLS
+            and (context.message.arguments or {}).get(PROJECT_ID_ARG) is None
+            and not is_read_only_tool(await ctx.fastmcp.get_tool(name))
+            and (confirmed_ids[0] not in scope.project_ids or name not in MERGE_REQUEST_SESSION_BOUND_TOOLS)
+        ):
+            raise ToolError(
+                'Nothing was written, as the project scope has just changed. Check the project and call again.'
             )
 
         # No auto-leased scope (deployed / legacy) or a bootstrap/scope tool: pass through untouched.

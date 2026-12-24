@@ -205,6 +205,24 @@ class SessionStore(Protocol):
         `read_only` and `confirmed`."""
         ...
 
+    async def narrow_scope(
+        self,
+        session_id: str,
+        *,
+        previous_project_ids: list[int],
+        project_ids: list[int],
+        read_only: bool,
+        confirmed: bool,
+        scoped_token: str | None,
+        scoped_expires_at: datetime | None,
+    ) -> bool:
+        """Replaces the scope's projects and token, only while the session holds `previous_project_ids` with this
+        `read_only` and `confirmed`.
+
+        :return: True if the row changed.
+        """
+        ...
+
     async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
         """Records when Connection stops accepting the session's refresh token. The ceiling is fixed at sign-in
         and refresh does not extend it, so this is written once per session."""
@@ -432,6 +450,36 @@ class PostgresSessionStore:
             crypto.encrypt(scoped_token.encode('utf-8'), self._key) if scoped_token is not None else None,
             scoped_expires_at,
         )
+
+    @guard_db_errors
+    async def narrow_scope(
+        self,
+        session_id: str,
+        *,
+        previous_project_ids: list[int],
+        project_ids: list[int],
+        read_only: bool,
+        confirmed: bool,
+        scoped_token: str | None,
+        scoped_expires_at: datetime | None,
+    ) -> bool:
+        pool = await self._get_pool()
+        status = await pool.execute(
+            """
+            UPDATE oauth_sessions
+            SET scope_project_ids = $5, scope_scoped_token_enc = $6, scope_scoped_expires_at = $7,
+                updated_at = now()
+            WHERE id = $1 AND scope_project_ids = $2 AND scope_read_only = $3 AND scope_confirmed = $4
+            """,
+            session_id,
+            previous_project_ids,
+            read_only,
+            confirmed,
+            project_ids,
+            crypto.encrypt(scoped_token.encode('utf-8'), self._key) if scoped_token is not None else None,
+            scoped_expires_at,
+        )
+        return status != 'UPDATE 0'
 
     @guard_db_errors
     async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:

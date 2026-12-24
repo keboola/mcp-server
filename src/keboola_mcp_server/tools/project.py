@@ -48,6 +48,7 @@ from keboola_mcp_server.scope import (
     resolve_scope_binding_aad,
     resolve_scope_key,
 )
+from keboola_mcp_server.scope_renewal import reachable_project_ids
 from keboola_mcp_server.workspace import RLS_FEATURE, RlsScopeUnavailableError, WorkspaceManager
 
 LOG = logging.getLogger(__name__)
@@ -690,7 +691,7 @@ async def set_project_scope(
     ids = list(project_ids or [])
     if not ids:
         introspection = await introspect_token(client.storage_api_url, subject_token=parent_token)
-        ids = [p.id for p in introspection.projects]
+        ids = reachable_project_ids(introspection)
     if not ids:
         raise ValueError('No accessible projects to scope to.')
 
