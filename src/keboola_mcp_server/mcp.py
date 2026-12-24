@@ -49,6 +49,7 @@ from keboola_mcp_server.auth_login import (
     forget_rejected_access_token,
     get_access_token,
     introspect_token,
+    list_pat_projects,
     load_tokens,
     verify_calling_person,
 )
@@ -701,7 +702,8 @@ class ScopeNoticeMiddleware(fmw.Middleware):
         reset = PENDING_NOTICES.set(notices)
         try:
             result = await call_next(context)
-        except ToolError as e:
+        # Any failure carries the notice: the scope may be kept narrowed by now, and no later request says so.
+        except Exception as e:
             if not notices:
                 raise
             raise ToolError('\n\n'.join([str(e), *notices])) from e
@@ -1595,7 +1597,9 @@ class SessionStateMiddleware(fmw.Middleware):
             mint=lambda project_ids: exchange_scoped_token(
                 storage_api_url, subject_token=credential, project_ids=project_ids, read_only=scope.read_only
             ),
-            introspect=lambda: introspect_token(storage_api_url, subject_token=credential),
+            introspect=lambda: (list_pat_projects if is_personal_access_token(credential) else introspect_token)(
+                storage_api_url, subject_token=credential
+            ),
         )
 
     @classmethod

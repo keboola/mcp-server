@@ -48,6 +48,7 @@ class _Connection:
         self.pinned = False
         self.minted: list[tuple[list[int], bool]] = []
         self.introspections = 0
+        self.pat_listings = 0
         self.failure: Exception | None = None
         self.introspection_refused = False
         self.lifetime = 3600
@@ -71,6 +72,14 @@ class _Connection:
         if self.introspection_refused:
             raise _refusal(403)
         listed = CONFIRMED if self.pinned else sorted(self.members)
+        return self._listing(listed)
+
+    async def list_pat(self, _url, *, subject_token) -> Introspection:
+        assert subject_token.startswith('kbc_pat_')
+        self.pat_listings += 1
+        return self._listing(CONFIRMED if self.pinned else sorted(self.members))
+
+    def _listing(self, listed: list[int]) -> Introspection:
         projects = [ProjectAccess(id=i, name=f'p{i}' if i in self.members else None) for i in listed]
         return Introspection(user_id=1, user_email='a@b.c', user_name='A', projects=projects)
 
@@ -223,6 +232,7 @@ def resolved(monkeypatch: pytest.MonkeyPatch, connection: _Connection) -> list[i
         return f'{project_id}-legacy'
 
     monkeypatch.setattr(StorageTokenResolver, 'resolve', _resolve)
+    monkeypatch.setattr('keboola_mcp_server.mcp.list_pat_projects', connection.list_pat)
     return projects
 
 
@@ -503,3 +513,48 @@ async def test_a_write_naming_no_project_says_how_to_go_on_after_a_narrowing(
     )
 
     assert named.project == '90'
+
+
+def _resent(server: '_Deployed', parent: str, *, read_only: bool = False) -> dict:
+    """The request of a caller who keeps the scope itself, with an expired scoped token."""
+    scope_token = SessionScope(
+        project_ids=CONFIRMED,
+        read_only=read_only,
+        confirmed=True,
+        scoped_token='kbc_at_stale',
+        scoped_expires_at=time.time() - 1,
+    ).to_token(resolve_scope_key(server.server_state.config), aad=resolve_scope_binding_aad(parent))
+    return {'headers': {'X-StorageApi-Token': parent}, 'arguments': {'scope_token': scope_token}}
+
+
+@pytest.mark.parametrize('pinned', [False, True], ids=['live_list', 'frozen_list'])
+@pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
+@pytest.mark.asyncio
+async def test_a_personal_access_token_is_narrowed_by_its_own_listing(
+    connection: _Connection, deployed_path, pinned: bool, read_only: bool
+) -> None:
+    connection.pinned = pinned
+    connection.members = {83, 90}
+    server = _Deployed(None)
+
+    answer = await server.call(**_resent(server, 'kbc_pat_parent', read_only=read_only))
+
+    assert answer.scope.project_ids == [83, 90]
+    assert answer.scope.read_only is read_only
+    assert connection.minted == [(CONFIRMED, read_only), ([83, 90], read_only)]
+    assert (connection.pat_listings, connection.introspections) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_the_notice_survives_a_failure_to_build_the_client(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fail(*_args, **_kwargs):
+        raise ValueError('no client')
+
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', _fail)
+    connection.members = {18, 83}
+    server = _Deployed(_Sessions())
+
+    with pytest.raises(ToolError, match=r'no client(.|\n)*\[90\]'):
+        await server.call()
