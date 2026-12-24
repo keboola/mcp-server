@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import dataclasses
+import json
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from keboola_mcp_server.config import Config, ServerRuntimeInfo
 from keboola_mcp_server.mcp import ScopeNoticeMiddleware, ServerState, SessionStateMiddleware
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
+from keboola_mcp_server.preview import preview_config_diff
 from keboola_mcp_server.scope import (
     SCOPE_KEY,
     SessionScope,
@@ -148,6 +150,8 @@ class _Answer:
     notices: list[str]
     # The project of the client the request was built with.
     project: str | None
+    # What `set_project_scope` handed to a caller who keeps the scope itself.
+    scope_token: str | None = None
 
 
 # The HTTP request of the current call. A context variable, as calls run at the same time.
@@ -198,7 +202,7 @@ class _Deployed:
             if tool_error:
                 raise ToolError(tool_error)
             if choose is not None:
-                await set_project_scope(ctx, project_ids=choose)
+                seen['scope_token'] = (await set_project_scope(ctx, project_ids=choose)).scope_token
             return ToolResult(content=[])
 
         async def _dispatched(inner) -> ToolResult:
@@ -215,7 +219,8 @@ class _Deployed:
                 result = await _session(context)
         finally:
             _REQUEST.reset(reset)
-        return _Answer(seen[SCOPE_KEY], [block.text for block in result.content], seen['project'])
+        notices = [block.text for block in result.content]
+        return _Answer(seen[SCOPE_KEY], notices, seen['project'], seen.get('scope_token'))
 
 
 @pytest.fixture
@@ -633,8 +638,11 @@ async def test_the_notice_survives_a_failure_to_build_the_client(
     connection.members = {18, 83}
     server = _Deployed(_Sessions())
 
-    with pytest.raises(ToolError, match=r'no client(.|\n)*\[90\]'):
+    with pytest.raises(ToolError, match=r'The request failed(.|\n)*\[90\]') as failure:
         await server.call()
+
+    # The message of an unexpected error is not the caller's to read.
+    assert 'no client' not in str(failure.value)
 
 
 @pytest.mark.parametrize('parent', ['kbc_at_parent', 'kbc_pat_parent'], ids=['session', 'pat'])
@@ -686,3 +694,92 @@ async def test_with_assertions_an_expired_scoped_token_is_never_exchanged(
         assert credential == answer.scope.scoped_token
         assert answer.scope.project_ids == [83, 90]
     assert answer.scope.read_only is read_only
+
+
+@pytest.mark.asyncio
+async def test_a_personal_access_token_with_no_project_left_chooses_by_id(
+    connection: _Connection, deployed_path
+) -> None:
+    connection.members = set()
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_pat_parent')
+    with pytest.raises(NoProjectLeftError, match='ids of other projects'):
+        await server.call(**request)
+
+    connection.members = {90}
+    chosen = await server.call('set_project_scope', choose=[90], **request)
+    after = await server.call(headers=request['headers'], arguments={'scope_token': chosen.scope_token})
+
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'
+
+
+@pytest.mark.parametrize(
+    ('members', 'project'), [({83, 90}, '83'), (set(), None)], ids=['the_active_one_lost', 'all_lost']
+)
+@pytest.mark.asyncio
+async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, members: set[int], project: str | None
+) -> None:
+    class _Built(Exception):
+        pass
+
+    built: list[str | None] = []
+
+    async def _build(config, *_args, **_kwargs):
+        built.append(config.project_id)
+        raise _Built()
+
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', _build)
+    connection.members = members
+    sessions = _Sessions(read_only=True)
+    server_state = _Deployed(sessions).server_state
+    body = {'toolName': 'update_config', 'toolParams': {'component_id': 'c', 'configuration_id': '1'}}
+
+    async def _receive() -> dict:
+        return {'type': 'http.request', 'body': json.dumps(body).encode()}
+
+    request = Request(
+        {
+            'type': 'http',
+            'headers': [],
+            'user': AuthenticatedUser(sessions.access_token()),
+            'app': SimpleNamespace(state=SimpleNamespace(server_state=server_state)),
+        },
+        _receive,
+    )
+
+    if project is None:
+        response = await preview_config_diff(request)
+        assert response.status_code == 403
+        assert b'set_project_scope' in response.body
+        assert built == []
+    else:
+        with pytest.raises(_Built):
+            await preview_config_diff(request)
+        assert built == [project]
+    assert sessions.project_ids == CONFIRMED
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_a_personal_access_token_with_no_project_left_chooses_by_id(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.list_pat_projects', connection.list_pat)
+    connection.members = set()
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_pat_parent')
+    with pytest.raises(NoProjectLeftError, match='ids of other projects'):
+        await server.call(**request)
+
+    connection.members = {90}
+    chosen = await server.call('set_project_scope', choose=[90], **request)
+    after = await server.call(headers=request['headers'], arguments={'scope_token': chosen.scope_token})
+
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'

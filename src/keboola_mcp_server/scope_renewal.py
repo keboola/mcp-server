@@ -41,11 +41,17 @@ def reachable_project_ids(introspection: Introspection) -> list[int]:
 class NoProjectLeftError(ToolError):
     """None of the projects of the confirmed scope can be reached."""
 
-    def __init__(self, project_ids: list[int]) -> None:
+    def __init__(self, project_ids: list[int], *, personal_token: bool = False) -> None:
+        # The scope tools cannot list the projects of a personal access token, so its holder names them.
+        advice = (
+            'Call "set_project_scope" with the ids of other projects you can access (project_ids).'
+            if personal_token
+            else 'Call "get_accessible_projects" and "set_project_scope" to choose other projects. If none are '
+            'listed, reconnect or sign in again.'
+        )
         super().__init__(
             f'Your access to every project of the confirmed scope has ended (project ids {project_ids}), so nothing '
-            'was sent. Call "get_accessible_projects" and "set_project_scope" to choose other projects. If none are '
-            'listed, reconnect or sign in again.'
+            f'was sent. {advice}'
         )
 
 
@@ -114,6 +120,7 @@ class ScopeRenewals:
         *,
         mint: Callable[[list[int]], Awaitable[ScopedToken]],
         introspect: Callable[[], Awaitable[Introspection]],
+        personal_token: bool = False,
     ) -> Renewal:
         """Mints a token for `project_ids`, or for those left when Connection refuses a lost one.
 
@@ -125,7 +132,7 @@ class ScopeRenewals:
         self._bound(self._locks)
         async with lock:
             if (outcome := self._outcomes.get(key)) is not None and time.time() < outcome.until:
-                return self._replay(outcome)
+                return self._replay(outcome, personal_token)
             try:
                 token = await mint(project_ids)
             except httpx.HTTPStatusError as e:
@@ -134,17 +141,17 @@ class ScopeRenewals:
                 outcome = await self._narrow(project_ids, mint=mint, introspect=introspect)
                 self._outcomes[key] = outcome
                 self._bound(self._outcomes)
-                return self._replay(outcome)
+                return self._replay(outcome, personal_token)
             self._outcomes.pop(key, None)
             self._announced.pop(key, None)
             return Renewal(token)
 
     @staticmethod
-    def _replay(outcome: _Outcome) -> Renewal:
+    def _replay(outcome: _Outcome, personal_token: bool) -> Renewal:
         if outcome.token is not None:
             return Renewal(outcome.token, narrowed=True)
         if outcome.lost is not None:
-            raise NoProjectLeftError(outcome.lost)
+            raise NoProjectLeftError(outcome.lost, personal_token=personal_token)
         raise ProjectAccessRefusedError('Connection refused a project of the scope, and it could not be narrowed.')
 
     async def _narrow(

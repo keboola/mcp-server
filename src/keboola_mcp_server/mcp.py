@@ -752,7 +752,13 @@ class ScopeNoticeMiddleware(fmw.Middleware):
         except Exception as e:
             if not notices:
                 raise
-            raise ToolError('\n\n'.join([str(e), *notices])) from e
+            if isinstance(e, (ToolError, *_CALLER_FACING_ERRORS)):
+                message = str(e)
+            else:
+                # Only the message of the errors above is meant for the caller.
+                LOG.exception('A tool call failed while its project scope was narrowed.')
+                message = 'The request failed.'
+            raise ToolError('\n\n'.join([message, *notices])) from e
         finally:
             PENDING_NOTICES.reset(reset)
         if notices:
@@ -1755,6 +1761,7 @@ class SessionStateMiddleware(fmw.Middleware):
             introspect=lambda: (list_pat_projects if is_personal_access_token(credential) else introspect_token)(
                 storage_api_url, subject_token=credential
             ),
+            personal_token=is_personal_access_token(credential),
         )
 
     @classmethod
