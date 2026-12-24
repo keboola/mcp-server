@@ -6,7 +6,7 @@ import dataclasses
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -18,12 +18,15 @@ from starlette.requests import Request
 
 from keboola_mcp_server.auth_login import Introspection, ProjectAccess, ScopedToken
 from keboola_mcp_server.clients.auth_bridge import StorageTokenResolver
+from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.config import Config, ServerRuntimeInfo
 from keboola_mcp_server.mcp import ScopeNoticeMiddleware, ServerState, SessionStateMiddleware
+from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.scope import SCOPE_KEY, SessionScope, resolve_scope_binding_aad, resolve_scope_key
 from keboola_mcp_server.scope_renewal import NoProjectLeftError
 from keboola_mcp_server.server import create_server
+from keboola_mcp_server.tools.project import set_project_scope
 
 STACK = 'https://connection.test.keboola.com'
 LOST_CODE = 'auth.pat.insufficientProjectAccess'
@@ -98,6 +101,10 @@ class _Sessions:
         self.project_ids, self.token, self.expires_at = list(project_ids), scoped_token, scoped_expires_at
         return True
 
+    async def update_scope(self, _id, *, project_ids, read_only, confirmed, scoped_token, scoped_expires_at) -> None:
+        self.project_ids, self.read_only = list(project_ids), read_only
+        self.token, self.expires_at = scoped_token, scoped_expires_at
+
     async def update_scoped_token(
         self, _id, *, project_ids, read_only, confirmed, scoped_token, scoped_expires_at
     ) -> None:
@@ -124,6 +131,8 @@ class _Sessions:
 class _Answer:
     scope: SessionScope
     notices: list[str]
+    # The project of the client the request was built with.
+    project: str | None
 
 
 # The HTTP request of the current call. A context variable, as calls run at the same time.
@@ -149,7 +158,11 @@ class _Deployed:
         headers: dict[str, str] | None = None,
         arguments: dict | None = None,
         tool_error: str | None = None,
+        choose: list[int] | None = None,
+        dispatch: bool = False,
     ) -> _Answer:
+        """Runs one request. `choose` runs the real `set_project_scope` with these projects, `dispatch` runs a
+        writing tool behind the middleware which picks its project."""
         scope_of_request = {
             'type': 'http',
             'headers': [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()],
@@ -157,7 +170,8 @@ class _Deployed:
         if self.sessions is not None:
             scope_of_request['user'] = AuthenticatedUser(self.sessions.access_token())
         ctx = MagicMock(spec=Context)
-        ctx.session = SimpleNamespace(state={})
+        ctx.session = SimpleNamespace(state={}, send_tool_list_changed=AsyncMock())
+        ctx.fastmcp.get_tool = AsyncMock(return_value=SimpleNamespace(annotations=None))
         ctx.request_context.lifespan_context = self.server_state
         message = SimpleNamespace(name=tool, arguments=dict(arguments or {}))
         context = SimpleNamespace(message=message, method=method, fastmcp_context=ctx)
@@ -165,12 +179,18 @@ class _Deployed:
 
         async def _tool(_context) -> ToolResult:
             seen.update(ctx.session.state)
+            seen['project'] = ctx.session.state[KeboolaClient.STATE_KEY].project_id
             if tool_error:
                 raise ToolError(tool_error)
+            if choose is not None:
+                await set_project_scope(ctx, project_ids=choose)
             return ToolResult(content=[])
 
+        async def _dispatched(inner) -> ToolResult:
+            return await MultiProjectMiddleware().on_call_tool(inner, _tool)
+
         async def _session(inner) -> ToolResult:
-            return await SessionStateMiddleware().on_request(inner, _tool)
+            return await SessionStateMiddleware().on_request(inner, _dispatched if dispatch else _tool)
 
         reset = _REQUEST.set(Request(scope_of_request))
         try:
@@ -180,7 +200,7 @@ class _Deployed:
                 result = await _session(context)
         finally:
             _REQUEST.reset(reset)
-        return _Answer(seen[SCOPE_KEY], [block.text for block in result.content])
+        return _Answer(seen[SCOPE_KEY], [block.text for block in result.content], seen['project'])
 
 
 @pytest.fixture
@@ -222,6 +242,7 @@ async def test_one_lost_project_of_three_is_dropped_and_told_once(
     second = await server.call()
 
     assert first.scope.project_ids == [83, 90]
+    assert first.project == second.project == '83'
     assert first.scope.read_only is read_only
     assert sessions.project_ids == [83, 90]
     assert sessions.read_only is read_only
@@ -429,3 +450,56 @@ async def test_a_conversation_goes_on_in_the_projects_left(
     assert 'every project' in nothing_left.content[0].text
     assert not chosen_again.is_error, chosen_again.content[0].text
     assert chosen_again.structured_content['project_ids'] == [90]
+
+
+@pytest.mark.asyncio
+async def test_with_every_project_lost_another_one_can_be_chosen(connection: _Connection, deployed_path) -> None:
+    connection.members = set()
+    sessions = _Sessions()
+    server = _Deployed(sessions)
+    with pytest.raises(NoProjectLeftError):
+        await server.call()
+
+    connection.members = {90}
+    await server.call('set_project_scope', choose=[90])
+    after = await server.call()
+
+    assert sessions.project_ids == [90]
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'
+
+
+@pytest.mark.asyncio
+async def test_choosing_the_scope_anew_reports_nothing_about_the_old_one(
+    connection: _Connection, deployed_path
+) -> None:
+    connection.members = {83, 90}
+    sessions = _Sessions()
+    server = _Deployed(sessions)
+
+    chosen = await server.call('set_project_scope', choose=[90])
+
+    assert chosen.notices == []
+    assert sessions.project_ids == [90]
+
+
+@pytest.mark.asyncio
+async def test_a_write_naming_no_project_says_how_to_go_on_after_a_narrowing(
+    connection: _Connection, deployed_path
+) -> None:
+    connection.members = {83, 90}
+    parent = 'kbc_at_parent'
+    server = _Deployed(None)
+    scope_token = SessionScope(
+        project_ids=CONFIRMED, confirmed=True, scoped_token='kbc_at_stale', scoped_expires_at=time.time() - 1
+    ).to_token(resolve_scope_key(server.server_state.config), aad=resolve_scope_binding_aad(parent))
+    headers = {'X-StorageApi-Token': parent}
+
+    for _ in range(2):
+        with pytest.raises(ToolError, match=r'Nothing was written(.|\n)*\[83, 90\](.|\n)*project_id'):
+            await server.call('update_config', headers=headers, arguments={'scope_token': scope_token}, dispatch=True)
+    named = await server.call(
+        'update_config', headers=headers, arguments={'scope_token': scope_token, 'project_id': 90}, dispatch=True
+    )
+
+    assert named.project == '90'
