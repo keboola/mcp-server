@@ -46,11 +46,18 @@ def _carries_pod_token(headers: Headers) -> bool:
 
     Asks `Config` which names those are, so that every spelling and repetition is seen. Only the name decides: no
     value is parsed here, so a malformed setting header is answered further in.
+
+    `Authorization` beside a Storage token is not looked at: the request runs on the Storage token and nothing
+    reads the other header.
     """
+    beside_storage_token = any(
+        value.strip() and Config.count_header_values({name: value}, 'storage_token') for name, value in headers.items()
+    )
     for name, value in headers.items():
-        if name != 'authorization' and not any(
-            Config.count_header_values({name: value}, field) for field in _CREDENTIAL_FIELDS
-        ):
+        if name == 'authorization':
+            if beside_storage_token:
+                continue
+        elif not any(Config.count_header_values({name: value}, field) for field in _CREDENTIAL_FIELDS):
             continue
         if any(is_pod_token(part) for part in _VALUE_SEPARATORS.split(value)):
             return True

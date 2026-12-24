@@ -322,6 +322,17 @@ def _session_expiry_warning_days(raw: str | None) -> int:
     return days
 
 
+def _scope_enforcement(raw: str | None) -> bool:
+    """`KBC_SCOPE_ENFORCEMENT`: on for "true", "1" or "yes". Anything else leaves it off; a value which is none of
+    those nor "false", "0" or "no" is logged."""
+    value = (raw or '').strip().lower()
+    if value in ('true', '1', 'yes'):
+        return True
+    if value not in ('', 'false', '0', 'no'):
+        LOG.warning(f'KBC_SCOPE_ENFORCEMENT is not "true" or "false": {raw!r}. The scope enforcement stays off.')
+    return False
+
+
 def create_server(
     config: Config,
     *,
@@ -378,6 +389,7 @@ def create_server(
         session_store = PostgresSessionStore(config.postgres_dsn, encryption_key=encryption_key)
 
         oauth_provider = SimpleOAuthProvider(
+            record_refresh_expiry=_session_expiry_warning_days(config.oauth_session_expiry_warning_days) > 0,
             storage_api_url=config.storage_api_url,
             client_id=config.oauth_client_id,
             client_secret=config.oauth_client_secret,
@@ -420,7 +432,11 @@ def create_server(
     # Initialize FastMCP server with system lifespan
     LOG.info(f'Creating server with config: {config}')
     server_state = ServerState(
-        config=config, runtime_info=runtime_info, session_store=session_store, kai_scope_store=kai_scope_store
+        config=config,
+        runtime_info=runtime_info,
+        session_store=session_store,
+        kai_scope_store=kai_scope_store,
+        scope_enforcement=_scope_enforcement(config.scope_enforcement),
     )
     mcp = KeboolaMcpServer(
         name='Keboola MCP Server',

@@ -149,6 +149,42 @@ async def test_other_credentials_work_as_before(downstream, headers) -> None:
 
 
 @pytest.mark.parametrize(
+    'headers',
+    [
+        {'X-StorageApi-Token': STORAGE_TOKEN, 'Authorization': f'Bearer {POD}'},
+        {'X-Storage-Token': STORAGE_TOKEN, 'Authorization': POD},
+    ],
+    ids=['beside_storage_api_token', 'beside_storage_token'],
+)
+@pytest.mark.asyncio
+async def test_a_pod_token_in_authorization_beside_a_storage_token_is_ignored(downstream, headers) -> None:
+    async with _serve() as url, Client(StreamableHttpTransport(f'{url}/mcp', headers=headers)) as client:
+        tools = await client.list_tools()
+
+    assert tools
+    assert downstream
+    assert not [r for r in downstream if any(POD in value for value in r.headers.values())]
+
+
+@pytest.mark.parametrize(
+    'headers',
+    [
+        {'X-StorageApi-Token': '', 'Authorization': f'Bearer {POD}'},
+        {'X-StorageApi-Token': STORAGE_TOKEN, 'X-Bearer-Token': POD},
+        {'X-StorageApi-Token': POD, 'Authorization': f'Bearer {POD}'},
+    ],
+    ids=['empty_storage_token', 'in_the_bearer_header', 'in_the_storage_header'],
+)
+@pytest.mark.asyncio
+async def test_a_pod_token_is_still_refused_where_it_would_be_read(downstream, headers) -> None:
+    async with _serve() as url, httpx.AsyncClient() as client:
+        response = await client.post(f'{url}/mcp', json={}, headers=headers)
+
+    assert response.status_code == 403
+    assert downstream == []
+
+
+@pytest.mark.parametrize(
     'setting', [('X-Workspace-Id', 'abc'), ('X-Workspace-Scope', 'foo'), ('X-Storage-Api-Url', '?x')]
 )
 @pytest.mark.asyncio

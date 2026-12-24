@@ -1009,6 +1009,35 @@ def test_session_expiry_warning_days(value: str | None, expected: int | type[Val
         assert _session_expiry_warning_days(value) == expected
 
 
+def test_nothing_set_leaves_the_session_expiry_notice_off() -> None:
+    server = create_server(Config(), runtime_info=ServerRuntimeInfo(transport='stdio'))
+
+    [notice] = [m for m in server.middleware if isinstance(m, SessionExpiryNoticeMiddleware)]
+    assert notice._warning == timedelta(0)
+
+
+@pytest.mark.parametrize(
+    ('value', 'expected', 'logged'),
+    [
+        (None, False, False),
+        ('', False, False),
+        ('false', False, False),
+        ('0', False, False),
+        ('true', True, False),
+        (' TRUE ', True, False),
+        ('1', True, False),
+        ('yes', True, False),
+        ('on', False, True),
+        ('treu', False, True),
+    ],
+)
+def test_scope_enforcement(value: str | None, expected: bool, logged: bool, caplog) -> None:
+    from keboola_mcp_server.server import _scope_enforcement
+
+    assert _scope_enforcement(value) is expected
+    assert ('KBC_SCOPE_ENFORCEMENT' in caplog.text) is logged
+
+
 def test_create_server_registers_the_session_expiry_notice() -> None:
     server = create_server(
         Config(oauth_session_expiry_warning_days='3'), runtime_info=ServerRuntimeInfo(transport='stdio')

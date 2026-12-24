@@ -38,6 +38,7 @@ from keboola_mcp_server.resources.prompts import get_project_system_prompt
 from keboola_mcp_server.scope import (
     KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
+    SCOPE_ENFORCED_KEY,
     SCOPE_KEY,
     ProjectIdArg,
     SessionScope,
@@ -699,13 +700,15 @@ async def set_project_scope(
         minted = await exchange_scoped_token(
             client.storage_api_url, subject_token=parent_token, project_ids=ids, read_only=read_only
         )
-        # A writable token is not kept for a read-only scope; what was asked for holds either way.
-        usable = minted.read_only or not read_only
+        # With the scope enforced, a writable token is not kept for a read-only scope and what was asked for
+        # holds either way; otherwise the scope is what Connection answered.
+        enforced = ctx.session.state.get(SCOPE_ENFORCED_KEY) is True
+        usable = not enforced or minted.read_only or not read_only
         if not usable:
             unenforced_reason = 'Connection answered with a writable token, which is not used'
         scope = SessionScope(
             project_ids=ids,
-            read_only=read_only or minted.read_only,
+            read_only=(enforced and read_only) or minted.read_only,
             scoped_token=minted.access_token if usable else None,
             scoped_expires_at=minted.expires_at if usable else None,
             confirmed=True,
