@@ -24,10 +24,11 @@ import httpx
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from keboola_mcp_server.auth_login import ScopedToken, exchange_scoped_token
+from keboola_mcp_server.auth_login import ScopedToken, exchange_scoped_token, introspect_token
 from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
 from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
 from keboola_mcp_server.config import Config, deployed_sa_token_path
+from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
 from keboola_mcp_server.session_store.crypto import decrypt, encrypt, resolve_encryption_key
 
 if TYPE_CHECKING:
@@ -59,6 +60,9 @@ OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
+
+# Set on the session state, to the confirmed project ids, when this request narrowed the scope.
+SCOPE_NARROWED_KEY = 'scope_narrowed'
 
 # Set on the session state, to the reason, when the request may run read tools only.
 WRITES_REFUSED_KEY = 'writes_refused'
@@ -358,13 +362,18 @@ async def ensure_read_only_token(
     broker: AssertionBroker | None = None,
     cache: ReadOnlyTokenCache | None = None,
     conversation_id: str | None = None,
+    renewals: ScopeRenewals | None = None,
 ) -> SessionScope | None:
     """``scope`` with a read-only scoped token when it is read-only and holds none (a scope restored from a
     store that keeps no token, or an earlier failed exchange). Returned unchanged when the mint fails;
     `exchange_grant` then refuses it, naming the reason when `broker` was given one.
 
     With `cache` and `conversation_id` the token is reused by later requests of the conversation, until it
-    nears expiry, the scope changes or `broker` finds it refused."""
+    nears expiry, the scope changes or `broker` finds it refused.
+
+    With `renewals`, a project the person has lost is dropped from the returned scope.
+
+    :raises NoProjectLeftError: With `renewals`, none of the projects of the scope is left."""
     key = None
     if cache is not None and conversation_id:
         key = cache.key(storage_api_url, conversation_id, parent_token)
@@ -377,16 +386,28 @@ async def ensure_read_only_token(
     if scope.scoped_token or not is_programmatic_token(parent_token):
         return scope
 
-    async def _mint() -> ScopedToken:
-        return await exchange_scoped_token(
-            storage_api_url,
-            subject_token=strip_bearer(parent_token),
-            project_ids=scope.project_ids,
-            read_only=True,
+    subject_token = strip_bearer(parent_token)
+
+    def _exchange(project_ids: list[int]) -> Awaitable[ScopedToken]:
+        return exchange_scoped_token(
+            storage_api_url, subject_token=subject_token, project_ids=project_ids, read_only=True
         )
+
+    async def _mint() -> ScopedToken:
+        if renewals is None:
+            return await _exchange(scope.project_ids)
+        renewal = await renewals.renew(
+            renewals.key(storage_api_url, subject_token, scope.project_ids, True),
+            scope.project_ids,
+            mint=_exchange,
+            introspect=lambda: introspect_token(storage_api_url, subject_token=subject_token),
+        )
+        return renewal.token
 
     try:
         minted = await (_mint() if key is None else cache.get_or_mint(key, scope.project_ids, _mint))
+    except NoProjectLeftError:
+        raise
     except Exception as e:
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
         limited = isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
@@ -398,7 +419,13 @@ async def ensure_read_only_token(
         return scope
     if key is not None and broker is not None:
         broker.on_expired(minted.access_token, functools.partial(cache.discard, key, minted.access_token))
-    return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
+    return dataclasses.replace(
+        scope,
+        # Only a renewal drops projects from the scope.
+        project_ids=list(minted.project_ids) if renewals is not None else scope.project_ids,
+        scoped_token=minted.access_token,
+        scoped_expires_at=minted.expires_at,
+    )
 
 
 def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, parent_token: str) -> AssertionGrant:
@@ -433,6 +460,29 @@ async def persist_scoped_token(session_store: 'SessionStore', session_id: str, s
     the token was minted for. A scope confirmed meanwhile is kept."""
     await session_store.update_scoped_token(
         session_id,
+        project_ids=scope.project_ids,
+        read_only=scope.read_only,
+        confirmed=scope.confirmed,
+        scoped_token=scope.scoped_token,
+        scoped_expires_at=(
+            datetime.fromtimestamp(scope.scoped_expires_at, tz=timezone.utc)
+            if scope.scoped_expires_at is not None
+            else None
+        ),
+    )
+
+
+async def persist_narrowed_scope(
+    session_store: 'SessionStore', session_id: str, scope: SessionScope, *, previous_project_ids: list[int]
+) -> bool:
+    """Writes a scope narrowed to the projects the person still has, with its token, onto the OAuth session row,
+    only while the row still holds `previous_project_ids`.
+
+    :return: True if this call changed the row.
+    """
+    return await session_store.narrow_scope(
+        session_id,
+        previous_project_ids=previous_project_ids,
         project_ids=scope.project_ids,
         read_only=scope.read_only,
         confirmed=scope.confirmed,

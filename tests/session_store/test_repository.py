@@ -432,3 +432,44 @@ async def test_remint_of_an_expiring_token_keeps_a_scope_confirmed_meanwhile(
     assert fetched.scope_scoped_token == expected_token
     expected = confirmed_meanwhile or {'project_ids': [18, 83], 'read_only': False}
     assert (fetched.scope_project_ids, fetched.scope_read_only) == (expected['project_ids'], expected['read_only'])
+
+
+@pytest.mark.parametrize(
+    ('previous_project_ids', 'read_only', 'changed'),
+    [([18, 83], True, True), ([18, 90], True, False), ([18, 83], False, False)],
+    ids=['held', 'other_projects', 'other_read_only'],
+)
+async def test_narrow_scope_writes_only_over_the_scope_it_narrows(
+    store, previous_project_ids, read_only, changed
+) -> None:
+    access_token, _, session = await store.create(
+        client_id='claude.ai',
+        user_email=None,
+        kbc_access_token='kbc_at_x',
+        kbc_refresh_token='kbc_rt_x',
+        kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    await store.update_scope(
+        session.id,
+        project_ids=[18, 83],
+        read_only=True,
+        confirmed=True,
+        scoped_token='kbc_at_old',
+        scoped_expires_at=None,
+    )
+
+    result = await store.narrow_scope(
+        session.id,
+        previous_project_ids=previous_project_ids,
+        project_ids=[83],
+        read_only=read_only,
+        confirmed=True,
+        scoped_token='kbc_at_narrowed',
+        scoped_expires_at=None,
+    )
+
+    fetched = await store.get_by_access_token(access_token)
+    assert fetched is not None
+    assert result is changed
+    expected = ([83], 'kbc_at_narrowed') if changed else ([18, 83], 'kbc_at_old')
+    assert (fetched.scope_project_ids, fetched.scope_scoped_token) == expected
