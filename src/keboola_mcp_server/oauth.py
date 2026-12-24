@@ -809,6 +809,7 @@ class ProxyAccessToken(AccessToken):
     scope_project_ids: list[int] | None = None
     scope_read_only: bool = False
     scope_confirmed: bool = False
+    scope_narrowed: bool = False
     scope_scoped_token: str | None = None
     scope_scoped_expires_at: datetime | None = None
     # Bound to the global router's resource, i.e. created through the ChatGPT plugin: such a session gets the directory
@@ -2340,6 +2341,7 @@ class SimpleOAuthProvider(OAuthProvider):
             scope_project_ids=session.scope_project_ids,
             scope_read_only=session.scope_read_only,
             scope_confirmed=session.scope_confirmed,
+            scope_narrowed=session.scope_narrowed,
             scope_scoped_token=session.scope_scoped_token,
             scope_scoped_expires_at=session.scope_scoped_expires_at,
             directory_profile=self.is_router_resource(session.resource),

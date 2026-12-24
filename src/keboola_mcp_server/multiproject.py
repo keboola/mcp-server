@@ -25,7 +25,7 @@ from keboola_mcp_server.mcp import (
     is_strict_workspace_scope,
     refuse_write_tool,
 )
-from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SCOPE_NARROWED_KEY, SessionScope, exchange_grant
+from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope, exchange_grant
 from keboola_mcp_server.tools.constants import (
     BOOTSTRAP_TOOLS,
     MERGE_REQUEST_SESSION_BOUND_TOOLS,
@@ -63,6 +63,25 @@ def _active_client_honors_scope(state: dict[str, Any], scope: SessionScope) -> b
         return True
     client = state.get(KeboolaClient.STATE_KEY)
     return isinstance(client, KeboolaClient) and client.readonly is True
+
+
+def _built_for_another_project(state: dict[str, Any], project_id: int) -> bool:
+    """True when the base session client names a project, and it is not this one."""
+    client = state.get(KeboolaClient.STATE_KEY)
+    return (
+        isinstance(client, KeboolaClient)
+        and client.project_id is not None
+        and str(client.project_id) != str(project_id)
+    )
+
+
+def _active_client_serves(state: dict[str, Any], scope: SessionScope, target: int) -> bool:
+    """True when a call on `target` can use the base session client as it is."""
+    return (
+        target == scope.active_project_id
+        and not _built_for_another_project(state, target)
+        and _active_client_honors_scope(state, scope)
+    )
 
 
 class MultiProjectMiddleware(fmw.Middleware):
@@ -110,16 +129,13 @@ class MultiProjectMiddleware(fmw.Middleware):
                 'This confirmation is required once per session.'
             )
 
-        # The default project of a write may not be the one the caller had in mind when this request has just
-        # dropped projects, so such a write has to be sent again.
-        confirmed_ids = state.get(SCOPE_NARROWED_KEY) if isinstance(state, dict) else None
+        # After projects were dropped, the default project of a write may not be the one the caller has in mind.
         if (
-            confirmed_ids
-            and isinstance(scope, SessionScope)
+            isinstance(scope, SessionScope)
+            and scope.narrowed
             and name not in BOOTSTRAP_TOOLS
             and (context.message.arguments or {}).get(PROJECT_ID_ARG) is None
             and not is_read_only_tool(await ctx.fastmcp.get_tool(name))
-            and (confirmed_ids[0] not in scope.project_ids or name not in MERGE_REQUEST_SESSION_BOUND_TOOLS)
         ):
             advice = (
                 'This tool takes no project_id, so call "set_project_scope" to choose the project it works on.'
@@ -195,7 +211,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         # project only — one call, that project's X-KBC-ProjectId, no per-project envelope.
         if len(targets) == 1:
             target = targets[0]
-            if target == scope.active_project_id and _active_client_honors_scope(state, scope):
+            if _active_client_serves(state, scope, target):
                 return await call_next(context)
             try:
                 await self._swap_project(
@@ -319,7 +335,13 @@ class MultiProjectMiddleware(fmw.Middleware):
         else:
             target = self._resolve_single_target(scope, project_id)
 
-        if target is None or (target == scope.active_project_id and _active_client_honors_scope(state, scope)):
+        # A merge request tool needs the branch of the base client, which no other client carries.
+        if context.message.name in MERGE_REQUEST_SESSION_BOUND_TOOLS and _built_for_another_project(state, target):
+            raise ToolError(
+                f'Nothing was done: this session is not connected to project {target}. Call "set_project_scope" to '
+                'choose the project this tool works on.'
+            )
+        if target is None or _active_client_serves(state, scope, target):
             return await call_next(context)
 
         server_state = ServerState.from_context(ctx)

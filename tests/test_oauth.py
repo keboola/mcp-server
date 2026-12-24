@@ -129,6 +129,7 @@ class FakeSessionStore:
             scope_confirmed=confirmed,
             scope_scoped_token=scoped_token,
             scope_scoped_expires_at=scoped_expires_at,
+            scope_narrowed=False,
         )
 
     async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
@@ -2832,6 +2833,15 @@ class TestSimpleOAuthProvider:
         assert loaded.scope_project_ids == [42]
         assert loaded.scope_read_only is False
         assert loaded.scope_scoped_token == 'kbc_at_scoped'
+        assert loaded.scope_narrowed is False
+
+        # The mark of a narrowed scope is carried from the session row to the request.
+        sessions = oauth_provider._session_store._sessions
+        for session_id, session in sessions.items():
+            sessions[session_id] = dataclasses.replace(session, scope_narrowed=True)
+        reloaded = await oauth_provider.load_access_token(oauth_token.access_token)
+        assert reloaded is not None
+        assert reloaded.scope_narrowed is True
 
     @pytest.mark.asyncio
     async def test_exchange_authorization_code_auto_confirms_multiple_projects(

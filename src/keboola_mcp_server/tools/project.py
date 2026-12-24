@@ -745,6 +745,8 @@ async def set_project_scope(
         LOG.warning('Scoped-token exchange failed; scoping with the whole-stack token instead.', exc_info=True)
         scope = SessionScope(project_ids=ids, read_only=read_only, confirmed=True)
     remember_scope(ctx, scope)
+    # What was found out about these projects before is out of date: the person has just chosen them.
+    ServerState.from_context(ctx).scope_renewals.forget(ids)
 
     # Scope-first UX: the tool list is filtered to scoping-only until a scope is confirmed. Now that
     # it is, tell the client to re-fetch so the full tool set appears. Best-effort — clients that

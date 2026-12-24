@@ -70,9 +70,6 @@ OAUTH_SESSION_ID_KEY = 'oauth_session_id'
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
 
-# Set on the session state, to the confirmed project ids, when this request narrowed the scope.
-SCOPE_NARROWED_KEY = 'scope_narrowed'
-
 # Set on the session state, to the reason, when the request may run read tools only.
 WRITES_REFUSED_KEY = 'writes_refused'
 
@@ -205,6 +202,9 @@ class SessionScope:
     confirmed: bool = False
     """True once the user has explicitly chosen a scope via ``set_project_scope``. The default
     auto-leased scope is unconfirmed, which gates data tools until the user decides."""
+    narrowed: bool = False
+    """True once a lost membership has dropped projects. A write then names its project until the scope is chosen
+    again."""
     provisioned_session_id: str | None = None
     """The session-store row holding the credentials of a project provisioned by ``create_project``
     on a server with no local credential file (the deployed one) -- see the remote_agent_provisioning
@@ -407,21 +407,30 @@ async def ensure_read_only_token(
             storage_api_url, subject_token=subject_token, project_ids=project_ids, read_only=True
         )
 
-    async def _mint() -> ScopedToken:
-        if renewals is None:
-            return await _exchange(scope.project_ids)
-        renewal = await renewals.renew(
-            renewals.key(storage_api_url, subject_token, scope.project_ids, True),
-            scope.project_ids,
-            mint=_exchange,
-            introspect=lambda: (list_pat_projects if is_personal_access_token(subject_token) else introspect_token)(
-                storage_api_url, subject_token=subject_token
-            ),
-        )
-        return renewal.token
+    async def _mint(project_ids: list[int]) -> ScopedToken:
+        if key is None:
+            return await _exchange(project_ids)
+        return await cache.get_or_mint(key, project_ids, functools.partial(_exchange, project_ids))
 
+    left = None
     try:
-        minted = await (_mint() if key is None else cache.get_or_mint(key, scope.project_ids, _mint))
+        if renewals is None:
+            minted = await _mint(scope.project_ids)
+        else:
+            renewal = await renewals.renew(
+                renewals.key(storage_api_url, subject_token, scope.project_ids, True),
+                scope.project_ids,
+                mint=_mint,
+                introspect=lambda: (list_pat_projects if is_personal_access_token(subject_token) else introspect_token)(
+                    storage_api_url, subject_token=subject_token
+                ),
+                personal_token=is_personal_access_token(subject_token),
+                read_only=True,
+            )
+            minted = renewal.token
+            if renewal.narrowed:
+                # In the order of the scope; a cached token may have been minted for another order.
+                left = renewal.project_ids
     except NoProjectLeftError:
         raise
     except Exception as e:
@@ -435,13 +444,9 @@ async def ensure_read_only_token(
         return scope
     if key is not None and broker is not None:
         broker.on_expired(minted.access_token, functools.partial(cache.discard, key, minted.access_token))
-    return dataclasses.replace(
-        scope,
-        # Only a renewal drops projects from the scope.
-        project_ids=list(minted.project_ids) if renewals is not None else scope.project_ids,
-        scoped_token=minted.access_token,
-        scoped_expires_at=minted.expires_at,
-    )
+    if left is not None:
+        scope = dataclasses.replace(scope, project_ids=left, narrowed=True)
+    return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
 
 
 def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, parent_token: str) -> AssertionGrant:
@@ -490,16 +495,22 @@ async def persist_scoped_token(session_store: 'SessionStore', session_id: str, s
 
 
 async def persist_narrowed_scope(
-    session_store: 'SessionStore', session_id: str, scope: SessionScope, *, previous_project_ids: list[int]
+    session_store: 'SessionStore',
+    session_id: str,
+    scope: SessionScope,
+    *,
+    previous_project_ids: list[int],
+    previous_expires_at: datetime | None,
 ) -> bool:
     """Writes a scope narrowed to the projects the person still has, with its token, onto the OAuth session row,
-    only while the row still holds `previous_project_ids`.
+    only while the row still holds `previous_project_ids` with the token expiring at `previous_expires_at`.
 
     :return: True if this call changed the row.
     """
     return await session_store.narrow_scope(
         session_id,
         previous_project_ids=previous_project_ids,
+        previous_expires_at=previous_expires_at,
         project_ids=scope.project_ids,
         read_only=scope.read_only,
         confirmed=scope.confirmed,

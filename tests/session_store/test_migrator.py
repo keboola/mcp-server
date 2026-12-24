@@ -32,6 +32,7 @@ async def test_applies_migrations_once() -> None:
             '0006_oauth_rate_buckets.sql',
             '0007_oauth_session_resource.sql',
             '0008_oauth_session_refresh_expiry.sql',
+            '0009_oauth_session_scope_narrowed.sql',
         ]
 
         # Re-running is a no-op -- the table already exists, so re-applying the DDL would fail

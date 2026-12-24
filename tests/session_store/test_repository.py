@@ -434,13 +434,23 @@ async def test_remint_of_an_expiring_token_keeps_a_scope_confirmed_meanwhile(
     assert (fetched.scope_project_ids, fetched.scope_read_only) == (expected['project_ids'], expected['read_only'])
 
 
+_EXPIRY = datetime(2030, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+
+
 @pytest.mark.parametrize(
-    ('previous_project_ids', 'read_only', 'changed'),
-    [([18, 83], True, True), ([18, 90], True, False), ([18, 83], False, False)],
-    ids=['held', 'other_projects', 'other_read_only'],
+    ('previous_project_ids', 'read_only', 'confirmed', 'previous_expires_at', 'changed'),
+    [
+        ([18, 83], True, True, _EXPIRY, True),
+        ([18, 90], True, True, _EXPIRY, False),
+        ([18, 83], False, True, _EXPIRY, False),
+        ([18, 83], True, False, _EXPIRY, False),
+        ([18, 83], True, True, _EXPIRY + timedelta(microseconds=1), False),
+        ([18, 83], True, True, None, False),
+    ],
+    ids=['held', 'other_projects', 'other_read_only', 'other_confirmed', 'other_token', 'no_token'],
 )
 async def test_narrow_scope_writes_only_over_the_scope_it_narrows(
-    store, previous_project_ids, read_only, changed
+    store, previous_project_ids, read_only, confirmed, previous_expires_at, changed
 ) -> None:
     access_token, _, session = await store.create(
         client_id='claude.ai',
@@ -455,15 +465,16 @@ async def test_narrow_scope_writes_only_over_the_scope_it_narrows(
         read_only=True,
         confirmed=True,
         scoped_token='kbc_at_old',
-        scoped_expires_at=None,
+        scoped_expires_at=_EXPIRY,
     )
 
     result = await store.narrow_scope(
         session.id,
         previous_project_ids=previous_project_ids,
+        previous_expires_at=previous_expires_at,
         project_ids=[83],
         read_only=read_only,
-        confirmed=True,
+        confirmed=confirmed,
         scoped_token='kbc_at_narrowed',
         scoped_expires_at=None,
     )
@@ -473,3 +484,12 @@ async def test_narrow_scope_writes_only_over_the_scope_it_narrows(
     assert result is changed
     expected = ([83], 'kbc_at_narrowed') if changed else ([18, 83], 'kbc_at_old')
     assert (fetched.scope_project_ids, fetched.scope_scoped_token) == expected
+    assert fetched.scope_narrowed is changed
+
+    # A new confirmation clears the mark.
+    await store.update_scope(
+        session.id, project_ids=[83], read_only=True, confirmed=True, scoped_token=None, scoped_expires_at=None
+    )
+    chosen = await store.get_by_access_token(access_token)
+    assert chosen is not None
+    assert chosen.scope_narrowed is False
