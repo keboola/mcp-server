@@ -241,6 +241,36 @@ async def introspect_token(
     )
 
 
+async def list_pat_projects(
+    storage_api_url: str,
+    *,
+    subject_token: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Introspection:
+    """The projects a personal access token can reach, which introspection does not answer for it.
+
+    GET /v1/auth/pat with such a token lists itself and the tokens derived from it, each with its projects. A derived
+    token never has more than its parent, so together they are the token's own. A project the person has lost is
+    listed without a name, or not at all.
+    """
+    async with httpx.AsyncClient(timeout=_AUTH_TIMEOUT, transport=transport) as client:
+        response = await client.get(
+            f'{_base_url(storage_api_url)}/{_PAT_PATH}',
+            headers={'Authorization': f'Bearer {subject_token}'},
+        )
+        response.raise_for_status()
+        body = cast(dict, response.json())
+    projects: dict[int, ProjectAccess] = {}
+    for item in body.get('items', []):
+        for p in item.get('projects', []):
+            if p.get('id') is None:
+                continue
+            project_id = int(p['id'])
+            if project_id not in projects or projects[project_id].name is None:
+                projects[project_id] = ProjectAccess(id=project_id, name=p.get('name'), role=p.get('role'))
+    return Introspection(user_id=None, user_email=None, user_name=None, projects=list(projects.values()))
+
+
 async def verify_calling_person(
     storage_api_url: str,
     *,

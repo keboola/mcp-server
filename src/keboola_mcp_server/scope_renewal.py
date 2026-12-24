@@ -160,7 +160,7 @@ class ScopeRenewals:
         except httpx.HTTPStatusError as e:
             if e.response.status_code != HTTPStatus.FORBIDDEN:
                 raise
-            # A personal access token cannot be introspected.
+            # Connection does not let this credential list its projects.
             LOG.warning('A project of the scope is lost, and this credential cannot list the ones which are left.')
             return _Outcome(until=retry_at)
         # In the confirmed order: the first one is the active project.

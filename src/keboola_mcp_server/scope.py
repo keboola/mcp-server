@@ -18,15 +18,24 @@ import weakref
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 
 import httpx
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from keboola_mcp_server.auth_login import ScopedToken, exchange_scoped_token, introspect_token
+from keboola_mcp_server.auth_login import (
+    ScopedToken,
+    exchange_scoped_token,
+    introspect_token,
+    list_pat_projects,
+)
 from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
-from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
+from keboola_mcp_server.clients.auth_bridge import (
+    is_personal_access_token,
+    is_programmatic_token,
+    strip_bearer,
+)
 from keboola_mcp_server.config import Config, deployed_sa_token_path
 from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
 from keboola_mcp_server.session_store.crypto import decrypt, encrypt, resolve_encryption_key
@@ -228,6 +237,11 @@ class SessionScope:
         return parent_token if self.read_only else None
 
     @property
+    def has_usable_token(self) -> bool:
+        """Whether the scope holds a scoped token which is not expired or about to."""
+        return self.scoped_token is not None and not self.is_near_expiry
+
+    @property
     def is_near_expiry(self) -> bool:
         if self.scoped_expires_at is None:
             return False
@@ -383,7 +397,7 @@ async def ensure_read_only_token(
         if key is not None:
             cache.discard(key)
         return scope
-    if scope.scoped_token or not is_programmatic_token(parent_token):
+    if scope.has_usable_token or not is_programmatic_token(parent_token):
         return scope
 
     subject_token = strip_bearer(parent_token)
@@ -400,7 +414,9 @@ async def ensure_read_only_token(
             renewals.key(storage_api_url, subject_token, scope.project_ids, True),
             scope.project_ids,
             mint=_exchange,
-            introspect=lambda: introspect_token(storage_api_url, subject_token=subject_token),
+            introspect=lambda: (list_pat_projects if is_personal_access_token(subject_token) else introspect_token)(
+                storage_api_url, subject_token=subject_token
+            ),
         )
         return renewal.token
 
@@ -429,10 +445,11 @@ async def ensure_read_only_token(
 
 
 def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, parent_token: str) -> AssertionGrant:
-    """THE one place that chooses which credential is exchanged for an assertion: the scoped token when the
-    scope holds one, never the writable parent of a read-only scope, the caller's credential otherwise."""
-    if scope is not None and scope.scoped_token:
-        return AssertionGrant(broker, credential=strip_bearer(scope.scoped_token))
+    """THE one place that chooses which credential is exchanged for an assertion: the scoped token while the
+    scope holds an unexpired one, never the writable parent of a read-only scope, the caller's credential
+    otherwise."""
+    if scope is not None and scope.has_usable_token:
+        return AssertionGrant(broker, credential=strip_bearer(cast(str, scope.scoped_token)))
     if scope is not None and scope.read_only:
         return AssertionGrant(broker, refusal=broker.read_only_refusal or READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
     return AssertionGrant(broker, credential=strip_bearer(parent_token))

@@ -870,7 +870,7 @@ class TestSubject:
             assert (subject_token, read_only) == (PAT, True)
             if not minted:
                 raise RuntimeError('refused')
-            return type('T', (), {'access_token': SCOPED, 'expires_at': 1.0, 'read_only': True})()
+            return type('T', (), {'access_token': SCOPED, 'expires_at': time.time() + 3600, 'read_only': True})()
 
         monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange_scoped_token)
         scope = await ensure_read_only_token(
