@@ -121,8 +121,14 @@ class MultiProjectMiddleware(fmw.Middleware):
             and not is_read_only_tool(await ctx.fastmcp.get_tool(name))
             and (confirmed_ids[0] not in scope.project_ids or name not in MERGE_REQUEST_SESSION_BOUND_TOOLS)
         ):
+            advice = (
+                'This tool takes no project_id, so call "set_project_scope" to choose the project it works on.'
+                if name in MERGE_REQUEST_SESSION_BOUND_TOOLS
+                else 'Pass project_id as one of them, or call "set_project_scope".'
+            )
             raise ToolError(
-                'Nothing was written, as the project scope has just changed. Check the project and call again.'
+                f'Nothing was written, as projects were dropped from the scope. It now holds {scope.project_ids}. '
+                f'{advice}'
             )
 
         # No auto-leased scope (deployed / legacy) or a bootstrap/scope tool: pass through untouched.

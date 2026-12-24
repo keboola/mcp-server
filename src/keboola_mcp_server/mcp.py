@@ -1003,8 +1003,11 @@ class SessionStateMiddleware(fmw.Middleware):
                         no_project_left = True
                 if scope is not None:
                     lost_ids = [project_id for project_id in confirmed_ids if project_id not in scope.project_ids]
-                # Only a tool call can tell the person, so only a tool call rewrites the scope which is kept.
-                narrowing = bool(lost_ids) and context.method == 'tools/call'
+                # Only a tool call can tell the person, so only a tool call rewrites the scope which is kept. One
+                # which chooses the scope anew says nothing about the old one.
+                narrowing = (
+                    bool(lost_ids) and context.method == 'tools/call' and context.message.name != 'set_project_scope'
+                )
                 # _resolve_local_tokens re-mints a near-expiry scoped_token for OAuth/deployed
                 # sessions too (not just local ones) -- persist the refresh to the OAuth session row
                 # immediately, so it's not silently re-attempted (and re-written) on every single
@@ -1092,15 +1095,19 @@ class SessionStateMiddleware(fmw.Middleware):
                     except NoProjectLeftError:
                         if _needs_a_project(context):
                             raise
-                        bounded = scope
+                        bounded, no_project_left = scope, True
+                        config = dataclasses.replace(config, project_id=None)
                     if bounded is not scope:
                         scope = cast(SessionScope, bounded)
                         session_id = self._read_oauth_session_id(http_rq)
                         lost = [project_id for project_id in ids_before if project_id not in scope.project_ids]
+                        if lost:
+                            # The client of this request is built for the active project of the narrowed scope.
+                            config = dataclasses.replace(config, project_id=str(scope.active_project_id))
                         if not lost:
                             if session_id is not None and server_state.session_store is not None:
                                 await persist_scoped_token(server_state.session_store, session_id, scope)
-                        elif context.method == 'tools/call':
+                        elif context.method == 'tools/call' and context.message.name != 'set_project_scope':
                             confirmed_ids, narrowing = ids_before, True
                             if session_id is not None and server_state.session_store is not None:
                                 announce = await persist_narrowed_scope(
