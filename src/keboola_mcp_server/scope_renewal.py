@@ -4,7 +4,6 @@ Connection mints a scoped token for all the projects asked for or for none. When
 longer the person's, the token is minted for the confirmed projects which are left. The scope never gains a project.
 """
 
-import asyncio
 import collections
 import contextvars
 import dataclasses
@@ -24,10 +23,8 @@ LOG = logging.getLogger(__name__)
 # The code Connection gives a 403 of the token exchange for a project the person is not a member of.
 PROJECT_ACCESS_LOST_CODE = 'auth.pat.insufficientProjectAccess'
 
-# How long a renewal which ended without a token is not tried again.
-_RETRY_AFTER_SECONDS = 300
-# A token is not handed out this close to its expiry, as in `SessionScope.is_near_expiry`.
-_EXPIRY_MARGIN_SECONDS = 60
+# How long the outcome of a refused renewal is remembered.
+_REMEMBER_SECONDS = 300
 # Bounds the memory of this process; the oldest entries go first.
 _MAX_ENTRIES = 1000
 
@@ -41,13 +38,14 @@ def reachable_project_ids(introspection: Introspection) -> list[int]:
 class NoProjectLeftError(ToolError):
     """None of the projects of the confirmed scope can be reached."""
 
-    def __init__(self, project_ids: list[int], *, personal_token: bool = False) -> None:
+    def __init__(self, project_ids: list[int], *, personal_token: bool = False, read_only: bool = False) -> None:
+        read_only_advice = ' with read_only=true, or the session becomes writable' if read_only else ''
         # The scope tools cannot list the projects of a personal access token, so its holder names them.
         advice = (
-            'Call "set_project_scope" with the ids of other projects you can access (project_ids).'
+            f'Call "set_project_scope" with the ids of other projects you can access (project_ids){read_only_advice}.'
             if personal_token
-            else 'Call "get_accessible_projects" and "set_project_scope" to choose other projects. If none are '
-            'listed, reconnect or sign in again.'
+            else f'Call "get_accessible_projects" and "set_project_scope" to choose other projects{read_only_advice}. '
+            'If none are listed, reconnect or sign in again.'
         )
         super().__init__(
             f'Your access to every project of the confirmed scope has ended (project ids {project_ids}), so nothing '
@@ -61,19 +59,23 @@ class ProjectAccessRefusedError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Renewal:
-    """A scoped token; its `project_ids` are the projects it was minted for."""
+    """A scoped token and the projects it was asked for, in the confirmed order."""
 
     token: ScopedToken
+    project_ids: list[int]
     narrowed: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
 class _Outcome:
-    """What a refused renewal ended with: a token for fewer projects, no project left, or nothing to do."""
+    """Which projects a refused renewal found left. An empty list: none. None: the scope cannot be narrowed."""
 
     until: float
-    token: ScopedToken | None = None
-    lost: list[int] | None = None
+    left: list[int] | None
+
+
+# Stack URL, hash of the credential, projects, read-only flag.
+RenewalKey = tuple[str, str, tuple[int, ...], bool]
 
 
 def _is_project_access_lost(error: httpx.HTTPStatusError) -> bool:
@@ -87,25 +89,30 @@ def _is_project_access_lost(error: httpx.HTTPStatusError) -> bool:
 
 
 class ScopeRenewals:
-    """Remembers how refused renewals ended, so that each request does not try again. Entries are kept per
-    credential, projects and read-only flag, in this process only."""
+    """Remembers for a while which projects a refused renewal found left, so that each request does not ask again.
+    No token is held. Entries are kept per credential, projects and read-only flag, in this process only."""
 
     def __init__(self) -> None:
-        self._outcomes: collections.OrderedDict[str, _Outcome] = collections.OrderedDict()
-        self._locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()
-        self._announced: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._outcomes: collections.OrderedDict[RenewalKey, _Outcome] = collections.OrderedDict()
+        self._announced: collections.OrderedDict[RenewalKey, None] = collections.OrderedDict()
 
     @staticmethod
-    def key(storage_api_url: str, credential: str, project_ids: list[int], read_only: bool) -> str:
-        parts = '\n'.join([storage_api_url, credential, ','.join(map(str, project_ids)), str(read_only)])
-        return hashlib.sha256(parts.encode()).hexdigest()
+    def key(storage_api_url: str, credential: str, project_ids: list[int], read_only: bool) -> RenewalKey:
+        return storage_api_url, hashlib.sha256(credential.encode()).hexdigest(), tuple(project_ids), read_only
 
     @staticmethod
     def _bound(entries: collections.OrderedDict) -> None:
         while len(entries) > _MAX_ENTRIES:
             entries.popitem(last=False)
 
-    def first_announcement(self, key: str) -> bool:
+    def forget(self, project_ids: list[int]) -> None:
+        """Drops what is remembered about these projects, for every credential: a person has chosen them again."""
+        chosen = set(project_ids)
+        for entries in (self._outcomes, self._announced):
+            for key in [key for key in entries if set(key[2]) == chosen]:
+                del entries[key]
+
+    def first_announcement(self, key: RenewalKey) -> bool:
         """True once per key, for callers whose scope the server cannot rewrite."""
         if key in self._announced:
             return False
@@ -115,53 +122,44 @@ class ScopeRenewals:
 
     async def renew(
         self,
-        key: str,
+        key: RenewalKey,
         project_ids: list[int],
         *,
         mint: Callable[[list[int]], Awaitable[ScopedToken]],
         introspect: Callable[[], Awaitable[Introspection]],
         personal_token: bool = False,
+        read_only: bool = False,
     ) -> Renewal:
         """Mints a token for `project_ids`, or for those left when Connection refuses a lost one.
+
+        Calls do not wait for each other, so a slow or failing Connection costs each of them one attempt.
 
         :raises NoProjectLeftError: None of them is left.
         :raises ProjectAccessRefusedError: The refusal stands and the projects could not be narrowed.
         :raises Exception: Whatever else the mint raises, unchanged.
         """
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        self._bound(self._locks)
-        async with lock:
-            if (outcome := self._outcomes.get(key)) is not None and time.time() < outcome.until:
-                return self._replay(outcome, personal_token)
+        if (outcome := self._outcomes.get(key)) is not None and time.time() < outcome.until:
+            if outcome.left is None:
+                raise self._refused()
+            if not outcome.left:
+                raise NoProjectLeftError(project_ids, personal_token=personal_token, read_only=read_only)
             try:
-                token = await mint(project_ids)
+                return Renewal(await mint(outcome.left), list(outcome.left), narrowed=True)
             except httpx.HTTPStatusError as e:
                 if not _is_project_access_lost(e):
                     raise
-                outcome = await self._narrow(project_ids, mint=mint, introspect=introspect)
-                self._outcomes[key] = outcome
-                self._bound(self._outcomes)
-                return self._replay(outcome, personal_token)
+                # Another project is lost by now.
+                self._outcomes.pop(key, None)
+        try:
+            token = await mint(project_ids)
+        except httpx.HTTPStatusError as e:
+            if not _is_project_access_lost(e):
+                raise
+        else:
             self._outcomes.pop(key, None)
             self._announced.pop(key, None)
-            return Renewal(token)
+            return Renewal(token, list(project_ids))
 
-    @staticmethod
-    def _replay(outcome: _Outcome, personal_token: bool) -> Renewal:
-        if outcome.token is not None:
-            return Renewal(outcome.token, narrowed=True)
-        if outcome.lost is not None:
-            raise NoProjectLeftError(outcome.lost, personal_token=personal_token)
-        raise ProjectAccessRefusedError('Connection refused a project of the scope, and it could not be narrowed.')
-
-    async def _narrow(
-        self,
-        project_ids: list[int],
-        *,
-        mint: Callable[[list[int]], Awaitable[ScopedToken]],
-        introspect: Callable[[], Awaitable[Introspection]],
-    ) -> _Outcome:
-        retry_at = time.time() + _RETRY_AFTER_SECONDS
         try:
             reachable = set(reachable_project_ids(await introspect()))
         except httpx.HTTPStatusError as e:
@@ -169,28 +167,42 @@ class ScopeRenewals:
                 raise
             # Connection does not let this credential list its projects.
             LOG.warning('A project of the scope is lost, and this credential cannot list the ones which are left.')
-            return _Outcome(until=retry_at)
+            self._remember(key, None)
+            raise self._refused()
         # In the confirmed order: the first one is the active project.
         left = [project_id for project_id in project_ids if project_id in reachable]
         if not left:
-            return _Outcome(until=retry_at, lost=list(project_ids))
-        if left == project_ids:
-            return _Outcome(until=retry_at)
+            self._remember(key, [])
+            raise NoProjectLeftError(project_ids, personal_token=personal_token, read_only=read_only)
+        # With nothing dropped this asks once more, as a membership may be back since the refusal.
         try:
             token = await mint(left)
         except httpx.HTTPStatusError as e:
             if not _is_project_access_lost(e):
                 raise
-            return _Outcome(until=retry_at)
+            self._remember(key, None)
+            raise self._refused() from e
+        if left == project_ids:
+            return Renewal(token, left)
+        self._remember(key, left)
         LOG.info(f'Narrowed a project scope from {project_ids} to {left} after a lost membership.')
-        return _Outcome(until=token.expires_at - _EXPIRY_MARGIN_SECONDS, token=token)
+        return Renewal(token, left, narrowed=True)
+
+    def _remember(self, key: RenewalKey, left: list[int] | None) -> None:
+        self._outcomes[key] = _Outcome(until=time.time() + _REMEMBER_SECONDS, left=left)
+        self._bound(self._outcomes)
+
+    @staticmethod
+    def _refused() -> ProjectAccessRefusedError:
+        return ProjectAccessRefusedError('Connection refused a project of the scope, and it could not be narrowed.')
 
 
-def lost_projects_notice(lost: list[int], left: list[int]) -> str:
+def lost_projects_notice(lost: list[int], left: list[int], *, read_only: bool = False) -> str:
+    read_only_advice = ' and read_only=true, or the session becomes writable' if read_only else ''
     return (
         f'Notice: your access to project(s) {lost} has ended, so they were dropped from the confirmed project scope. '
         f'The scope is now {left}. To work with a dropped project once you have access again, choose it with '
-        '"set_project_scope".'
+        f'"set_project_scope"{read_only_advice}.'
     )
 
 

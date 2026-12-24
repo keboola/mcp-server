@@ -2812,6 +2812,7 @@ class TestScopeToken:
             scope_confirmed=True,
             scope_scoped_token='kbc_at_scoped',
             scope_scoped_expires_at=datetime.fromtimestamp(1234.0, tz=timezone.utc),
+            scope_narrowed=True,
         )
         scope = SessionStateMiddleware._read_persisted_oauth_scope(http_rq)
         assert scope == SessionScope(
@@ -2820,6 +2821,7 @@ class TestScopeToken:
             scoped_token='kbc_at_scoped',
             scoped_expires_at=1234.0,
             confirmed=True,
+            narrowed=True,
         )
 
     @pytest.mark.parametrize(

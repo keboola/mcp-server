@@ -89,6 +89,8 @@ class OAuthSession:
     # When Connection stops accepting the session's refresh token, as reported by Connection
     # (`refreshTokenExpiresAt`). None for a session created before this was recorded, until the next refresh fills it.
     kbc_refresh_expires_at: datetime | None = None
+    # Whether a lost membership has dropped projects from the scope since it was chosen.
+    scope_narrowed: bool = False
 
 
 class LockedSession:
@@ -210,14 +212,15 @@ class SessionStore(Protocol):
         session_id: str,
         *,
         previous_project_ids: list[int],
+        previous_expires_at: datetime | None,
         project_ids: list[int],
         read_only: bool,
         confirmed: bool,
         scoped_token: str | None,
         scoped_expires_at: datetime | None,
     ) -> bool:
-        """Replaces the scope's projects and token, only while the session holds `previous_project_ids` with this
-        `read_only` and `confirmed`.
+        """Replaces the scope's projects and token and marks it narrowed, only while the session holds
+        `previous_project_ids` with this `read_only` and `confirmed` and a token expiring at `previous_expires_at`.
 
         :return: True if the row changed.
         """
@@ -287,6 +290,7 @@ class PostgresSessionStore:
             oauth_projectless=row['oauth_projectless'],
             resource=row['resource'],
             kbc_refresh_expires_at=row['kbc_refresh_expires_at'],
+            scope_narrowed=row['scope_narrowed'],
         )
 
     @guard_db_errors
@@ -414,7 +418,8 @@ class PostgresSessionStore:
             """
             UPDATE oauth_sessions
             SET scope_project_ids = $2, scope_read_only = $3, scope_confirmed = $4,
-                scope_scoped_token_enc = $5, scope_scoped_expires_at = $6, updated_at = now()
+                scope_scoped_token_enc = $5, scope_scoped_expires_at = $6, scope_narrowed = FALSE,
+                updated_at = now()
             WHERE id = $1
             """,
             session_id,
@@ -457,6 +462,7 @@ class PostgresSessionStore:
         session_id: str,
         *,
         previous_project_ids: list[int],
+        previous_expires_at: datetime | None,
         project_ids: list[int],
         read_only: bool,
         confirmed: bool,
@@ -468,8 +474,9 @@ class PostgresSessionStore:
             """
             UPDATE oauth_sessions
             SET scope_project_ids = $5, scope_scoped_token_enc = $6, scope_scoped_expires_at = $7,
-                updated_at = now()
+                scope_narrowed = TRUE, updated_at = now()
             WHERE id = $1 AND scope_project_ids = $2 AND scope_read_only = $3 AND scope_confirmed = $4
+                AND scope_scoped_expires_at IS NOT DISTINCT FROM $8::timestamptz
             """,
             session_id,
             previous_project_ids,
@@ -478,6 +485,7 @@ class PostgresSessionStore:
             project_ids,
             crypto.encrypt(scoped_token.encode('utf-8'), self._key) if scoped_token is not None else None,
             scoped_expires_at,
+            previous_expires_at,
         )
         return status != 'UPDATE 0'
 

@@ -88,7 +88,6 @@ from keboola_mcp_server.scope import (
     OAUTH_SESSION_ID_KEY,
     PAT_WRITES_REFUSAL,
     SCOPE_KEY,
-    SCOPE_NARROWED_KEY,
     SCOPE_TOKEN_ARG,
     WRITES_REFUSED_KEY,
     KaiScopeUnreadable,
@@ -687,7 +686,7 @@ def _needs_a_project(context: MiddlewareContext) -> bool:
 
 def _announce_lost_projects(lost_ids: list[int], scope: SessionScope) -> None:
     if (notices := PENDING_NOTICES.get()) is not None:
-        notices.append(lost_projects_notice(lost_ids, scope.project_ids))
+        notices.append(lost_projects_notice(lost_ids, scope.project_ids, read_only=scope.read_only))
 
 
 class ScopeNoticeMiddleware(fmw.Middleware):
@@ -946,7 +945,9 @@ class SessionStateMiddleware(fmw.Middleware):
                             raise
                         # The tools which choose a scope again run with no project named.
                         config, _ = await self._resolve_local_tokens(
-                            config, dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+                            config,
+                            dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None),
+                            anonymous=anonymous,
                         )
                         config = dataclasses.replace(config, project_id=None)
                 if scope is not None:
@@ -968,7 +969,11 @@ class SessionStateMiddleware(fmw.Middleware):
                         and oauth_session_id is not None
                         and server_state.session_store is not None
                         and await persist_narrowed_scope(
-                            server_state.session_store, oauth_session_id, scope, previous_project_ids=confirmed_ids
+                            server_state.session_store,
+                            oauth_session_id,
+                            scope,
+                            previous_project_ids=confirmed_ids,
+                            previous_expires_at=self._stored_scope_expiry(http_rq),
                         )
                     ):
                         _announce_lost_projects(lost_ids, scope)
@@ -1037,8 +1042,6 @@ class SessionStateMiddleware(fmw.Middleware):
                 state[KAI_STORED_SCOPE_KEY] = True
             if writes_refused:
                 state[WRITES_REFUSED_KEY] = writes_refused
-            if not is_list and narrowing:
-                state[SCOPE_NARROWED_KEY] = confirmed_ids
             if oauth_session_id := self._read_oauth_session_id(http_rq):
                 state[OAUTH_SESSION_ID_KEY] = oauth_session_id
             if listed_branch_id:
@@ -1350,6 +1353,12 @@ class SessionStateMiddleware(fmw.Middleware):
         return user.access_token
 
     @classmethod
+    def _stored_scope_expiry(cls, http_rq: Request | None) -> datetime | None:
+        """The expiry of the scoped token on the OAuth session row, as this request read it."""
+        access_token = cls._oauth_access_token(http_rq)
+        return access_token.scope_scoped_expires_at if access_token is not None else None
+
+    @classmethod
     def _read_persisted_oauth_scope(cls, http_rq: Request | None) -> 'SessionScope | None':
         """The multi-project scope persisted on the OAuth session row, if any.
 
@@ -1362,6 +1371,7 @@ class SessionStateMiddleware(fmw.Middleware):
         return SessionScope(
             project_ids=access_token.scope_project_ids,
             read_only=access_token.scope_read_only,
+            narrowed=access_token.scope_narrowed,
             scoped_token=access_token.scope_scoped_token,
             scoped_expires_at=(
                 access_token.scope_scoped_expires_at.timestamp()
@@ -1607,13 +1617,14 @@ class SessionStateMiddleware(fmw.Middleware):
                 storage_api_url, subject_token=credential
             ),
             personal_token=is_personal_access_token(credential),
+            read_only=scope.read_only,
         )
 
     @classmethod
     def _with_renewal(cls, scope: SessionScope, renewal: Renewal) -> SessionScope:
         """The scope with the renewed token, narrowed to its projects when some were lost."""
         if renewal.narrowed:
-            scope = dataclasses.replace(scope, project_ids=list(renewal.token.project_ids))
+            scope = dataclasses.replace(scope, project_ids=list(renewal.project_ids), narrowed=True)
         return cls._with_minted_token(scope, renewal.token)
 
     @classmethod

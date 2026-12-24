@@ -24,7 +24,7 @@ from keboola_mcp_server.mcp import ScopeNoticeMiddleware, ServerState, SessionSt
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.scope import SCOPE_KEY, SessionScope, resolve_scope_binding_aad, resolve_scope_key
-from keboola_mcp_server.scope_renewal import NoProjectLeftError
+from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
 from keboola_mcp_server.server import create_server
 from keboola_mcp_server.tools.project import set_project_scope
 
@@ -101,18 +101,31 @@ class _Sessions:
         self.read_only = read_only
         self.token: str | None = 'kbc_at_stale'
         self.expires_at: datetime | None = datetime.fromtimestamp(time.time() - 1, tz=timezone.utc)
+        self.narrowed = False
 
     async def narrow_scope(
-        self, _id, *, previous_project_ids, project_ids, read_only, confirmed, scoped_token, scoped_expires_at
+        self,
+        _id,
+        *,
+        previous_project_ids,
+        previous_expires_at,
+        project_ids,
+        read_only,
+        confirmed,
+        scoped_token,
+        scoped_expires_at,
     ) -> bool:
-        if (self.project_ids, self.read_only) != (previous_project_ids, read_only):
+        held = (self.project_ids, self.read_only, self.expires_at)
+        if held != (previous_project_ids, read_only, previous_expires_at):
             return False
         self.project_ids, self.token, self.expires_at = list(project_ids), scoped_token, scoped_expires_at
+        self.narrowed = True
         return True
 
     async def update_scope(self, _id, *, project_ids, read_only, confirmed, scoped_token, scoped_expires_at) -> None:
         self.project_ids, self.read_only = list(project_ids), read_only
         self.token, self.expires_at = scoped_token, scoped_expires_at
+        self.narrowed = False
 
     async def update_scoped_token(
         self, _id, *, project_ids, read_only, confirmed, scoped_token, scoped_expires_at
@@ -133,12 +146,13 @@ class _Sessions:
             scope_confirmed=True,
             scope_scoped_token=self.token,
             scope_scoped_expires_at=self.expires_at,
+            scope_narrowed=self.narrowed,
         )
 
 
 @dataclasses.dataclass
 class _Answer:
-    scope: SessionScope
+    scope: SessionScope | None
     notices: list[str]
     # The project of the client the request was built with.
     project: str | None
@@ -212,7 +226,7 @@ class _Deployed:
         finally:
             _REQUEST.reset(reset)
         notices = [block.text for block in result.content]
-        return _Answer(seen[SCOPE_KEY], notices, seen['project'], seen.get('scope_token'))
+        return _Answer(seen.get(SCOPE_KEY), notices, seen['project'], seen.get('scope_token'))
 
 
 @pytest.fixture
@@ -267,7 +281,7 @@ async def test_one_lost_project_of_three_is_dropped_and_told_once(
 
 
 @pytest.mark.asyncio
-async def test_two_calls_at_the_same_time_renew_once_and_tell_once(connection: _Connection, deployed_path) -> None:
+async def test_two_calls_at_the_same_time_tell_once(connection: _Connection, deployed_path) -> None:
     connection.members = {18, 90}
     sessions = _Sessions()
     server = _Deployed(sessions)
@@ -275,9 +289,8 @@ async def test_two_calls_at_the_same_time_renew_once_and_tell_once(connection: _
     answers = await asyncio.gather(server.call(), server.call())
 
     assert [answer.scope.project_ids for answer in answers] == [[18, 90], [18, 90]]
-    assert connection.minted == [(CONFIRMED, False), ([18, 90], False)]
-    assert connection.introspections == 1
     assert sum(len(answer.notices) for answer in answers) == 1
+    assert (sessions.project_ids, sessions.narrowed) == ([18, 90], True)
 
 
 @pytest.mark.asyncio
@@ -323,7 +336,7 @@ async def test_with_every_project_lost_only_the_scope_tools_run(
 async def test_memberships_given_back_after_all_were_lost_are_used_again(
     connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr('keboola_mcp_server.scope_renewal._RETRY_AFTER_SECONDS', 0)
+    monkeypatch.setattr('keboola_mcp_server.scope_renewal._REMEMBER_SECONDS', 0)
     connection.members = set()
     server = _Deployed(_Sessions())
     with pytest.raises(NoProjectLeftError):
@@ -358,7 +371,8 @@ async def test_only_a_tool_call_rewrites_the_kept_scope(connection: _Connection,
     called = await server.call()
     assert sessions.project_ids == [18, 83]
     assert len(called.notices) == 1
-    assert len(connection.minted) == 2
+    # The refused projects are asked for once.
+    assert connection.minted.count((CONFIRMED, False)) == 1
 
 
 @pytest.mark.parametrize(
@@ -415,7 +429,9 @@ async def test_a_resent_scope_token_is_narrowed_and_told_once(connection: _Conne
 
     assert [answer.scope.project_ids for answer in answers] == [[18, 90]] * 3
     assert [len(answer.notices) for answer in answers] == [1, 0, 0]
-    assert connection.minted == [(CONFIRMED, False), ([18, 90], False)]
+    # No token is kept for the caller, and the refused one is not asked for again.
+    assert connection.minted == [(CONFIRMED, False)] + [([18, 90], False)] * 3
+    assert len({answer.scope.scoped_token for answer in answers}) == 3
 
 
 @pytest.mark.parametrize('pinned', [False, True], ids=['live_list', 'pinned_list'])
@@ -425,7 +441,11 @@ async def test_a_conversation_goes_on_in_the_projects_left(
 ) -> None:
     connection.pinned = pinned
 
+    asked: list[str] = []
+
     async def _handle(transport, request: httpx.Request) -> httpx.Response:
+        if project := request.headers.get('X-KBC-ProjectId'):
+            asked.append(project)
         if request.url.path.endswith('/tokens/verify'):
             return httpx.Response(200, json={'owner': {'id': 18}, 'admin': {'role': 'admin'}})
         return httpx.Response(200, json=[] if request.method == 'GET' else {})
@@ -447,18 +467,23 @@ async def test_a_conversation_goes_on_in_the_projects_left(
         chosen = await client.call_tool_mcp('set_project_scope', {'project_ids': [18, 83]})
         assert not chosen.is_error, chosen.content[0].text
         connection.members = {83}
-        unnamed_write = await client.call_tool_mcp(*write)
+        asked.clear()
+        # The request which finds the loss: it runs in the project left.
         read = await client.call_tool_mcp('get_buckets', {})
+        read_of = set(asked)
+        unnamed_write = await client.call_tool_mcp(*write)
+        unnamed_again = await client.call_tool_mcp(*write)
         connection.members = set()
         nothing_left = await client.call_tool_mcp('get_buckets', {})
         connection.members = {90}
         chosen_again = await client.call_tool_mcp('set_project_scope', {})
 
-    assert unnamed_write.is_error
-    assert 'Nothing was written' in unnamed_write.content[0].text
-    assert '[18]' in unnamed_write.content[0].text
     assert not read.is_error, read.content[0].text
-    assert not any('dropped' in block.text for block in read.content)
+    assert any('[18]' in block.text for block in read.content)
+    assert read_of == {'83'}
+    for refused in (unnamed_write, unnamed_again):
+        assert refused.is_error
+        assert 'Nothing was written' in refused.content[0].text
     assert nothing_left.is_error
     assert 'every project' in nothing_left.content[0].text
     assert not chosen_again.is_error, chosen_again.content[0].text
@@ -582,3 +607,285 @@ async def test_a_personal_access_token_with_no_project_left_chooses_by_id(
 
     assert after.scope.project_ids == [90]
     assert after.project == '90'
+
+
+@pytest.mark.parametrize(
+    ('tool', 'arguments', 'members'),
+    [
+        ('update_config', {}, {83}),
+        ('merge_merge_request', {'merge_request_id': 5}, {83}),
+        ('merge_merge_request', {'merge_request_id': 5}, {18}),
+    ],
+    ids=['write_one_left', 'merge_active_lost', 'merge_active_kept'],
+)
+@pytest.mark.asyncio
+async def test_a_write_naming_no_project_waits_for_a_choice_after_a_narrowing(
+    connection: _Connection, deployed_path, tool: str, arguments: dict, members: set[int]
+) -> None:
+    connection.members = members
+    sessions = _Sessions()
+    sessions.project_ids = [18, 83]
+    server = _Deployed(sessions)
+    await server.call()
+
+    for _ in range(2):
+        with pytest.raises(ToolError, match=r'Nothing was written(.|\n)*set_project_scope'):
+            await server.call(tool, arguments=arguments, dispatch=True)
+
+    chosen = sorted(members)[:1]
+    await server.call('set_project_scope', choose=chosen)
+    after = await server.call(tool, arguments=arguments, dispatch=True)
+    assert after.project == str(chosen[0])
+
+
+@pytest.mark.asyncio
+async def test_a_narrowed_scope_takes_a_write_which_names_its_project(connection: _Connection, deployed_path) -> None:
+    connection.members = {83}
+    sessions = _Sessions()
+    sessions.project_ids = [18, 83]
+    server = _Deployed(sessions)
+    await server.call()
+
+    named = await server.call('update_config', arguments={'project_id': 83}, dispatch=True)
+
+    assert named.project == '83'
+
+
+@pytest.mark.asyncio
+async def test_the_scope_never_gains_a_project(connection: _Connection, deployed_path) -> None:
+    connection.members = {83, 90, 200}
+    server = _Deployed(_Sessions())
+
+    answer = await server.call()
+
+    assert answer.scope.project_ids == [83, 90]
+    assert connection.minted[-1] == ([83, 90], False)
+
+
+@pytest.mark.parametrize(
+    ('url', 'credential', 'project_ids', 'read_only'),
+    [
+        ('https://connection.other.keboola.com', 'kbc_at_a', CONFIRMED, False),
+        (STACK, 'kbc_at_b', CONFIRMED, False),
+        (STACK, 'kbc_at_a', [18, 90], False),
+        (STACK, 'kbc_at_a', CONFIRMED, True),
+    ],
+    ids=['other_stack', 'other_credential', 'other_projects', 'other_read_only'],
+)
+@pytest.mark.asyncio
+async def test_what_is_remembered_answers_only_the_same_request(
+    connection: _Connection, url: str, credential: str, project_ids: list[int], read_only: bool
+) -> None:
+    renewals = ScopeRenewals()
+    connection.members = {83, 90}
+
+    async def renew(key_url: str, key_credential: str, ids: list[int], key_read_only: bool) -> list[int]:
+        renewal = await renewals.renew(
+            renewals.key(key_url, key_credential, ids, key_read_only),
+            ids,
+            mint=lambda left: connection.exchange(
+                key_url, subject_token=key_credential, project_ids=left, read_only=False
+            ),
+            introspect=lambda: connection.introspect(key_url, subject_token=key_credential),
+        )
+        return renewal.project_ids
+
+    assert await renew(STACK, 'kbc_at_a', CONFIRMED, False) == [83, 90]
+    connection.members = set(CONFIRMED)
+
+    assert await renew(url, credential, project_ids, read_only) == project_ids
+
+
+@pytest.mark.asyncio
+async def test_an_outage_does_not_line_calls_up(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = []
+    most = []
+
+    async def slow(*_args, **_kwargs):
+        running.append(None)
+        most.append(len(running))
+        await asyncio.sleep(0.05)
+        running.pop()
+        raise httpx.ConnectTimeout('slow')
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', slow)
+    server = _Deployed(_Sessions())
+
+    await asyncio.gather(*(server.call() for _ in range(5)))
+
+    assert max(most) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_token_refused_after_a_narrowing_is_not_handed_out_again(
+    connection: _Connection, deployed_path
+) -> None:
+    connection.members = {83, 90}
+    server = _Deployed(None)
+
+    tokens = [(await server.call(**_resent(server, 'kbc_at_parent'))).scope.scoped_token for _ in range(3)]
+
+    assert len(set(tokens)) == 3
+
+
+@pytest.mark.parametrize('parent', ['kbc_at_parent', 'kbc_pat_parent'], ids=['session', 'personal_token'])
+@pytest.mark.asyncio
+async def test_a_new_choice_is_not_answered_from_memory(connection: _Connection, deployed_path, parent: str) -> None:
+    connection.members = {83, 90}
+    server = _Deployed(None)
+    request = _resent(server, parent)
+    assert (await server.call(**request)).scope.project_ids == [83, 90]
+
+    connection.members = set(CONFIRMED)
+    # The choice is made with another credential than the one narrowed.
+    await server.call('set_project_scope', choose=list(CONFIRMED), headers={'X-StorageApi-Token': 'kbc_at_chooser'})
+    again = await server.call(**request)
+
+    assert again.scope.project_ids == CONFIRMED
+    assert again.notices == []
+
+
+@pytest.mark.asyncio
+async def test_a_narrowing_does_not_replace_the_same_scope_chosen_meanwhile(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = _Sessions()
+    server = _Deployed(sessions)
+    connection.members = {83, 90}
+
+    async def chosen_meanwhile(url, *, subject_token):
+        listing = await connection.introspect(url, subject_token=subject_token)
+        await sessions.update_scope(
+            'session-1',
+            project_ids=CONFIRMED,
+            read_only=False,
+            confirmed=True,
+            scoped_token='kbc_at_new',
+            scoped_expires_at=datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc),
+        )
+        return listing
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', chosen_meanwhile)
+
+    answer = await server.call()
+
+    assert (sessions.project_ids, sessions.token, sessions.narrowed) == (CONFIRMED, 'kbc_at_new', False)
+    assert answer.notices == []
+
+
+@pytest.mark.asyncio
+async def test_access_given_back_during_the_renewal_is_used(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection.members = {83, 90}
+
+    async def back(url, *, subject_token):
+        connection.members = set(CONFIRMED)
+        return await connection.introspect(url, subject_token=subject_token)
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', back)
+    server = _Deployed(_Sessions())
+
+    answer = await server.call()
+
+    assert answer.scope.project_ids == CONFIRMED
+    assert answer.scope.scoped_token != 'kbc_at_stale'
+    assert answer.notices == []
+
+
+@pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
+@pytest.mark.parametrize('members', [{83}, set()], ids=['one_left', 'none_left'])
+@pytest.mark.asyncio
+async def test_the_advice_keeps_a_read_only_scope_read_only(
+    connection: _Connection, deployed_path, members: set[int], read_only: bool
+) -> None:
+    connection.members = members
+    server = _Deployed(_Sessions(read_only=read_only))
+
+    if members:
+        [text] = (await server.call()).notices
+    else:
+        with pytest.raises(NoProjectLeftError) as error:
+            await server.call()
+        text = str(error.value)
+
+    assert ('read_only=true' in text) is read_only
+
+
+@pytest.mark.asyncio
+async def test_a_scope_confirmed_during_a_renewal_stays_in_the_conversation(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _Deployed(None)
+    server.server_state = ServerState(
+        config=Config(storage_api_url=STACK), runtime_info=ServerRuntimeInfo(transport='stdio')
+    )
+    conversation = server.server_state.stdio_conversation
+    headers = {'X-StorageApi-Token': 'kbc_at_parent'}
+    # Due for renewal at once.
+    connection.lifetime = 30
+    await server.call('set_project_scope', choose=[18, 83], headers=headers)
+    connection.members = {83}
+    newer = SessionScope(project_ids=[90], confirmed=True)
+
+    async def chosen_meanwhile(url, *, subject_token):
+        conversation[SCOPE_KEY] = newer
+        return await connection.introspect(url, subject_token=subject_token)
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', chosen_meanwhile)
+
+    await server.call(headers=headers)
+
+    assert conversation[SCOPE_KEY] is newer
+
+
+@pytest.mark.asyncio
+async def test_an_anonymous_request_with_every_project_lost_reaches_the_scope_tools(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _host_login(_url) -> str:
+        return 'kbc_at_host'
+
+    async def _provisioned(config, _scope, _store):
+        return dataclasses.replace(config, storage_token='kbc_at_provisioned')
+
+    monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_access_token', _host_login)
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_http_request_or_none', lambda: _REQUEST.get(None))
+    monkeypatch.setattr('keboola_mcp_server.mcp.is_anonymous_entry', lambda _rq: True)
+    monkeypatch.setattr('keboola_mcp_server.mcp.resolve_provisioned_session', _provisioned)
+    connection.members = set()
+    server = _Deployed(None)
+    scope_token = SessionScope(
+        project_ids=[18],
+        confirmed=True,
+        scoped_token='kbc_at_stale',
+        scoped_expires_at=time.time() - 1,
+        provisioned_session_id='p',
+    ).to_token(resolve_scope_key(server.server_state.config))
+
+    answer = await server.call('set_project_scope', arguments={'scope_token': scope_token})
+
+    assert answer.project is None
+
+
+@pytest.mark.asyncio
+async def test_a_local_request_which_finds_the_loss_is_built_for_a_project_left(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _no_login(_url) -> str:
+        raise RuntimeError('No stored login.')
+
+    monkeypatch.delenv('KBC_KUBERNETES_TOKEN_PATH', raising=False)
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_access_token', _no_login)
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_http_request_or_none', lambda: _REQUEST.get(None))
+    # The first of the scope, the active one, is lost.
+    connection.members = {83, 90}
+    server = _Deployed(None)
+
+    answer = await server.call(**_resent(server, 'kbc_at_parent'))
+
+    assert answer.scope.project_ids == [83, 90]
+    assert answer.project == '83'
