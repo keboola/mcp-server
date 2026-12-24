@@ -344,10 +344,11 @@ def build_http_app(
 
     app = Starlette(
         middleware=[
-            # First: nothing may read a credential it refuses.
-            Middleware(PodIdentityRefusalMiddleware),
             Middleware(LegacySsePathMiddleware, public_url=public_url),
             Middleware(ForwardSlashMiddleware, mount_paths=tuple(mount_paths)),
+            # Before the routes: nothing may read a credential it refuses. The two above read none and turn the
+            # legacy `/sse` path into the MCP one.
+            Middleware(PodIdentityRefusalMiddleware, config=custom_routes.server_state.config),
         ],
         lifespan=lifespan,
         exception_handlers=_exception_handlers,
