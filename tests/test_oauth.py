@@ -822,7 +822,6 @@ class TestSimpleOAuthProvider:
             scope='scope',
             jwt_secret=JWT_KEY,
             session_store=FakeSessionStore(),
-            record_refresh_expiry=True,
             dynamic_client_approval=True,  # off by default; these tests exercise the approval flow
         )
 
@@ -3181,19 +3180,6 @@ class TestSimpleOAuthProvider:
         stored = await oauth_provider._session_store.get_by_access_token(access_token)
         assert stored is not None
         assert stored.kbc_refresh_expires_at == expected
-
-    @pytest.mark.asyncio
-    async def test_with_the_notice_off_the_sessions_list_is_not_read(
-        self, oauth_provider: SimpleOAuthProvider, monkeypatch: pytest.MonkeyPatch
-    ):
-        from keboola_mcp_server import oauth as oauth_module
-
-        monkeypatch.setattr(oauth_provider, '_records_refresh_expiry', False)
-        lookup = mock.AsyncMock()
-        monkeypatch.setattr(oauth_module, 'fetch_refresh_expiry', lookup)
-
-        assert await oauth_provider._record_refresh_expiry('session', 'kbc_at_new') is None
-        lookup.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_load_access_token_without_a_refresh_does_not_look_up_the_refresh_expiry(

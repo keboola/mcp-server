@@ -36,11 +36,3 @@ async def test_upsert_overwrites_existing_row(kai_store) -> None:
 
     assert scope.project_ids == [18, 83]
     assert scope.read_only is True
-
-
-async def test_drop_removes_the_row(kai_store) -> None:
-    await kai_store.upsert('conv-1', 42, project_ids=[18], read_only=False, confirmed=True)
-
-    await kai_store.drop('conv-1', 42)
-
-    assert await kai_store.get('conv-1', 42) is None

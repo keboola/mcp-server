@@ -40,7 +40,6 @@ from keboola_mcp_server.resources.prompts import get_project_system_prompt
 from keboola_mcp_server.scope import (
     KAI_STORED_SCOPE_KEY,
     OAUTH_SESSION_ID_KEY,
-    SCOPE_ENFORCED_KEY,
     SCOPE_KEY,
     ProjectIdArg,
     SessionScope,
@@ -623,7 +622,6 @@ async def get_accessible_projects(
             bool(ctx.session.state.get(OAUTH_SESSION_ID_KEY))
             or bool(ctx.session.state.get(KAI_STORED_SCOPE_KEY))
             or conversation_state(ctx) is not None
-            or (not ctx.session.state.get(SCOPE_ENFORCED_KEY) and server_state.runtime_info.session_state_persists)
         )
         instruction = (
             f'Session is currently scoped to {len(scoped_ids)} project(s). Call "set_project_scope" to '
@@ -677,7 +675,9 @@ async def set_project_scope(
     On most transports the server does not remember this scope between calls: pass the returned
     `scope_token` as the `scope_token` argument on every subsequent tool call in this conversation
     to keep it in effect. Not needed for a local server or an OAuth-authenticated session, both of
-    which persist the confirmed scope server-side instead -- `scope_token` is null there.
+    which persist the confirmed scope server-side instead -- `scope_token` is null there. A local
+    server keeps it for the connection only: a new connection or a restarted server needs a new
+    confirmation.
     """
     client = KeboolaClient.from_state(ctx.session.state)
     parent_token = await _parent_subject_token(client)
@@ -703,15 +703,13 @@ async def set_project_scope(
         minted = await exchange_scoped_token(
             client.storage_api_url, subject_token=parent_token, project_ids=ids, read_only=read_only
         )
-        # With the scope enforced, a writable token is not kept for a read-only scope and what was asked for
-        # holds either way; otherwise the scope is what Connection answered.
-        enforced = ctx.session.state.get(SCOPE_ENFORCED_KEY) is True
-        usable = not enforced or minted.read_only or not read_only
+        # A writable token is not kept for a read-only scope; what was asked for holds either way.
+        usable = minted.read_only or not read_only
         if not usable:
             unenforced_reason = 'Connection answered with a writable token, which is not used'
         scope = SessionScope(
             project_ids=ids,
-            read_only=(enforced and read_only) or minted.read_only,
+            read_only=read_only or minted.read_only,
             scoped_token=minted.access_token if usable else None,
             scoped_expires_at=minted.expires_at if usable else None,
             confirmed=True,
@@ -741,8 +739,6 @@ async def set_project_scope(
     multi = len(ids) > 1
     server_state = ServerState.from_context(ctx)
     stored = await _persist_oauth_scope(ctx, scope) or await _persist_kai_scope(ctx, scope, client, parent_token)
-    if not ctx.session.state.get(SCOPE_ENFORCED_KEY):
-        stored = stored or server_state.runtime_info.session_state_persists
     persisted = stored or conversation_state(ctx) is not None
     scope_token = (
         None

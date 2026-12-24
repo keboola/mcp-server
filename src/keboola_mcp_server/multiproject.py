@@ -22,13 +22,13 @@ from keboola_mcp_server.mcp import (
     ServerState,
     is_read_only_tool,
     is_strict_workspace_scope,
-    read_only_exempt_tools,
     refuse_write_tool,
 )
 from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope
 from keboola_mcp_server.tools.constants import (
     BOOTSTRAP_TOOLS,
     MERGE_REQUEST_SESSION_BOUND_TOOLS,
+    SCOPE_RECOVERY_TOOLS,
 )
 from keboola_mcp_server.workspace import WorkspaceManager
 
@@ -89,7 +89,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         name = context.message.name
 
         # A bootstrap tool that writes passes through below, so it is checked here.
-        if name in BOOTSTRAP_TOOLS - read_only_exempt_tools(state):
+        if name in BOOTSTRAP_TOOLS - SCOPE_RECOVERY_TOOLS:
             refuse_write_tool(state, await ctx.fastmcp.get_tool(name))
 
         # A strict workspace scope keeps every call on the pinned workspace: swapping in another project's

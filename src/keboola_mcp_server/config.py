@@ -123,15 +123,8 @@ class Config:
     and `/token`, 401 at `/mcp`). Deployment-level only."""
     oauth_session_expiry_warning_days: str | None = None
     """How many days (a non-negative integer) before the Keboola session behind an OAuth connector reaches its fixed
-    lifetime ceiling tool results start to carry a "reconnect the connector" notice. Unset means 0, which turns the
-    notice and the lookup of that date off. Deployment-level only."""
-    keboola_mcp_assertion_enabled: str | None = None
-    """`KEBOOLA_MCP_ASSERTION_ENABLED`. `true` makes the HTTP server refuse Kubernetes workload tokens. Off when
-    unset or not understood. Read once at start. Deployment-level only."""
-    scope_enforcement: str | None = None
-    """`true` makes the server enforce a confirmed project scope it keeps: a conversation whose scope cannot be read
-    runs no tool, a requested read-only holds whatever Connection answers, and `create_project` counts as a write.
-    Off when unset or not understood. Read once at start. Deployment-level only."""
+    lifetime ceiling tool results start to carry a "reconnect the connector" notice. Unset means 7; 0 turns the notice
+    off. Deployment-level only."""
     stack_key: str | None = None
     """This stack's key in the global MCP router's stack table (e.g. `kbc-eu-central-1`, ChatGPT plugin). With `router_url` it
     turns on the flows the router sends here: their codes and tokens carry this key as a prefix, so the router knows
@@ -455,13 +448,7 @@ class ServerRuntimeInfo:
     stateless session mode (a fresh session per request -- required for scaled/deployed servers
     where any replica may handle any request) or `--no-stateless-http` (session pinned by
     Mcp-Session-Id, for a single local server). Ignored for stdio, which is inherently
-    single-session -- see `session_state_persists`."""
-
-    @property
-    def session_state_persists(self) -> bool:
-        """True for stdio and for streamable-http with `--no-stateless-http`, where one server process or one
-        `Mcp-Session-Id` serves a whole conversation."""
-        return self.transport == 'stdio' or not self.stateless_http
+    single-session."""
 
 
 def build_tracing_headers(runtime_info: ServerRuntimeInfo) -> dict[str, Any]:
