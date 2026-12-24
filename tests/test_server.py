@@ -1031,11 +1031,11 @@ def test_nothing_set_leaves_the_session_expiry_notice_off() -> None:
         ('treu', False, True),
     ],
 )
-def test_scope_enforcement(value: str | None, expected: bool, logged: bool, caplog) -> None:
-    from keboola_mcp_server.server import _scope_enforcement
+def test_switch(value: str | None, expected: bool, logged: bool, caplog) -> None:
+    from keboola_mcp_server.server import _switch
 
-    assert _scope_enforcement(value) is expected
-    assert ('KBC_SCOPE_ENFORCEMENT' in caplog.text) is logged
+    assert _switch('MY_SWITCH', value) is expected
+    assert ('MY_SWITCH' in caplog.text) is logged
 
 
 def test_create_server_registers_the_session_expiry_notice() -> None:

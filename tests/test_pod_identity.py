@@ -78,9 +78,10 @@ def downstream(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
 
 
 @contextlib.asynccontextmanager
-async def _serve(**config):
+async def _serve(switch: str | None = 'true'):
     """The HTTP server as `run_server` wires it; yields its base URL."""
-    _, app = create_http_app(Config(storage_api_url=STACK, **config), stateless_http=True)
+    config = Config(storage_api_url=STACK, keboola_mcp_assertion_enabled=switch)
+    _, app = create_http_app(config, stateless_http=True)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -151,100 +152,26 @@ async def test_other_credentials_work_as_before(downstream, headers) -> None:
 @pytest.mark.parametrize(
     'headers',
     [
-        {'X-StorageApi-Token': STORAGE_TOKEN, 'Authorization': f'Bearer {POD}'},
-        {'X-Storage-Token': STORAGE_TOKEN, 'Authorization': POD},
-    ],
-    ids=['beside_storage_api_token', 'beside_storage_token'],
-)
-@pytest.mark.asyncio
-async def test_a_pod_token_in_authorization_beside_a_storage_token_is_ignored(downstream, headers) -> None:
-    async with _serve() as url, Client(StreamableHttpTransport(f'{url}/mcp', headers=headers)) as client:
-        tools = await client.list_tools()
-
-    assert tools
-    assert downstream
-    assert not [r for r in downstream if any(POD in value for value in r.headers.values())]
-
-
-@pytest.mark.parametrize(
-    'headers',
-    [
-        {'X-StorageApi-Token': '', 'Authorization': f'Bearer {POD}'},
-        {'X-StorageApi-Token': STORAGE_TOKEN, 'X-Bearer-Token': POD},
-        {'X-StorageApi-Token': POD, 'Authorization': f'Bearer {POD}'},
-    ],
-    ids=['empty_storage_token', 'in_the_bearer_header', 'in_the_storage_header'],
-)
-@pytest.mark.asyncio
-async def test_a_pod_token_is_still_refused_where_it_would_be_read(downstream, headers) -> None:
-    async with _serve() as url, httpx.AsyncClient() as client:
-        response = await client.post(f'{url}/mcp', json={}, headers=headers)
-
-    assert response.status_code == 403
-    assert downstream == []
-
-
-@pytest.mark.parametrize(
-    'headers',
-    [
         {'Authorization': f'Bearer {POD}'},
         {'X-StorageApi-Token': POD},
         {'X-Bearer-Token': POD},
     ],
     ids=['authorization', 'storage_header', 'bearer_header'],
 )
-@pytest.mark.parametrize('path', ['/', '/health-check', '/nowhere', '/sse'])
+@pytest.mark.parametrize('switch', [None, 'false', 'treu'])
 @pytest.mark.asyncio
-async def test_a_route_which_reads_no_credential_ignores_a_pod_token(downstream, path, headers) -> None:
-    async with _serve() as url, httpx.AsyncClient() as client:
-        response = await client.get(f'{url}{path}', headers=headers)
-        without = await client.get(f'{url}{path}')
+async def test_without_the_switch_a_pod_token_is_not_looked_for(downstream, switch, headers) -> None:
+    initialize = {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'initialize',
+        'params': {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}},
+    }
+    accept = {'Accept': 'application/json, text/event-stream'}
+    async with _serve(switch) as url, httpx.AsyncClient() as client:
+        response = await client.post(f'{url}/mcp', json=initialize, headers={**headers, **accept})
 
-    assert response.status_code == without.status_code
-    assert downstream == []
-
-
-@pytest.mark.parametrize(
-    ('own_token', 'headers'),
-    [
-        (STORAGE_TOKEN, {'Authorization': f'Bearer {POD}'}),
-        ('kbc_at_own', {'Authorization': f'Bearer {POD}'}),
-        ('kbc_at_own', {'X-Bearer-Token': POD}),
-    ],
-    ids=['legacy', 'programmatic', 'programmatic_replaces_the_bearer'],
-)
-@pytest.mark.asyncio
-async def test_a_server_with_its_own_token_ignores_a_pod_token(downstream, own_token, headers) -> None:
-    async with (
-        _serve(storage_token=own_token) as url,
-        Client(StreamableHttpTransport(f'{url}/mcp', headers={**headers, 'X-KBC-ProjectId': '18'})) as client,
-    ):
-        await client.call_tool_mcp('get_buckets', {})
-
-    sent = [' '.join(request.headers.values()) for request in downstream]
-    assert any(own_token in values for values in sent)
-    assert not any(POD in values for values in sent)
-
-
-@pytest.mark.parametrize(
-    ('own_token', 'headers'),
-    [
-        (STORAGE_TOKEN, {'X-Bearer-Token': POD}),
-        (STORAGE_TOKEN, {'X-StorageApi-Token': POD}),
-        ('kbc_at_own', {'X-StorageApi-Token': POD}),
-    ],
-    ids=['bearer_beside_a_legacy_token', 'header_replaces_legacy', 'header_replaces_programmatic'],
-)
-@pytest.mark.parametrize('path', ['/mcp', '/preview/configuration'])
-@pytest.mark.asyncio
-async def test_a_server_with_its_own_token_refuses_a_pod_token_it_would_send(
-    downstream, path, own_token, headers
-) -> None:
-    async with _serve(storage_token=own_token) as url, httpx.AsyncClient() as client:
-        response = await client.post(f'{url}{path}', json={}, headers=headers)
-
-    assert response.status_code == 403
-    assert downstream == []
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize(

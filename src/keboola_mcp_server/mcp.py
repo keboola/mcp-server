@@ -342,6 +342,8 @@ class ServerState:
     kai_scope_store: KaiScopeStore | None = None
     scope_enforcement: bool = False
     """Whether a kept scope is enforced, see `Config.scope_enforcement`."""
+    assertion_enabled: bool = False
+    """See `Config.keboola_mcp_assertion_enabled`."""
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
