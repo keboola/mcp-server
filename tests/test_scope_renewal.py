@@ -142,6 +142,8 @@ class _Answer:
     notices: list[str]
     # The project of the client the request was built with.
     project: str | None
+    # What `set_project_scope` handed to a caller who keeps the scope itself.
+    scope_token: str | None = None
 
 
 # The HTTP request of the current call. A context variable, as calls run at the same time.
@@ -192,7 +194,7 @@ class _Deployed:
             if tool_error:
                 raise ToolError(tool_error)
             if choose is not None:
-                await set_project_scope(ctx, project_ids=choose)
+                seen['scope_token'] = (await set_project_scope(ctx, project_ids=choose)).scope_token
             return ToolResult(content=[])
 
         async def _dispatched(inner) -> ToolResult:
@@ -209,7 +211,8 @@ class _Deployed:
                 result = await _session(context)
         finally:
             _REQUEST.reset(reset)
-        return _Answer(seen[SCOPE_KEY], [block.text for block in result.content], seen['project'])
+        notices = [block.text for block in result.content]
+        return _Answer(seen[SCOPE_KEY], notices, seen['project'], seen.get('scope_token'))
 
 
 @pytest.fixture
@@ -556,5 +559,26 @@ async def test_the_notice_survives_a_failure_to_build_the_client(
     connection.members = {18, 83}
     server = _Deployed(_Sessions())
 
-    with pytest.raises(ToolError, match=r'no client(.|\n)*\[90\]'):
+    with pytest.raises(ToolError, match=r'The request failed(.|\n)*\[90\]') as failure:
         await server.call()
+
+    # The message of an unexpected error is not the caller's to read.
+    assert 'no client' not in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_a_personal_access_token_with_no_project_left_chooses_by_id(
+    connection: _Connection, deployed_path
+) -> None:
+    connection.members = set()
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_pat_parent')
+    with pytest.raises(NoProjectLeftError, match='ids of other projects'):
+        await server.call(**request)
+
+    connection.members = {90}
+    chosen = await server.call('set_project_scope', choose=[90], **request)
+    after = await server.call(headers=request['headers'], arguments={'scope_token': chosen.scope_token})
+
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'
