@@ -5207,9 +5207,7 @@ called again any time to re-scope.
 On most transports the server does not remember this scope between calls: pass the returned
 `scope_token` as the `scope_token` argument on every subsequent tool call in this conversation
 to keep it in effect. Not needed for a local server or an OAuth-authenticated session, both of
-which persist the confirmed scope server-side instead -- `scope_token` is null there. A local
-server keeps it for the connection only: a new connection or a restarted server needs a new
-confirmation.
+which persist the confirmed scope server-side instead -- `scope_token` is null there.
 
 
 **Input JSON Schema**:

@@ -44,10 +44,10 @@ def connection_fake(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _serve(transport: str, storage_token: str | None = 'kbc_at_x'):
+async def _serve(transport: str, storage_token: str | None = 'kbc_at_x', enforcement: str | None = 'true'):
     """Yields what a `Client` connects to."""
     info = ServerRuntimeInfo(transport=transport, stateless_http=False)
-    config = Config(storage_api_url=STACK, storage_token=storage_token, project_id='18')
+    config = Config(storage_api_url=STACK, storage_token=storage_token, project_id='18', scope_enforcement=enforcement)
     server = create_server(config, runtime_info=info)
     if transport == 'stdio':
         yield server
@@ -90,6 +90,20 @@ async def test_a_confirmed_read_only_scope_refuses_the_next_write(transport: str
     assert confirmed['scope_token'] is None
     assert write.is_error, write.content[0].text
     assert 'scoped read-only' in write.content[0].text
+
+
+@pytest.mark.parametrize('transport', ['stdio', 'streamable-http'])
+@pytest.mark.asyncio
+async def test_with_nothing_set_a_confirmed_scope_holds_nothing_back(transport: str) -> None:
+    """As on main: the answer says the server keeps the scope, and the next write runs."""
+    async with _serve(transport, enforcement=None) as target, Client(target, mode='legacy') as client:
+        confirmed = await _confirm_read_only(client)
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        write = await client.call_tool_mcp(*WRITE)
+
+    assert confirmed['scope_token'] is None
+    assert 'scope_token' not in tools[WRITE[0]].input_schema['properties']
+    assert 'scoped read-only' not in write.content[0].text
 
 
 @pytest.mark.asyncio
@@ -393,7 +407,10 @@ async def test_a_failed_renewal_refuses_the_call_and_the_next_one_tries_again(mo
 @pytest.mark.parametrize('fingerprint', ['of-a-credential', None])
 def test_without_a_credential_the_conversation_keeps_no_token_and_no_handle(fingerprint: str | None) -> None:
     server_state = ServerState(
-        config=Config(), runtime_info=ServerRuntimeInfo(transport='stdio'), stdio_conversation={}
+        config=Config(),
+        runtime_info=ServerRuntimeInfo(transport='stdio'),
+        stdio_conversation={},
+        scope_enforcement=True,
     )
     ctx = MagicMock()
     ctx.session.state = {SCOPE_CREDENTIAL_KEY: fingerprint}

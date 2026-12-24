@@ -60,6 +60,7 @@ from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
 from keboola_mcp_server.scope import (
     PAT_WRITES_REFUSAL,
+    SCOPE_ENFORCED_KEY,
     SCOPE_KEY,
     SCOPE_TOKEN_ARG,
     WRITES_REFUSED_KEY,
@@ -452,7 +453,7 @@ class TestToolsFilteringMiddleware:
         tool.name = tool_name
         tool.annotations = MagicMock(read_only_hint=True) if tool_read_only else None
         ctx = MagicMock()
-        ctx.session = SimpleNamespace(state={SCOPE_KEY: scope})
+        ctx.session = SimpleNamespace(state={SCOPE_KEY: scope, SCOPE_ENFORCED_KEY: True})
         ctx.fastmcp.get_tool = AsyncMock(return_value=tool)
         context = SimpleNamespace(message=SimpleNamespace(name=tool_name), fastmcp_context=ctx)
         middleware = ToolsFilteringMiddleware()
@@ -484,15 +485,19 @@ class TestToolsFilteringMiddleware:
         ],
         ids=['read_only', 'writes_refused', 'writable', 'unconfirmed', 'bootstrap'],
     )
-    async def test_create_project_is_refused_by_each_layer(self, layer, state: dict, refusal: str | None) -> None:
+    @pytest.mark.parametrize('enforced', [True, False], ids=['enforced', 'nothing_set'])
+    async def test_create_project_is_refused_by_each_layer(
+        self, layer, state: dict, refusal: str | None, enforced: bool
+    ) -> None:
         tool = MagicMock()
         tool.name = 'create_project'
         tool.annotations = None
         ctx = MagicMock()
-        ctx.session = SimpleNamespace(state=dict(state))
+        ctx.session = SimpleNamespace(state={**state, SCOPE_ENFORCED_KEY: enforced})
         ctx.fastmcp.get_tool = AsyncMock(return_value=tool)
         context = SimpleNamespace(message=SimpleNamespace(name='create_project', arguments={}), fastmcp_context=ctx)
         call_next = AsyncMock()
+        refusal = refusal if enforced else None
 
         if refusal:
             with pytest.raises(ToolError, match=refusal):
@@ -1855,6 +1860,7 @@ class TestUnreadableKaiScope:
                 project_id='18',
                 conversation_id='conv-1',
                 postgres_dsn='postgresql://unused',
+                scope_enforcement='true',
             ),
             runtime_info=ServerRuntimeInfo(transport='stdio'),
         )
@@ -1895,6 +1901,7 @@ class TestKaiConversationScope:
             ('kbc_at_kai', 401, True, None, False, 'session has expired', False),
         ],
     )
+    @pytest.mark.parametrize('enforcement', ['true', None], ids=['enforced', 'nothing_set'])
     async def test_tool_calls(
         self,
         monkeypatch,
@@ -1906,6 +1913,7 @@ class TestKaiConversationScope:
         sent_token: bool,
         write_refusal: str | None,
         read_runs: bool,
+        enforcement: str | None,
     ) -> None:
         from fastmcp import Client
 
@@ -1953,6 +1961,7 @@ class TestKaiConversationScope:
             project_id='18',
             conversation_id='conv-1',
             postgres_dsn='postgresql://unused',
+            scope_enforcement=enforcement,
         )
         server = create_server(config, runtime_info=ServerRuntimeInfo(transport='stdio'))
         extra = {}
@@ -1968,6 +1977,10 @@ class TestKaiConversationScope:
             read = await mcp_client.call_tool_mcp('get_buckets', dict(extra))
             created = await mcp_client.call_tool_mcp('create_project', dict(extra))
 
+        # With nothing set, a stored scope holds nothing back: each of these calls runs.
+        if enforcement is None:
+            write_refusal, read_runs = None, True
+
         # `create_project` is a write: refused wherever the other write is.
         assert provision.await_count == (1 if write_refusal is None else 0), created.content[0].text
         if write_refusal:
@@ -1978,7 +1991,7 @@ class TestKaiConversationScope:
             assert write.isError
             assert write_refusal in write.content[0].text
         assert (not read.isError) is read_runs, read.content[0].text
-        if stored_read_only not in (None, 'broken'):
+        if enforcement and stored_read_only not in (None, 'broken'):
             store.get.assert_awaited_with('conv-1', 42)
 
 
@@ -2018,7 +2031,8 @@ class TestReadPersistedKaiScope:
         store.get.assert_awaited_once_with('conv-1', 42)
 
     @pytest.mark.asyncio
-    async def test_database_outage_is_unreadable(self) -> None:
+    @pytest.mark.parametrize('enforced', [True, False], ids=['enforced', 'nothing_set'])
+    async def test_database_outage_is_unreadable(self, enforced: bool) -> None:
         # A Postgres outage must not read as "no scope": the conversation may hold a read-only one.
         from keboola_mcp_server.session_store import DatabaseUnavailableError
 
@@ -2027,17 +2041,19 @@ class TestReadPersistedKaiScope:
         store = AsyncMock()
         store.get.side_effect = DatabaseUnavailableError('Postgres is unavailable (OSError).')
 
-        with (
-            patch(
-                'keboola_mcp_server.mcp.introspect_token',
-                AsyncMock(return_value=self._introspection([18, 83])),
-            ),
-            pytest.raises(KaiScopeUnreadable),
+        with patch(
+            'keboola_mcp_server.mcp.introspect_token',
+            AsyncMock(return_value=self._introspection([18, 83])),
         ):
-            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
+            if enforced:
+                with pytest.raises(KaiScopeUnreadable):
+                    await SessionStateMiddleware._read_persisted_kai_scope(config, store, enforced=True)
+            else:
+                assert await SessionStateMiddleware._read_persisted_kai_scope(config, store) is None
 
     @pytest.mark.asyncio
-    async def test_keeps_scope_when_a_project_is_no_longer_reachable(self) -> None:
+    @pytest.mark.parametrize('enforced', [True, False], ids=['enforced', 'nothing_set'])
+    async def test_keeps_scope_when_a_project_is_no_longer_reachable(self, enforced: bool) -> None:
         from keboola_mcp_server.session_store.kai_scope import KaiScope
 
         config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_x')
@@ -2046,8 +2062,14 @@ class TestReadPersistedKaiScope:
         store.get.return_value = KaiScope(project_ids=[18, 83], read_only=False, confirmed=True)
 
         introspection = AsyncMock(return_value=self._introspection([18]))  # 83 dropped out
-        with patch('keboola_mcp_server.mcp.introspect_token', introspection), pytest.raises(KaiScopeUnreadable):
-            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
+        with patch('keboola_mcp_server.mcp.introspect_token', introspection):
+            if enforced:
+                with pytest.raises(KaiScopeUnreadable):
+                    await SessionStateMiddleware._read_persisted_kai_scope(config, store, enforced=True)
+                store.drop.assert_not_awaited()
+            else:
+                assert await SessionStateMiddleware._read_persisted_kai_scope(config, store) is None
+                store.drop.assert_awaited_once_with('conv-1', 42)
 
     @pytest.mark.asyncio
     async def test_added_projects_do_not_invalidate_the_stored_scope(self) -> None:
@@ -2098,19 +2120,21 @@ class TestReadPersistedKaiScope:
         store.get.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_introspection_failure_is_unreadable(self) -> None:
+    @pytest.mark.parametrize('enforced', [True, False], ids=['enforced', 'nothing_set'])
+    async def test_introspection_failure_is_unreadable(self, enforced: bool) -> None:
         config = Config(storage_api_url='https://connection.test.keboola.com', storage_token='kbc_at_x')
         config = dataclasses.replace(config, conversation_id='conv-1')
         store = AsyncMock()
 
-        with (
-            patch(
-                'keboola_mcp_server.mcp.introspect_token',
-                AsyncMock(side_effect=RuntimeError('network down')),
-            ),
-            pytest.raises(KaiScopeUnreadable),
+        with patch(
+            'keboola_mcp_server.mcp.introspect_token',
+            AsyncMock(side_effect=RuntimeError('network down')),
         ):
-            await SessionStateMiddleware._read_persisted_kai_scope(config, store)
+            if enforced:
+                with pytest.raises(KaiScopeUnreadable):
+                    await SessionStateMiddleware._read_persisted_kai_scope(config, store, enforced=True)
+            else:
+                assert await SessionStateMiddleware._read_persisted_kai_scope(config, store) is None
 
         store.get.assert_not_awaited()
 
@@ -2461,8 +2485,11 @@ class TestResolveLocalTokens:
         assert out_scope.scoped_token == 'kbc_at_stale'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('enforced', [True, False], ids=['enforced', 'nothing_set'])
     @pytest.mark.parametrize('deployed', [True, False])
-    async def test_writable_remint_is_not_kept_for_a_read_only_scope(self, monkeypatch, deployed: bool) -> None:
+    async def test_writable_remint_is_not_kept_for_a_read_only_scope(
+        self, monkeypatch, deployed: bool, enforced: bool
+    ) -> None:
         if deployed:
             monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', '/var/run/secrets/token')
         else:
@@ -2481,11 +2508,13 @@ class TestResolveLocalTokens:
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
             patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)),
         ):
-            out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
+            out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope, enforced=enforced)
 
-        assert out_scope.scoped_token is None
+        assert out_scope.scoped_token == (None if enforced else 'kbc_at_writable')
         assert out_scope.read_only is True
-        assert out_config.storage_token == 'kbc_at_parent'
+        # The deployed server leaves the request's own token in the configuration either way.
+        expected = 'kbc_at_parent' if enforced or deployed else 'kbc_at_writable'
+        assert out_config.storage_token == expected
 
     @pytest.mark.asyncio
     async def test_legacy_token_is_noop(self, monkeypatch) -> None:
@@ -2863,7 +2892,9 @@ class TestScopeToken:
         if deployed:
             (tmp_path / 'token').write_text('sa-jwt')
             monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', str(tmp_path / 'token'))
-        server_state = ServerState(config=Config(), runtime_info=ServerRuntimeInfo(transport=transport))
+        server_state = ServerState(
+            config=Config(), runtime_info=ServerRuntimeInfo(transport=transport), scope_enforcement=True
+        )
         connection = SimpleNamespace(session_id=session_id, state={})
         ctx = MagicMock(spec=Context)
         ctx.session = SimpleNamespace(_connection=connection)

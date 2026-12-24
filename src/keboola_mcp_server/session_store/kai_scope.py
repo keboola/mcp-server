@@ -35,6 +35,8 @@ class KaiScopeStore(Protocol):
         self, conversation_id: str, user_id: int, *, project_ids: list[int], read_only: bool, confirmed: bool
     ) -> None: ...
 
+    async def drop(self, conversation_id: str, user_id: int) -> None: ...
+
 
 class PostgresKaiScopeStore:
     """Schema migrations are NOT applied here -- see `PostgresSessionStore`'s docstring for why
@@ -87,3 +89,8 @@ class PostgresKaiScopeStore:
             read_only,
             confirmed,
         )
+
+    @guard_db_errors
+    async def drop(self, conversation_id: str, user_id: int) -> None:
+        pool = await self._get_pool()
+        await pool.execute('DELETE FROM kai_sessions WHERE session_key = $1', _hash_key(conversation_id, user_id))
