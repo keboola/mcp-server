@@ -44,6 +44,7 @@ from keboola_mcp_server.anonymous_entry import (
     strip_credentials,
 )
 from keboola_mcp_server.auth_login import (
+    LoginExpiredError,
     ScopedToken,
     exchange_scoped_token,
     forget_rejected_access_token,
@@ -1325,13 +1326,15 @@ class SessionStateMiddleware(fmw.Middleware):
         )
 
     @classmethod
-    async def use_stored_login(cls, config: Config, http_rq: Request | None, *, refresh: bool = True) -> Config:
+    async def use_stored_login(
+        cls, config: Config, http_rq: Request | None, *, refresh: bool = True, raise_expired: bool = False
+    ) -> Config:
         """`_maybe_use_stored_session`, but not for an HTTP request which presents a credential of any kind: the
         stored login is the host's, and one request never carries both.
         """
         if http_rq is not None and carries_a_credential(http_rq.headers):
             return config
-        return await cls._maybe_use_stored_session(config, refresh=refresh)
+        return await cls._maybe_use_stored_session(config, refresh=refresh, raise_expired=raise_expired)
 
     @staticmethod
     def _is_stored_login_token(config: Config) -> bool:
@@ -1342,14 +1345,17 @@ class SessionStateMiddleware(fmw.Middleware):
         return tokens is not None and tokens.access_token == strip_bearer(config.storage_token)
 
     @classmethod
-    async def _maybe_use_stored_session(cls, config: Config, *, refresh: bool = True) -> Config:
+    async def _maybe_use_stored_session(
+        cls, config: Config, *, refresh: bool = True, raise_expired: bool = False
+    ) -> Config:
         """Populate the token from the stored PKCE session for a local, tokenless request.
 
         Only when: no token is set, a stack URL is known, and this is not the deployed server. With
         ``refresh=True`` reads (and refreshes + persists) the session leased by
         ``keboola-mcp-server login``. With ``refresh=False`` (capability-discovery /list requests)
         reads the stored token WITHOUT any network refresh, so listing never blocks on Connection.
-        If there is no stored session, leaves the config unchanged.
+        If there is no stored session, leaves the config unchanged. So does a session Connection refuses to
+        refresh, unless ``raise_expired`` asks for its ``LoginExpiredError``.
         """
         if config.storage_token or not config.storage_api_url:
             return config
@@ -1358,7 +1364,9 @@ class SessionStateMiddleware(fmw.Middleware):
         if refresh:
             try:
                 access_token = await get_access_token(config.storage_api_url)
-            except RuntimeError:
+            except RuntimeError as e:
+                if raise_expired and isinstance(e, LoginExpiredError):
+                    raise
                 return config
         else:
             tokens = load_tokens(config.storage_api_url)

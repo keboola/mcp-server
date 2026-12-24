@@ -10,6 +10,7 @@ from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, field_validato
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from keboola_mcp_server.auth_login import LoginExpiredError
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, get_authorization_config
 from keboola_mcp_server.clients import KeboolaClient
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
@@ -313,7 +314,13 @@ async def preview_config_diff(rq: Request) -> Response:
     except WorkspaceScopeError as e:
         return JSONResponse(status_code=403, content={'message': str(e)})
     try:
-        config = await SessionStateMiddleware.use_stored_login(config, rq)
+        config = await SessionStateMiddleware.use_stored_login(config, rq, raise_expired=True)
+    except LoginExpiredError:
+        LOG.warning('[preview_config_diff] The stored login has expired.', exc_info=True)
+        return JSONResponse(
+            status_code=503,
+            content={'message': 'The stored Keboola login has expired. Run "keboola-mcp-server login" again.'},
+        )
     except httpx.HTTPError:
         LOG.warning('[preview_config_diff] Could not refresh the stored login.', exc_info=True)
         return JSONResponse(

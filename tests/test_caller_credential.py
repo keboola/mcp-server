@@ -10,6 +10,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
+from keboola_mcp_server import auth_login
 from keboola_mcp_server.auth_login import Introspection, ProjectAccess, ScopedToken, TokenSet
 from keboola_mcp_server.cli import create_http_app
 from keboola_mcp_server.config import Config
@@ -26,6 +27,8 @@ class _Connection:
     def __init__(self) -> None:
         self.sent: list[str] = []
         self.subjects: list[str] = []
+        self.refresh_attempts = 0
+        self.refresh_failure: int | None = None
 
     def carried(self, token: str) -> bool:
         return any(token in headers for headers in self.sent)
@@ -39,6 +42,11 @@ def connection(monkeypatch: pytest.MonkeyPatch) -> _Connection:
     async def _handle(transport, request: httpx.Request) -> httpx.Response:
         if request.url.host == '127.0.0.1':
             return await real(transport, request)
+        if request.url.path.endswith('/refresh'):
+            calls.refresh_attempts += 1
+            if calls.refresh_failure is None:
+                raise httpx.ConnectError('internal detail')
+            return httpx.Response(calls.refresh_failure, json={'error': 'internal detail'})
         headers = ('Authorization', 'X-StorageApi-Token', 'X-Subject-Token')
         calls.sent.append(' '.join(request.headers.get(name, '') for name in headers))
         if request.url.path.endswith('/tokens/verify'):
@@ -184,10 +192,17 @@ async def test_the_scope_tools_never_read_the_login_for_a_caller_with_a_credenti
     headers = dict([*own_token, ('X-Bearer-Token', CALLER), ('X-KBC-ProjectId', '18')])
     async with _serve(**server_config) as url, Client(StreamableHttpTransport(f'{url}/mcp', headers=headers)) as client:
         connection.sent.clear()
-        await client.call_tool_mcp(tool, arguments)
+        connection.subjects.clear()
+        result = await client.call_tool_mcp(tool, arguments)
 
     assert not connection.carried(HOST)
-    assert HOST not in connection.subjects
+    # A bearer token alone is a usable credential only beside a configured Legacy Storage token.
+    if own_token or server_config:
+        assert not result.is_error, result.content[0].text
+        assert set(connection.subjects) == {CALLER}
+    else:
+        assert result.is_error
+        assert connection.subjects == []
 
 
 @pytest.mark.parametrize(
@@ -284,18 +299,32 @@ async def test_a_caller_whose_credential_the_server_cannot_use_creates_no_projec
     assert connection.sent == []
 
 
+@pytest.mark.parametrize(
+    ('refresh_failure', 'message'),
+    [(None, 'could not be refreshed'), (401, 'has expired')],
+    ids=['connection_unreachable', 'refresh_rejected'],
+)
 @pytest.mark.asyncio
-async def test_the_preview_route_answers_503_when_the_login_cannot_be_refreshed(connection, monkeypatch) -> None:
-    async def _unreachable(_url, **_kwargs) -> str:
-        raise httpx.ConnectError('internal detail')
+async def test_the_preview_route_answers_503_when_the_login_cannot_be_refreshed(
+    connection, monkeypatch, tmp_path, refresh_failure, message
+) -> None:
+    # The stored login and its refresh are the real ones, over a store of this test.
+    monkeypatch.setattr(auth_login, '_CREDENTIALS_PATH', tmp_path / 'credentials.json')
+    monkeypatch.setattr('keboola_mcp_server.mcp.get_access_token', auth_login.get_access_token)
+    monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', auth_login.load_tokens)
+    auth_login.save_tokens(STACK, TokenSet(access_token=HOST, refresh_token='r', expires_at=time.time() - 60))
+    connection.refresh_failure = refresh_failure
 
-    monkeypatch.setattr('keboola_mcp_server.mcp.get_access_token', _unreachable)
     body = {'toolName': 'update_config', 'toolParams': {'component_id': 'c', 'configuration_id': '1'}}
     async with _serve() as url, httpx.AsyncClient() as client:
+        connection.refresh_attempts = 0
         response = await client.post(f'{url}/preview/configuration', json=body)
 
+    assert connection.refresh_attempts == 1
     assert response.status_code == 503
+    assert message in response.json()['message']
     assert 'internal detail' not in response.text
+    assert connection.sent == []
 
 
 @pytest.mark.asyncio
