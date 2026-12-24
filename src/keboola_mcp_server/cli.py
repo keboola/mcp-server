@@ -342,13 +342,13 @@ def build_http_app(
                 await stack.enter_async_context(_inner_app.lifespan(_app))
             yield
 
+    # First: nothing may read a credential it refuses.
+    refusal = [Middleware(PodIdentityRefusalMiddleware)] if custom_routes.server_state.assertion_enabled is True else []
     app = Starlette(
         middleware=[
+            *refusal,
             Middleware(LegacySsePathMiddleware, public_url=public_url),
             Middleware(ForwardSlashMiddleware, mount_paths=tuple(mount_paths)),
-            # Before the routes: nothing may read a credential it refuses. The two above read none and turn the
-            # legacy `/sse` path into the MCP one.
-            Middleware(PodIdentityRefusalMiddleware, config=custom_routes.server_state.config),
         ],
         lifespan=lifespan,
         exception_handlers=_exception_handlers,

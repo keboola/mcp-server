@@ -322,14 +322,17 @@ def _session_expiry_warning_days(raw: str | None) -> int:
     return days
 
 
-def _scope_enforcement(raw: str | None) -> bool:
-    """`KBC_SCOPE_ENFORCEMENT`: on for "true", "1" or "yes". Anything else leaves it off; a value which is none of
-    those nor "false", "0" or "no" is logged."""
+def _switch(name: str, raw: str | None) -> bool:
+    """A deployment switch: on for "true", "1" or "yes". Anything else leaves it off; a value which is none of those
+    nor "false", "0" or "no" is logged.
+
+    :param name: The environment variable, for the log.
+    """
     value = (raw or '').strip().lower()
     if value in ('true', '1', 'yes'):
         return True
     if value not in ('', 'false', '0', 'no'):
-        LOG.warning(f'KBC_SCOPE_ENFORCEMENT is not "true" or "false": {raw!r}. The scope enforcement stays off.')
+        LOG.warning(f'{name} is not "true" or "false": {raw!r}. It stays off.')
     return False
 
 
@@ -436,7 +439,8 @@ def create_server(
         runtime_info=runtime_info,
         session_store=session_store,
         kai_scope_store=kai_scope_store,
-        scope_enforcement=_scope_enforcement(config.scope_enforcement),
+        scope_enforcement=_switch('KBC_SCOPE_ENFORCEMENT', config.scope_enforcement),
+        assertion_enabled=_switch('KEBOOLA_MCP_ASSERTION_ENABLED', config.keboola_mcp_assertion_enabled),
     )
     mcp = KeboolaMcpServer(
         name='Keboola MCP Server',
