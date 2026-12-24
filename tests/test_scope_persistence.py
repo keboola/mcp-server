@@ -248,10 +248,12 @@ async def test_a_scoped_token_is_never_sent_for_another_credential(
         assert 'scoped read-only' in write.content[0].text
         assert minted_from[:2] == ['kbc_at_first', 'kbc_at_second']
     else:
-        assert read.is_error
-        assert 'nothing was sent' in read.content[0].text
-        assert read_sent == []
+        # The request goes on with the second credential itself, still read-only.
+        assert not read.is_error, read.content[0].text
+        assert any('kbc_at_second' in headers for headers in read_sent)
+        assert not any('scoped_of_' in headers for headers in read_sent)
         assert write.is_error
+        assert 'scoped read-only' in write.content[0].text
     assert not back.is_error, back.content[0].text
     if not second_can_mint:
         # The first credential still has its token: nothing was minted for it again.
@@ -348,7 +350,9 @@ async def test_a_scope_chosen_again_is_minted_from_the_presented_credential(monk
 
 
 @pytest.mark.asyncio
-async def test_a_failed_renewal_refuses_the_call_and_the_next_one_tries_again(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_failed_renewal_runs_the_call_on_the_parent_and_the_next_one_tries_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     renewals: list[str] = []
     sent: list[str] = []
 
@@ -360,7 +364,9 @@ async def test_a_failed_renewal_refuses_the_call_and_the_next_one_tries_again(mo
     async def _renew(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
         renewals.append(subject_token)
         if len(renewals) == 1:
-            raise httpx.ConnectError('refused')
+            # What Connection answers once the person lost one of the projects of the scope.
+            request = httpx.Request('POST', STACK)
+            raise httpx.HTTPStatusError('refused', request=request, response=httpx.Response(403, request=request))
         return ScopedToken(
             access_token='kbc_at_new', expires_at=time.time() + 3600, project_ids=project_ids, read_only=read_only
         )
@@ -378,13 +384,17 @@ async def test_a_failed_renewal_refuses_the_call_and_the_next_one_tries_again(mo
     async with _serve('stdio') as target, Client(target, mode='legacy') as client:
         await _confirm_read_only(client)
         sent.clear()
-        refused = await client.call_tool_mcp('get_buckets', {})
-        refused_sent = list(sent)
+        on_parent = await client.call_tool_mcp('get_buckets', {})
+        parent_sent = list(sent)
+        write = await client.call_tool_mcp(*WRITE)
+        sent.clear()
         answered = await client.call_tool_mcp('get_buckets', {})
 
-    assert refused.is_error
-    assert 'could not be renewed' in refused.content[0].text
-    assert refused_sent == []
+    assert not on_parent.is_error, on_parent.content[0].text
+    assert parent_sent
+    assert all('kbc_at_x' in headers for headers in parent_sent)
+    assert write.is_error
+    assert 'scoped read-only' in write.content[0].text
     assert not answered.is_error, answered.content[0].text
     assert renewals == ['kbc_at_x', 'kbc_at_x']
     assert all('kbc_at_new' in headers for headers in sent)
@@ -410,11 +420,8 @@ def test_without_a_credential_the_conversation_keeps_no_token_and_no_handle(fing
     )
 
 
-@pytest.mark.parametrize(
-    ('failure', 'advice'), [(401, 'A new token is needed'), (503, 'could not be renewed')], ids=['ended', 'outage']
-)
 @pytest.mark.asyncio
-async def test_a_failed_renewal_says_what_helps(monkeypatch: pytest.MonkeyPatch, failure: int, advice: str) -> None:
+async def test_a_renewal_refused_for_an_ended_credential_says_what_helps(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _expiring(_url, *, subject_token, project_ids, read_only) -> ScopedToken:
         return ScopedToken(
             access_token='kbc_at_scoped', expires_at=time.time() + 30, project_ids=project_ids, read_only=read_only
@@ -422,7 +429,7 @@ async def test_a_failed_renewal_says_what_helps(monkeypatch: pytest.MonkeyPatch,
 
     async def _refused(_url, **_kwargs) -> ScopedToken:
         request = httpx.Request('POST', STACK)
-        raise httpx.HTTPStatusError('refused', request=request, response=httpx.Response(failure, request=request))
+        raise httpx.HTTPStatusError('refused', request=request, response=httpx.Response(401, request=request))
 
     monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _expiring)
     monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _refused)
@@ -432,7 +439,7 @@ async def test_a_failed_renewal_says_what_helps(monkeypatch: pytest.MonkeyPatch,
         refused = await client.call_tool_mcp('get_buckets', {})
 
     assert refused.is_error
-    assert advice in refused.content[0].text
+    assert 'A new token is needed' in refused.content[0].text
 
 
 @pytest.mark.parametrize(('storage_token', 'listed'), [(None, True), ('kbc_at_x', False)], ids=['none', 'a_token'])

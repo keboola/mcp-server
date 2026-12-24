@@ -847,12 +847,10 @@ class SessionStateMiddleware(fmw.Middleware):
             # The choice belongs to the conversation, its tokens to one credential: a session id alone never hands
             # them to another one, which mints its own for the same choice below.
             credential: str | None = None
-            foreign_tokens = False
             must_mint = False
             if conversation is not None:
                 credential = await self._parent_credential(config, anonymous=anonymous, refresh=not is_list)
                 if conversation_scope is not None and scope_credential != credential_fingerprint(credential):
-                    foreign_tokens = True
                     must_mint = conversation_scope.scoped_token is not None and not is_list
                     scope = dataclasses.replace(
                         conversation_scope, scoped_token=None, scoped_expires_at=None, provisioned_session_id=None
@@ -952,12 +950,13 @@ class SessionStateMiddleware(fmw.Middleware):
                     and server_state.session_store is not None
                 ):
                     await persist_scoped_token(server_state.session_store, oauth_session_id, scope)
-                # Keep a re-minted token, unless another scope was confirmed while it was minted.
+                # Keep a re-minted token, unless another scope was confirmed while it was minted. A request which
+                # went on without one changes nothing, so the next one tries again.
                 if (
                     conversation_scope is not None
                     and scope is not None
                     and scope is not conversation_scope
-                    and (not foreign_tokens or scope.scoped_token is not None)
+                    and scope.scoped_token is not None
                     and conversation is not None
                     and conversation.get(SCOPE_KEY) is conversation_scope
                 ):
@@ -1596,8 +1595,9 @@ class SessionStateMiddleware(fmw.Middleware):
         scope: SessionScope,
         credential: str | None,
     ) -> SessionScope:
-        """Mints this credential's own token for the scope of the conversation. Without one the request ends here,
-        except for the tools that choose a scope again.
+        """Mints this credential's own token for the scope of the conversation. Without one the request goes on with
+        the credential itself, narrowed per request to the projects of the scope. A credential which has ended is
+        refused here, except for the tools that choose a scope again.
         """
         try:
             if not credential:
@@ -1610,14 +1610,10 @@ class SessionStateMiddleware(fmw.Middleware):
             )
         except Exception as e:
             LOG.warning(f'Could not mint a scoped token for another credential of a conversation: {e}')
-            if context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS:
-                return scope
-            if ended := _ended_credential_error(e):
+            recovering = context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS
+            if not recovering and (ended := _ended_credential_error(e)):
                 raise ended from e
-            raise ToolError(
-                'This conversation is scoped to projects that could not be opened with the current credential, so '
-                'nothing was sent. Call "set_project_scope" to choose the projects again.'
-            ) from e
+            return scope
         return cls._with_minted_token(scope, minted)
 
     @classmethod
@@ -1703,15 +1699,13 @@ class SessionStateMiddleware(fmw.Middleware):
                         )
                         scope = cls._with_minted_token(scope, minted)
                     except Exception as e:
-                        # The parent is wider than the confirmed scope, so it does not stand in. The scope keeps its
-                        # expiring token, which makes the next request try again.
-                        LOG.warning(f'Could not refresh the scoped token: {e}', exc_info=True)
+                        LOG.warning(f'Could not refresh the scoped token; using the parent token: {e}', exc_info=True)
                         if ended := _ended_credential_error(e):
                             raise ended from e
-                        raise ToolError(
-                            'The access token of the confirmed scope could not be renewed, so nothing was sent. Try '
-                            'again, or call "set_project_scope" to choose the projects again.'
-                        ) from e
+                        # A project lost since the token was minted fails every renewal, so a refusal here would end
+                        # all calls. The request stays within the projects of the scope, and a read-only scope is
+                        # enforced by the clients of this server.
+                        scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                 token = scope.scoped_token or parent
 
         config = dataclasses.replace(config, storage_token=token, project_id=project_id)
