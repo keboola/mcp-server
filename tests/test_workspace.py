@@ -44,6 +44,7 @@ async def test_query_client_token_selection(bearer_token: str | None, storage_to
     """Test QueryServiceClient uses bearer token when available, falls back to storage token."""
     # Create mock KeboolaClient with different token configurations
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.legacy_storage_token = storage_token
     mock_client.bearer_token = bearer_token
     mock_client.hostname_suffix = 'keboola.com'
@@ -60,6 +61,7 @@ async def test_query_client_token_selection(bearer_token: str | None, storage_to
     # Mock QueryServiceClient.create to capture the token parameter
     with patch.object(QueryServiceClient, 'create') as mock_qs_create:
         mock_qs_instance = AsyncMock(spec=QueryServiceClient)
+        mock_qs_instance.raw_client = Mock()
         mock_qs_instance.branch_id = '12345'
         mock_qs_create.return_value = mock_qs_instance
 
@@ -83,6 +85,7 @@ async def test_query_client_token_selection_with_branch_lookup():
     """Test QueryServiceClient token selection when branch_id needs to be looked up."""
     # Create mock KeboolaClient with bearer token but no branch_id
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.legacy_storage_token = 'sapi_token_456'
     mock_client.bearer_token = 'oauth_bearer_123'
     mock_client.hostname_suffix = 'keboola.com'
@@ -104,6 +107,7 @@ async def test_query_client_token_selection_with_branch_lookup():
     # Mock QueryServiceClient.create
     with patch.object(QueryServiceClient, 'create') as mock_qs_create:
         mock_qs_instance = AsyncMock(spec=QueryServiceClient)
+        mock_qs_instance.raw_client = Mock()
         mock_qs_instance.branch_id = '888'
         mock_qs_create.return_value = mock_qs_instance
 
@@ -174,6 +178,7 @@ async def test_workspace_creation_cleans_up_config_on_failure(
 ):
     """Test that WorkspaceManager._create_ws cleans up config when workspace creation fails."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -212,6 +217,7 @@ async def test_create_ws_does_not_use_prod_branch_fallback() -> None:
     on the fresh id here must surface as "creation failed", not silently resolve to a different
     workspace with the same id on the production branch."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = '456'
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -252,6 +258,7 @@ async def test_create_ws_does_not_use_prod_branch_fallback() -> None:
 async def test_workspace_creation_stops_on_terminal_error_status(job_detail: dict):
     """A job that reaches a terminal failure status must stop polling at once, not spin to timeout."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -274,6 +281,7 @@ async def test_workspace_creation_stops_on_terminal_error_status(job_detail: dic
 async def test_workspace_creation_warning_with_id_uses_workspace(mocker):
     """A 'warning' job that still created a workspace (results.id present) must not be discarded."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -345,6 +353,7 @@ async def test_workspace_manager_create_is_branch_aware(
     feature, and both pins must reach `cls(...)` on either construction path.
     """
     input_client = Mock(spec=KeboolaClient)
+    input_client.uses_assertions = False
     input_client.branch_id = input_branch_id
     input_client.has_feature = AsyncMock(return_value=has_sb_feature)
 
@@ -354,6 +363,7 @@ async def test_workspace_manager_create_is_branch_aware(
         if target_branch_id == input_client.branch_id:
             return input_client
         rebound = Mock(spec=KeboolaClient)
+        rebound.uses_assertions = False
         rebound.branch_id = target_branch_id
         return rebound
 
@@ -383,6 +393,7 @@ async def test_get_workspace_resolves_by_id_when_set():
     and take precedence over `workspace_schema`, instead of falling back to the default
     per-branch MCP-managed workspace."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)  # no RLS feature: a pin is not restricted
     manager = WorkspaceManager(mock_client, workspace_schema='SOME_SCHEMA', workspace_id='123')
 
@@ -402,6 +413,7 @@ async def test_get_workspace_raises_when_id_not_found():
     """A `workspace_id` that resolves to no workspace must fail loudly rather than silently
     falling back to the default workspace — the caller asked for a specific workspace."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     manager = WorkspaceManager(mock_client, workspace_id='999')
     manager._find_ws_by_id = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
@@ -416,6 +428,7 @@ async def test_get_workspace_warns_when_pinned_workspace_is_not_readonly(caplog:
     actually read-only is unconfirmed against a real stack; hard-enforcing here without knowing
     that could break the feature outright -- see AI-3669 review, workspace.py:834 thread)."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)  # no RLS feature: a pin is not restricted
     manager = WorkspaceManager(mock_client, workspace_id='123')
     writable_info = _WspInfo(id=123, schema='APP_SCHEMA', backend='snowflake', credentials=None, readonly=False)
@@ -434,6 +447,7 @@ async def test_strict_scope_requires_a_direct_grant_workspace(readonly: bool | N
     """A strict workspace scope may use its pinned workspace only when that workspace cannot read the whole
     Storage; an unknown access level is refused too."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)
     manager = WorkspaceManager(mock_client, workspace_id='123', strict=True)
     info = _WspInfo(id=123, schema='APP_SCHEMA', backend='snowflake', credentials=None, readonly=readonly)
@@ -451,6 +465,7 @@ async def test_strict_scope_never_uses_the_managed_workspace() -> None:
     """The data app helpers fall back to the MCP-managed workspace, which reads the whole project; a strict
     session must not even look it up."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     manager = WorkspaceManager(mock_client, workspace_id='999', strict=True)
     manager._find_ws_in_branch = AsyncMock()  # type: ignore[method-assign]
     manager._create_ws = AsyncMock()  # type: ignore[method-assign]
@@ -467,6 +482,7 @@ async def test_workspace_manager_create_keeps_the_strict_scope(has_sb_feature: b
     """Both construction paths of `WorkspaceManager.create()` pass the strict scope on; a manager built without
     it would fall back to the MCP-managed workspace, which reads the whole project."""
     input_client = Mock(spec=KeboolaClient)
+    input_client.uses_assertions = False
     input_client.branch_id = '456'
     input_client.has_feature = AsyncMock(return_value=has_sb_feature)
     input_client.with_branch_id = AsyncMock(return_value=Mock(spec=KeboolaClient))
@@ -490,6 +506,7 @@ async def test_get_data_app_workspace_id_ignores_the_pin():
     code. If they returned the pinned workspace, creating/updating data app B from a session
     pinned to app A's workspace would permanently point B at A's workspace/dialect."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)  # no RLS: an ordinary pinned BigQuery workspace is usable
     manager = WorkspaceManager(mock_client, workspace_id='999')
 
@@ -513,6 +530,7 @@ async def test_get_managed_workspace_raises_instead_of_provisioning_when_pinned(
     to this session's token, not whoever actually needs it, and provisioning can outright fail on
     a read-only token. It should fail loudly instead of silently creating one."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     manager = WorkspaceManager(mock_client, workspace_id='999')
     manager._find_ws_in_branch = AsyncMock(return_value=None)  # type: ignore[method-assign]
     manager._create_ws = AsyncMock()  # type: ignore[method-assign]
@@ -540,6 +558,7 @@ async def test_find_ws_by_id_falls_back_to_production_branch() -> None:
     branch-scoped -- a dev-branch session pinned to a workspace that lives on the default
     branch must not 404 just because the first lookup used the wrong branch prefix."""
     dev_client = Mock(spec=KeboolaClient)
+    dev_client.uses_assertions = False
     dev_client.branch_id = '456'
     dev_client.storage_client = AsyncMock()
     mock_response = Mock(spec=Response)
@@ -550,6 +569,7 @@ async def test_find_ws_by_id_falls_back_to_production_branch() -> None:
     )
 
     prod_client = Mock(spec=KeboolaClient)
+    prod_client.uses_assertions = False
     prod_client.branch_id = None
     prod_client.storage_client = AsyncMock()
     prod_client.storage_client.workspace_detail = AsyncMock(
@@ -588,6 +608,7 @@ async def test_pin_resolution_via_prod_fallback_does_not_leak_into_managed_looku
     running on the manager's original (dev-branch) client, not the prod client the pin happened
     to resolve on."""
     dev_client = Mock(spec=KeboolaClient)
+    dev_client.uses_assertions = False
     dev_client.has_feature = AsyncMock(return_value=False)  # no RLS feature: a pin is not restricted
     dev_client.branch_id = '456'
     dev_client.storage_client = AsyncMock()
@@ -599,6 +620,7 @@ async def test_pin_resolution_via_prod_fallback_does_not_leak_into_managed_looku
     )
 
     prod_client = Mock(spec=KeboolaClient)
+    prod_client.uses_assertions = False
     prod_client.branch_id = None
     prod_client.storage_client = AsyncMock()
     prod_client.storage_client.workspace_detail = AsyncMock(
@@ -630,6 +652,7 @@ async def test_get_workspace_warns_when_pin_resolves_via_prod_fallback(caplog: p
     queries run against the prod-branch workspace -- nothing else makes that branch mismatch
     diagnosable, so it must at least be logged (AI-3669 review, workspace.py:908 thread)."""
     dev_client = Mock(spec=KeboolaClient)
+    dev_client.uses_assertions = False
     dev_client.has_feature = AsyncMock(return_value=False)  # no RLS feature: a pin is not restricted
     dev_client.branch_id = '456'
     dev_client.storage_client = AsyncMock()
@@ -641,6 +664,7 @@ async def test_get_workspace_warns_when_pin_resolves_via_prod_fallback(caplog: p
     )
 
     prod_client = Mock(spec=KeboolaClient)
+    prod_client.uses_assertions = False
     prod_client.branch_id = None
     prod_client.storage_client = AsyncMock()
     prod_client.storage_client.workspace_detail = AsyncMock(
@@ -671,6 +695,7 @@ async def test_find_ws_by_id_treats_400_403_404_alike(status_code: int, caplog: 
     (404) in server logs even though both resolve to the same "not found" `ValueError` (AI-3669
     review, workspace.py:696 thread)."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.storage_client = AsyncMock()
     mock_response = Mock(spec=Response)
@@ -697,6 +722,7 @@ async def test_fetch_ws_strict_reraises_400_403(status_code: int) -> None:
     `_fetch_ws` -- `_find_ws_by_id` (the pin-lookup caller) has no legitimate use for it, since a
     caller-supplied id is unvalidated by definition."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.storage_client = AsyncMock()
     mock_response = Mock(spec=Response)
@@ -720,6 +746,7 @@ async def test_fetch_ws_raises_without_leaking_credentials() -> None:
     events pick up."""
     secret = 'super-secret-service-account-json'
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.storage_client = AsyncMock()
     mock_client.storage_client.workspace_detail = AsyncMock(
         return_value={
@@ -741,6 +768,7 @@ async def test_find_ws_by_id_reraises_unexpected_status() -> None:
     """A 5xx (or any other unexpected status) is a real failure, not an absent/inaccessible
     workspace -- it must propagate rather than being swallowed into a misleading "not found"."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.storage_client = AsyncMock()
     mock_response = Mock(spec=Response)
@@ -901,6 +929,7 @@ async def test_workspace_creation_uses_step_up_client(tmp_path):
     token_file.write_text('sa-jwt\n')
 
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -919,7 +948,7 @@ async def test_workspace_creation_uses_step_up_client(tmp_path):
     await manager._create_ws()
 
     # The step-up client is built from the projected token path ...
-    mock_client.step_up_storage_client.assert_called_once_with(str(token_file))
+    mock_client.step_up_storage_client.assert_called_once_with(str(token_file), service_scope='storage:config:create')
     # ... and all provisioning writes went through it, not the user's plain client.
     mock_writer.configuration_create.assert_awaited_once()
     mock_writer.workspace_create_for_config.assert_awaited_once()
@@ -933,12 +962,13 @@ async def test_provisioning_client_falls_back_to_user_client():
     always writable (see `KeboolaClient.writable_storage_client`) -- provisioning is server-side
     plumbing, not a user-visible mutation, so it must succeed even under a read-only scope."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_writable_client = AsyncMock()
     mock_client.writable_storage_client = mock_writable_client
 
     manager = WorkspaceManager(mock_client)
 
-    assert await manager._provisioning_storage_client() is mock_writable_client
+    assert await manager._provisioning_storage_client('storage:config:create') is mock_writable_client
     mock_client.step_up_storage_client.assert_not_called()
 
 
@@ -949,15 +979,16 @@ async def test_provisioning_client_is_cached_per_manager(tmp_path):
     token_file.write_text('sa-jwt')
 
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.step_up_storage_client.return_value = AsyncMock()
 
     manager = WorkspaceManager(mock_client, kubernetes_token_path=str(token_file))
 
-    first = await manager._provisioning_storage_client()
-    second = await manager._provisioning_storage_client()
+    first = await manager._provisioning_storage_client('storage:config:create')
+    second = await manager._provisioning_storage_client('storage:config:create')
 
     assert first is second
-    mock_client.step_up_storage_client.assert_called_once_with(str(token_file))
+    mock_client.step_up_storage_client.assert_called_once_with(str(token_file), service_scope='storage:config:create')
 
 
 @pytest.mark.asyncio
@@ -967,10 +998,12 @@ async def test_workspace_manager_create_skips_feature_lookup_on_default_branch()
     `has_feature`, so we should never trigger the underlying verify_token round trip.
     """
     input_client = Mock(spec=KeboolaClient)
+    input_client.uses_assertions = False
     input_client.branch_id = None
     input_client.has_feature = AsyncMock(return_value=True)
 
     rebound_client = Mock(spec=KeboolaClient)
+    rebound_client.uses_assertions = False
     rebound_client.branch_id = None
     input_client.with_branch_id = AsyncMock(return_value=rebound_client)
 
@@ -1056,6 +1089,7 @@ async def test_find_ws_in_branch_matches_mcp_component_readonly():
     """_find_ws_in_branch returns the read-only workspace found under the MCP component's
     configs, skipping non-read-only workspaces — no project-wide list, no branch-metadata read."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -1084,6 +1118,7 @@ async def test_find_ws_in_branch_matches_mcp_component_readonly():
 @pytest.mark.asyncio
 async def test_find_ws_in_branch_returns_none_when_no_mcp_workspace():
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -1109,6 +1144,7 @@ async def test_managed_workspace_fails_when_the_mcp_component_cannot_be_listed(
 ):
     """No workspace is created when the MCP component's configurations cannot be listed."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=False)
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -1135,6 +1171,7 @@ async def test_managed_workspace_fails_when_the_mcp_component_cannot_be_listed(
 )
 async def test_create_ws_login_type_follows_the_rls_feature(backend: str, rls_feature: bool, expected_login_type: str):
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.has_feature = AsyncMock(return_value=rls_feature)
     mock_storage_client = AsyncMock()
@@ -1155,6 +1192,7 @@ async def test_create_ws_login_type_follows_the_rls_feature(backend: str, rls_fe
 async def test_create_ws_refused_governed_login_type_is_not_retried_as_an_ordinary_workspace():
     """A stack whose Connection refuses the governed login type fails the create: there is no fallback."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.has_feature = AsyncMock(return_value=True)
     mock_storage_client = AsyncMock()
@@ -1210,6 +1248,7 @@ async def test_find_ws_in_branch_matches_the_login_type_to_the_rls_feature(
     rls_feature: bool, existing: list[dict], expected_id: int | None
 ):
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=rls_feature)
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
@@ -1225,6 +1264,7 @@ async def test_find_ws_in_branch_matches_the_login_type_to_the_rls_feature(
 async def test_get_workspace_creates_an_ordinary_workspace_when_the_rls_feature_is_off():
     """With the feature switched off, the governed workspace left in the project is not used and not deleted."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.branch_id = None
     mock_client.has_feature = AsyncMock(return_value=False)
     mock_storage_client = AsyncMock()
@@ -1267,6 +1307,7 @@ async def test_pin_must_be_governed_when_the_project_enforces_rls(
     """With the RLS feature, an ordinary workspace is not filtered, so pinning one (by id or by schema) would read
     around the policies; a governed one and any workspace without the feature stay usable."""
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=rls_feature)
     info = _WspInfo(
         id=123,
@@ -1428,6 +1469,7 @@ async def test_workspace_manager_rls_scope_follows_the_governed_state(
     rls_feature: bool, governed: bool, workspace_error: bool, expected: str
 ) -> None:
     mock_client = Mock(spec=KeboolaClient)
+    mock_client.uses_assertions = False
     mock_client.has_feature = AsyncMock(return_value=rls_feature)
     manager = WorkspaceManager(mock_client)
     workspace, qs_mock = _scope_workspace(governed=governed)

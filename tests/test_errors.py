@@ -548,7 +548,7 @@ async def test_event_uses_step_up_client_when_k8s_token_configured(
 
     await foo(mcp_context_client)
 
-    client.step_up_storage_client.assert_called_once_with(str(token_file))
+    client.step_up_storage_client.assert_called_once_with(str(token_file), service_scope='storage:events:create')
     step_up_client.trigger_event.assert_awaited_once()
     client.storage_client.trigger_event.assert_not_called()
 

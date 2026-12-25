@@ -9,6 +9,12 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 from keboola_mcp_server.clients.ai_service import AIServiceClient
+from keboola_mcp_server.clients.assertion import (
+    SERVICE_SCOPE_HEADER,
+    AssertionAuth,
+    AssertionBroker,
+    AssertionGrant,
+)
 from keboola_mcp_server.clients.auth_bridge import (
     READ_ONLY_CREDENTIAL_REFUSED,
     StorageTokenExchangeError,
@@ -16,7 +22,7 @@ from keboola_mcp_server.clients.auth_bridge import (
     is_programmatic_token,
     strip_bearer,
 )
-from keboola_mcp_server.clients.base import normalize_storage_api_url, read_service_account_jwt
+from keboola_mcp_server.clients.base import RawKeboolaClient, normalize_storage_api_url, read_service_account_jwt
 from keboola_mcp_server.clients.data_science import DataScienceClient
 from keboola_mcp_server.clients.encryption import EncryptionClient
 from keboola_mcp_server.clients.jobs_queue import JobsQueueClient
@@ -25,7 +31,7 @@ from keboola_mcp_server.clients.scheduler import SchedulerClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient, JsonDict
 from keboola_mcp_server.clients.stream import StreamClient
 from keboola_mcp_server.clients.sync_actions import SyncActionsClient
-from keboola_mcp_server.config import deployed_sa_token_path, is_same_stack
+from keboola_mcp_server.config import ASSERTION_SWITCH_ENV, assertion_enabled, deployed_sa_token_path, is_same_stack
 
 LOG = logging.getLogger(__name__)
 
@@ -153,6 +159,7 @@ class KeboolaClient:
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
         resolution_subject: str | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> 'KeboolaClient':
         """
         Builds a client from the credential a caller was handed, classifying it and -- when it is
@@ -188,6 +195,11 @@ class KeboolaClient:
         """
         if not storage_api_url:
             raise ValueError('Storage API URL is not provided.')
+        if assertion is not None and not is_same_stack(storage_api_url, assertion.broker.storage_api_url):
+            raise ValueError(
+                f'Not sending an assertion to "{storage_api_url}": it is not the Storage API URL of the stack '
+                'that issues it.'
+            )
         if not storage_token:
             # kai-agent (keboola/ui) recognises a refused credential by this text.
             raise ValueError('Storage API token is not provided.')
@@ -200,7 +212,12 @@ class KeboolaClient:
         if is_programmatic_token(storage_token):
             bearer_token = strip_bearer(storage_token)
         subject_token = resolution_subject or bearer_token
-        if token_resolver is not None and project_id is not None and is_programmatic_token(subject_token):
+        if (
+            assertion is None
+            and token_resolver is not None
+            and project_id is not None
+            and is_programmatic_token(subject_token)
+        ):
             try:
                 # int() stays INSIDE the try: project_id can come from the caller-supplied
                 # X-KBC-ProjectId header, and a non-numeric value must degrade to the warning
@@ -238,6 +255,7 @@ class KeboolaClient:
             headers=headers,
             readonly=readonly,
             own_stack_storage_api_url=own_stack_storage_api_url,
+            assertion=assertion,
         )
         try:
             return await client.with_branch_id(branch_id)
@@ -263,6 +281,7 @@ class KeboolaClient:
                 headers=self._headers,
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
+                assertion=self._assertion,
             )
         else:
             try:
@@ -293,6 +312,7 @@ class KeboolaClient:
                 headers=self._headers,
                 readonly=self.readonly,
                 own_stack_storage_api_url=self._own_stack_storage_api_url,
+                assertion=self._assertion,
             )
 
     def __init__(
@@ -305,6 +325,7 @@ class KeboolaClient:
         headers: Mapping[str, Any] | None = None,
         readonly: bool | None = None,
         own_stack_storage_api_url: str | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> None:
         """
         Initialize the client from two already-classified credentials. A raw, not-yet-classified
@@ -329,7 +350,16 @@ class KeboolaClient:
             never from a per-request HTTP header. It is only used to decide whether the server's own
             Kubernetes ServiceAccount credential may be sent to `storage_api_url`; when it is None,
             the step-up is never attempted. See `step_up_storage_client()`.
+        :param assertion: Set when this server authenticates downstream with assertions: no service client
+            then holds a credential, and each request carries the assertion of the granted one. The two
+            credentials above stay the caller's identity for this server's own use (Connection's auth
+            endpoints, scope binding).
         """
+        # The one place every client passes through: with the switch on, a caller of this constructor that
+        # lost the grant must fail rather than send the caller's credential.
+        if assertion is None and assertion_enabled():
+            raise RuntimeError(f'{ASSERTION_SWITCH_ENV} is on, so a client cannot be built without an assertion.')
+        self._assertion = assertion
         self._legacy_storage_token = legacy_storage_token
         self._bearer_token = bearer_token
         self._branch_id = branch_id
@@ -353,7 +383,7 @@ class KeboolaClient:
 
         # Initialize clients for individual services
         bearer_or_sapi_token = self._bearer_or_sapi_token = (
-            f'Bearer {bearer_token}' if bearer_token else self._legacy_storage_token
+            '' if assertion is not None else f'Bearer {bearer_token}' if bearer_token else self._legacy_storage_token
         )
         # The encryption service does not require an authorization header, so we pass None as the token
         self._encryption_client = EncryptionClient.create(
@@ -383,11 +413,12 @@ class KeboolaClient:
         # services accept the same Bearer credential Storage/data-science/scheduler/metastore
         # already use, so use that here instead of hard-failing every local job/AI-service/
         # sync-action call.
-        queue_family_token = (
-            bearer_or_sapi_token
-            if not deployed_sa_token_path() and is_programmatic_token(self._legacy_storage_token)
-            else self._legacy_storage_token
-        )
+        if assertion is not None:
+            queue_family_token = ''
+        elif not deployed_sa_token_path() and is_programmatic_token(self._legacy_storage_token):
+            queue_family_token = bearer_or_sapi_token
+        else:
+            queue_family_token = self._legacy_storage_token
         self._jobs_queue_client = JobsQueueClient.create(
             root_url=queue_api_url,
             token=queue_family_token,
@@ -430,6 +461,36 @@ class KeboolaClient:
             headers=self._headers,
             readonly=readonly,
         )
+        for service_client in (
+            self._storage_client,
+            self._jobs_queue_client,
+            self._ai_service_client,
+            self._data_science_client,
+            self._scheduler_client,
+            self._stream_client,
+            self._sync_actions_client,
+            self._metastore_client,
+        ):
+            self.authorize(service_client.raw_client)
+
+    @property
+    def uses_assertions(self) -> bool:
+        return self._assertion is not None
+
+    @property
+    def assertion_refused(self) -> bool:
+        """True when this client may send nothing."""
+        return self._assertion is not None and self._assertion.refusal is not None
+
+    @property
+    def assertion_broker(self) -> AssertionBroker | None:
+        """The assertions of the current request, for building further clients of the same caller."""
+        return self._assertion.broker if self._assertion else None
+
+    def authorize(self, raw_client: RawKeboolaClient) -> None:
+        """Makes `raw_client` authenticate with this client's assertion. No-op without assertions."""
+        if self._assertion is not None:
+            raw_client.auth = AssertionAuth(self._assertion, self.project_id)
 
     @property
     def hostname_suffix(self) -> str:
@@ -502,7 +563,7 @@ class KeboolaClient:
         may provision the read-only workspace it needs to serve reads at all -- see the
         "Security hardening" RFC increment.
         """
-        return AsyncStorageClient.create(
+        client = AsyncStorageClient.create(
             root_url=self._storage_api_url,
             token=self._bearer_or_sapi_token,
             branch_id=self._branch_id,
@@ -510,8 +571,10 @@ class KeboolaClient:
             readonly=None,
             encryption_client=self._encryption_client,
         )
+        self.authorize(client.raw_client)
+        return client
 
-    def step_up_storage_client(self, kubernetes_token_path: str) -> 'AsyncStorageClient':
+    def step_up_storage_client(self, kubernetes_token_path: str, *, service_scope: str) -> 'AsyncStorageClient':
         """
         Returns a Storage client that keeps this client's user token and additionally
         sends the projected Kubernetes ServiceAccount JWT as the X-Kubernetes-Authorization
@@ -534,7 +597,11 @@ class KeboolaClient:
 
         The token file is read on each call so kubelet rotation needs no restart.
 
+        Under an assertion every request already carries the JWT, and Connection waives a permission only
+        for the one right the request names in `X-KBC-Service-Scope`.
+
         :param kubernetes_token_path: Path to the projected ServiceAccount token file.
+        :param service_scope: The right this client uses; sent only with assertions.
         :raises ValueError: If the token file is empty.
         """
         if not is_same_stack(self._storage_api_url, self._own_stack_storage_api_url):
@@ -545,11 +612,12 @@ class KeboolaClient:
             )
             return self.writable_storage_client
 
-        jwt = read_service_account_jwt(kubernetes_token_path)
-
         headers = dict(self._headers or {})
-        headers['X-Kubernetes-Authorization'] = f'Bearer {jwt}'
-        return AsyncStorageClient.create(
+        if self._assertion is not None:
+            headers[SERVICE_SCOPE_HEADER] = service_scope
+        else:
+            headers['X-Kubernetes-Authorization'] = f'Bearer {read_service_account_jwt(kubernetes_token_path)}'
+        client = AsyncStorageClient.create(
             root_url=self._storage_api_url,
             # Bearer, not the raw legacy_storage_token: for a programmatic (kbc_at_/kbc_pat_) session
             # the raw token would be sent as X-StorageAPI-Token, which Storage API rejects outright
@@ -559,6 +627,8 @@ class KeboolaClient:
             headers=headers,
             readonly=None,
         )
+        self.authorize(client.raw_client)
+        return client
 
     @property
     def jobs_queue_client(self) -> 'JobsQueueClient':

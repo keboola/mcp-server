@@ -191,6 +191,37 @@ async def test_update_scope_without_scoped_token(store) -> None:
     assert fetched.scope_scoped_token is None
 
 
+@pytest.mark.parametrize(
+    ('confirmed_meanwhile', 'written'),
+    [
+        ({}, True),
+        ({'read_only': True}, False),
+        ({'project_ids': [18]}, False),
+        ({'confirmed': False}, False),
+    ],
+)
+async def test_update_scoped_token_keeps_a_scope_confirmed_meanwhile(store, confirmed_meanwhile, written) -> None:
+    access_token, _, session = await store.create(
+        client_id='claude.ai',
+        user_email=None,
+        kbc_access_token='kbc_at_x',
+        kbc_refresh_token='kbc_rt_x',
+        kbc_access_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    read = {'project_ids': [18, 83], 'read_only': False, 'confirmed': True}
+    current = {**read, **confirmed_meanwhile}
+    await store.update_scope(session.id, **current, scoped_token='kbc_at_current', scoped_expires_at=None)
+
+    await store.update_scoped_token(session.id, **read, scoped_token='kbc_at_reminted', scoped_expires_at=None)
+
+    fetched = await store.get_by_access_token(access_token)
+    assert fetched is not None
+    assert fetched.scope_scoped_token == ('kbc_at_reminted' if written else 'kbc_at_current')
+    assert fetched.scope_project_ids == current['project_ids']
+    assert fetched.scope_read_only is current['read_only']
+    assert fetched.scope_confirmed is current['confirmed']
+
+
 async def test_revoke_makes_session_unreachable(store) -> None:
     access_token, refresh_token, session = await store.create(
         client_id='claude.ai',

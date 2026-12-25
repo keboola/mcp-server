@@ -1066,6 +1066,22 @@ class UntrustedAuthorizeRedirectMiddleware:
 _AUTHORIZE_RATE_LIMIT_WINDOW_SECONDS = 60
 
 
+def forwarded_address(scope: Scope, trusted_hops: int) -> str | None:
+    """The end user's exact address as the outermost of `trusted_hops` proxies saw it, or None when the proxies do not
+    vouch for one. Entries the caller can write are never used, nor is the peer, which is a proxy. For access control,
+    unlike `caller_address`."""
+    entries = [e.strip() for e in ','.join(Headers(scope=scope).getlist('x-forwarded-for')).split(',') if e.strip()]
+    if trusted_hops <= 0 or len(entries) < trusted_hops:
+        return None
+    try:
+        address = ipaddress.ip_address(entries[-trusted_hops])
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
 def caller_address(scope: Scope, trusted_hops: int) -> str | None:
     """The caller's address as the nearest proxy we trust saw it, or None when there is none to count.
 

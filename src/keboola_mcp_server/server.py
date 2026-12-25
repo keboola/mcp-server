@@ -18,9 +18,12 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, ToolDeferralMiddleware
 from keboola_mcp_server.config import (
+    ASSERTION_SWITCH_ENV,
     Config,
     ServerRuntimeInfo,
     Transport,
+    assertion_enabled,
+    deployed_sa_token_path,
     get_env_storage_api_url,
     resolve_mcp_server_url,
 )
@@ -348,6 +351,13 @@ def create_server(
     # pinning and the Kubernetes ServiceAccount step-up alike (`ServerState.own_stack_storage_api_url`).
     if not config.storage_api_url and (env_storage_api_url := get_env_storage_api_url()):
         config = dataclasses.replace(config, storage_api_url=env_storage_api_url)
+
+    # Fail at startup rather than on every request of a deployment that cannot exchange.
+    if assertion_enabled() and not (deployed_sa_token_path() and config.storage_api_url):
+        raise RuntimeError(
+            f'{ASSERTION_SWITCH_ENV} is on, which needs KBC_KUBERNETES_TOKEN_PATH and the Storage API URL of '
+            "this server's own stack."
+        )
 
     if config.oauth_client_id and config.oauth_client_secret:
         # fall back to HOSTNAME_SUFFIX if no URLs are specified for the OAUth server or the MCP server itself
