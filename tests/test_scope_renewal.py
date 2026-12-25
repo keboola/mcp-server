@@ -889,3 +889,22 @@ async def test_a_local_request_which_finds_the_loss_is_built_for_a_project_left(
 
     assert answer.scope.project_ids == [83, 90]
     assert answer.project == '83'
+
+
+@pytest.mark.parametrize(
+    ('after', 'project_ids'), [(299, [83, 90]), (301, CONFIRMED)], ids=['remembered', 'asked_again']
+)
+@pytest.mark.asyncio
+async def test_a_narrowing_is_remembered_for_five_minutes(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, after: int, project_ids: list[int]
+) -> None:
+    connection.members = {83, 90}
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_at_parent')
+    assert (await server.call(**request)).scope.project_ids == [83, 90]
+
+    connection.members = set(CONFIRMED)
+    later = time.time() + after
+    monkeypatch.setattr('time.time', lambda: later)
+
+    assert (await server.call(**request)).scope.project_ids == project_ids
