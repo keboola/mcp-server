@@ -1033,15 +1033,19 @@ class TestActiveClientOfAnotherProject:
         self, mocker, tool_name: str, read_only_tool: bool, arguments: dict
     ) -> None:
         scope = SessionScope(project_ids=[11], confirmed=True)
-        context, _, client = TestActiveProjectReadOnlyGuard._ctx_with_client(
+        context, state, client = TestActiveProjectReadOnlyGuard._ctx_with_client(
             scope, tool_name, read_only_tool=read_only_tool, client_readonly=None
         )
         client.project_id = '22'
+        # A workspace pinned for the client's project, which is not the one asked for.
+        state[WorkspaceManager.STATE_KEY] = WorkspaceManager(MagicMock(spec=KeboolaClient), workspace_id='77')
         context.message.arguments = dict(arguments)
-        swapped: list[int] = []
+        swapped: list[tuple[int, object]] = []
 
-        async def fake_swap(state_, server_state, storage_api_url, base_token, project_id, *_args, **_kwargs):
-            swapped.append(project_id)
+        async def fake_swap(
+            state_, server_state, storage_api_url, base_token, project_id, read_only, workspace_id, **_kwargs
+        ):
+            swapped.append((project_id, workspace_id))
 
         mocker.patch.object(MultiProjectMiddleware, '_swap_project', new=AsyncMock(side_effect=fake_swap))
 
@@ -1050,7 +1054,7 @@ class TestActiveClientOfAnotherProject:
 
         await MultiProjectMiddleware().on_call_tool(context, call_next)
 
-        assert swapped == [11]
+        assert swapped == [(11, None)]
 
     @pytest.mark.asyncio
     async def test_a_merge_request_tool_is_refused(self, mocker) -> None:

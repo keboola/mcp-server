@@ -221,7 +221,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     base_token,
                     target,
                     scope.read_only,
-                    self._pinned_workspace_id(scope, original_workspace, target),
+                    self._pinned_workspace_id(scope, original_client, original_workspace, target),
                     resolution_subject=resolution_subject,
                     assertion=assertion,
                 )
@@ -241,7 +241,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     base_token,
                     project_id,
                     scope.read_only,
-                    self._pinned_workspace_id(scope, original_workspace, project_id),
+                    self._pinned_workspace_id(scope, original_client, original_workspace, project_id),
                     resolution_subject=resolution_subject,
                     assertion=assertion,
                 )
@@ -336,7 +336,11 @@ class MultiProjectMiddleware(fmw.Middleware):
             target = self._resolve_single_target(scope, project_id)
 
         # A merge request tool needs the branch of the base client, which no other client carries.
-        if context.message.name in MERGE_REQUEST_SESSION_BOUND_TOOLS and _built_for_another_project(state, target):
+        if (
+            target is not None
+            and context.message.name in MERGE_REQUEST_SESSION_BOUND_TOOLS
+            and _built_for_another_project(state, target)
+        ):
             raise ToolError(
                 f'Nothing was done: this session is not connected to project {target}. Call "set_project_scope" to '
                 'choose the project this tool works on.'
@@ -364,7 +368,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 base_token,
                 target,
                 scope.read_only,
-                self._pinned_workspace_id(scope, original_workspace, target),
+                self._pinned_workspace_id(scope, original_client, original_workspace, target),
                 resolution_subject=resolution_subject,
                 assertion=assertion,
             )
@@ -463,7 +467,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         )
 
     @staticmethod
-    def _pinned_workspace_id(scope: SessionScope, workspace: Any, project_id: int) -> str | int | None:
+    def _pinned_workspace_id(scope: SessionScope, client: Any, workspace: Any, project_id: int) -> str | int | None:
         """The workspace pinned for the session (`X-Workspace-Id`), kept only for the active project.
 
         The session's own client and workspace manager are built for the active project, so a pin
@@ -472,6 +476,8 @@ class MultiProjectMiddleware(fmw.Middleware):
         that exists only in a dev branch is not found there.
         """
         if project_id != scope.active_project_id or not isinstance(workspace, WorkspaceManager):
+            return None
+        if _built_for_another_project({KeboolaClient.STATE_KEY: client}, project_id):
             return None
         return workspace.workspace_id
 
