@@ -424,11 +424,13 @@ def _prompt_mfa_code() -> tuple[str | None, str | None]:
     return None, recovery
 
 
-async def _local_login_fallback(config: Config, *, allow_interactive: bool) -> Config:
+async def _local_login_fallback(config: Config, *, allow_interactive: bool, keep_token: bool = True) -> Config:
     """Fills in ``config.storage_token`` from the local PKCE `login` credential store when nothing
     else has configured a token or an OAuth client -- so a locally-run server (stdio or
     streamable-http alike) doesn't need `--storage-token`/`KBC_STORAGE_TOKEN` passed explicitly
-    once `login` has been run. No-op (returns ``config`` unchanged) when a token is already set,
+    once `login` has been run. With ``keep_token=False`` (HTTP transports) it only makes sure there is a login:
+    a token held in the configuration would stand above the one a caller presents, so each request without its own
+    looks the login up itself. No-op (returns ``config`` unchanged) when a token is already set,
     there's no Storage API URL to log in against, or OAuth is configured (the deployed server
     case, which authenticates per-session instead).
 
@@ -449,7 +451,7 @@ async def _local_login_fallback(config: Config, *, allow_interactive: bool) -> C
             'Run "keboola-mcp-server login" or call the "create_project" tool to get one.'
         )
         return config
-    return dataclasses.replace(config, storage_token=access_token)
+    return dataclasses.replace(config, storage_token=access_token) if keep_token else config
 
 
 async def _run_login(
@@ -744,7 +746,9 @@ async def run_server(args: list[str] | None = None) -> None:
         # request, and a session with none at all starts in bootstrap mode, where `create_project`
         # creates a project and a session for it and every other tool says how to get a credential.
         allow_interactive = sys.stdin.isatty() and sys.stderr.isatty()
-        config = await _local_login_fallback(config, allow_interactive=allow_interactive)
+        config = await _local_login_fallback(
+            config, allow_interactive=allow_interactive, keep_token=parsed_args.transport == 'stdio'
+        )
 
         # Create and run the server
         if parsed_args.transport == 'stdio':

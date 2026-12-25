@@ -64,7 +64,7 @@ def carries_a_credential(headers: Headers) -> bool:
     silently stop covering a spelling the day one is added. `Authorization` is tested separately
     because it maps to no field name and is routed by hand in `apply_request_config`.
     """
-    if headers.get('Authorization'):
+    if Config.authorization_header(headers):
         return True
     from_headers = Config().replace_by_headers(headers)
     return bool(from_headers.storage_token or from_headers.bearer_token)

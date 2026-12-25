@@ -630,6 +630,10 @@ def save_tokens(storage_api_url: str, tokens: TokenSet, *, profile: str | None =
     _write_store(store)
 
 
+class LoginExpiredError(RuntimeError):
+    """Connection refused to refresh the stored login."""
+
+
 async def get_access_token(
     storage_api_url: str,
     *,
@@ -677,7 +681,7 @@ async def get_access_token(
                 current = load_tokens(storage_api_url, profile=profile)
                 if current is not None and current.refresh_token == tokens.refresh_token:
                     _forget(storage_api_url, profile=profile)
-                raise RuntimeError(
+                raise LoginExpiredError(
                     f'Session for {storage_api_url} has expired; run "keboola-mcp-server login --api-url <url>" again.'
                 ) from e
             # The refresh response carries no scope -- carry the previously-persisted choice

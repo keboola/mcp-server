@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated
 
 from fastmcp.exceptions import ToolError
 from pydantic import Field
+from starlette.datastructures import Headers
 
 from keboola_mcp_server.clients.auth_bridge import strip_bearer
 from keboola_mcp_server.config import Config, deployed_sa_token_path
@@ -45,6 +46,14 @@ ProjectIdArg = Annotated[
 # instead of only returning a scope_token. Absent for non-OAuth (PAT/header-token) sessions, which
 # have no session row to persist against -- those keep relying on scope_token.
 OAUTH_SESSION_ID_KEY = 'oauth_session_id'
+
+# The programmatic token of an HTTP request to a local server, kept beside the clients: they may carry a token
+# narrowed from it.
+REQUEST_TOKEN_KEY = 'request_token'
+
+# What a `scope_token` of an HTTP request to a local server is bound to (`resolve_local_binding_aad`), kept beside
+# the clients for the tools that issue one.
+SCOPE_BINDING_KEY = 'scope_binding'
 
 # Set on the session state when the scope of this request was read from the Kai scope store.
 KAI_STORED_SCOPE_KEY = 'kai_stored_scope'
@@ -82,10 +91,9 @@ def resolve_scope_binding_aad(storage_token: str | None) -> bytes | None:
     reading the embedded live `scoped_token`; it does nothing to stop this replay, which needs no
     key at all, only the opaque string itself.
 
-    A no-op (returns None) on a local server: a `login` session already grants the whole stack to
-    its single local user, so there is no cross-caller boundary to enforce, and the caller's own
-    presented token there is not a stable value to bind to (it may itself get narrowed to a scoped
-    token between calls -- see `SessionStateMiddleware._resolve_local_tokens`).
+    A no-op (returns None) on a local server, where the token a request runs on is not a stable value to bind
+    to (it may get narrowed to a scoped token -- see `SessionStateMiddleware._resolve_local_tokens`). HTTP
+    requests there bind to what they present instead, see `resolve_local_binding_aad`.
     """
     if not deployed_sa_token_path() or not storage_token:
         return None
@@ -93,6 +101,27 @@ def resolve_scope_binding_aad(storage_token: str | None) -> bytes | None:
     # always stripped) and the unseal side (config.storage_token, stripped on most but not
     # necessarily every inbound path) can never drift on the scheme alone.
     return hashlib.sha256(strip_bearer(storage_token).encode('utf-8')).digest()
+
+
+def resolve_local_binding_aad(headers: Headers, *, anonymous: bool = False) -> bytes:
+    """Binds a `scope_token` on a local HTTP server to the credential the request presents.
+
+    Such a server holds a credential of its own (the host's login or a configured token), so a scope leased with
+    that must not serve a caller who presents a different one, nor the other way round. Requests which present
+    none share one binding, which stays the same while the stored login rotates its tokens. It is computed from
+    the headers, never from the token the request ends up running on, which may already be narrowed.
+    """
+    presented = Config().replace_by_headers(headers)
+    credential = [
+        strip_bearer(value) if value else ''
+        for value in (
+            presented.storage_token,
+            presented.bearer_token,
+            Config.authorization_header(headers),
+        )
+    ]
+    entry = 'anonymous' if anonymous else 'local-http'
+    return f'{entry}:'.encode() + hashlib.sha256(json.dumps(credential).encode()).digest()
 
 
 class KaiScopeUnreadable(ToolError):
@@ -148,8 +177,7 @@ def resolve_provisioned_binding_aad(oauth_session_id: str | None) -> bytes | Non
     is just as unavailable to a different caller, so it binds exactly as tightly.
 
     A no-op (returns None) on a local server, and for a caller with no OAuth session at all -- the
-    newcomer this feature exists for holds no credential to bind to. See `resolve_scope_binding_aad`
-    for why a local server needs no binding.
+    newcomer this feature exists for holds no credential to bind to.
 
     Unlike that function this does not hash, because here hashing would protect nothing. AAD is
     never transmitted (`crypto.encrypt`): it is bound into the auth tag and must be re-supplied by

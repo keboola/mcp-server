@@ -234,6 +234,18 @@ This opens your browser to sign in to Keboola, then saves the stack-wide session
 
 When you start the server over **stdio in an interactive terminal** with no stored session, it runs this browser login automatically on first start. MCP clients (Claude, Cursor, …) launch the server in the background where a browser can't open, so run `login` once yourself first.
 
+Over **HTTP**, which credential a request runs on depends on what it carries:
+
+- A Storage token header, or an `Authorization: Bearer` session or personal access token (`kbc_at_`/`kbc_pat_`): that one. With a Legacy Storage token header and `X-Bearer-Token` beside it, Storage gets the bearer.
+- Nothing: `KBC_STORAGE_TOKEN` if set, otherwise the stored session.
+- Another kind of credential (for example `Authorization: Basic`): never the stored session, but a configured `KBC_STORAGE_TOKEN` still serves it. With `X-Bearer-Token` beside a configured Legacy Storage token, Storage gets the bearer.
+
+A `scope_token` is bound to the credential of the request that got it. When that credential changes, confirm the scope again.
+
+Over stdio, which serves one person, the stored session is also used in place of a `KBC_STORAGE_TOKEN` that is a session or personal access token; a Legacy Storage token is used as configured.
+
+> **Warning**: A request without a credential runs as you. If the server listens on anything but `localhost` (`--host`), everybody who can reach the port acts with your Keboola access.
+
 #### Starting without a Keboola account
 
 You can also start the server with only `KBC_STORAGE_API_URL` and no credentials at all. It comes up in *bootstrap mode*: tools that need Keboola access explain how to get a credential, and one tool works without one — `create_project`. It creates a new Keboola project, signs the session in to it, and returns a confirmation URL. Opening that URL in a browser and signing in makes the project permanently yours; until then it is temporary and Keboola may reclaim it, and once you confirm, the session the tool created is revoked and you continue with your own `login`.
@@ -456,6 +468,8 @@ uvx keboola_mcp_server --transport streamable-http
 
 > **Note**: The server will use the Streamable HTTP transport and listen on `localhost:8000` for incoming connections at `/mcp`.
 > You can use `--port` and `--host` parameters to make it listen elsewhere.
+
+> **Warning**: Requests without a credential run on the server's own one (`KBC_STORAGE_TOKEN` or your stored `login`). Do not listen on an address other people can reach while either is present.
 
 ### Option D: Using Docker
 

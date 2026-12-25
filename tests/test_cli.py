@@ -17,6 +17,7 @@ from keboola_mcp_server.cli import (
     _run_migrate,
     create_http_app,
     parse_args,
+    run_server,
 )
 from keboola_mcp_server.config import Config
 from keboola_mcp_server.session_store import DatabaseUnavailableError
@@ -96,6 +97,16 @@ class TestLocalLoginFallback:
         auth_login.ensure_access_token.assert_awaited_once_with(STACK, allow_interactive=False)
 
     @pytest.mark.asyncio
+    async def test_makes_sure_of_the_login_without_keeping_its_token(self, monkeypatch) -> None:
+        monkeypatch.setattr(auth_login, 'ensure_access_token', AsyncMock(return_value='kbc_at_x'))
+        config = Config(storage_api_url=STACK)
+
+        result = await _local_login_fallback(config, allow_interactive=False, keep_token=False)
+
+        assert result is config
+        auth_login.ensure_access_token.assert_awaited_once_with(STACK, allow_interactive=False)
+
+    @pytest.mark.asyncio
     async def test_noop_when_token_already_set(self, monkeypatch) -> None:
         ensure = AsyncMock()
         monkeypatch.setattr(auth_login, 'ensure_access_token', ensure)
@@ -144,6 +155,29 @@ class TestLocalLoginFallback:
 
         assert result is config
         assert result.storage_token is None
+
+
+@pytest.mark.parametrize(
+    ('transport', 'expected'), [('stdio', 'kbc_at_x'), ('streamable-http', None), ('http-compat', None)]
+)
+@pytest.mark.asyncio
+async def test_only_stdio_keeps_the_token_of_the_stored_login(monkeypatch, transport, expected) -> None:
+    started: list[Config] = []
+
+    def _start(config, **_kwargs):
+        started.append(config)
+        raise RuntimeError('stop here')
+
+    monkeypatch.setattr(auth_login, 'ensure_access_token', AsyncMock(return_value='kbc_at_x'))
+    monkeypatch.setattr('keboola_mcp_server.cli.create_server', _start)
+    monkeypatch.setattr('keboola_mcp_server.cli.create_http_app', _start)
+    for name in ('KBC_STORAGE_TOKEN', 'KBC_KUBERNETES_TOKEN_PATH'):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(SystemExit):
+        await run_server(['--transport', transport, '--api-url', STACK])
+
+    assert [config.storage_token for config in started] == [expected]
 
 
 class TestRunMigrate:
