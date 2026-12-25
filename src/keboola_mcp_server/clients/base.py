@@ -152,6 +152,8 @@ class RawKeboolaClient:
         if headers:
             self.headers.update(headers)
         self.readonly = readonly
+        # Set for clients that authenticate with an assertion; applied to every request after all headers.
+        self.auth: httpx.Auth | None = None
 
     def _create_transport(self, *, retry: RetryPolicy = True) -> httpx.AsyncBaseTransport:
         """
@@ -254,7 +256,9 @@ class RawKeboolaClient:
         :return: API response as dictionary
         """
         headers = self.headers | (headers or {})
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport()) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._create_transport(), auth=self.auth
+        ) as client:
             response = await client.get(
                 f'{self.base_api_url}/{endpoint}',
                 params=params,
@@ -278,7 +282,9 @@ class RawKeboolaClient:
         :return: API response as text
         """
         headers = self.headers | (headers or {})
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport()) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._create_transport(), auth=self.auth
+        ) as client:
             response = await client.get(
                 f'{self.base_api_url}/{endpoint}',
                 params=params,
@@ -313,7 +319,7 @@ class RawKeboolaClient:
         headers = self.headers | (headers or {})
         transport = self._create_transport(retry=retry)
         content = json.dumps(data or {}, ensure_ascii=False).encode('utf-8')
-        async with httpx.AsyncClient(timeout=timeout or self.timeout, transport=transport) as client:
+        async with httpx.AsyncClient(timeout=timeout or self.timeout, transport=transport, auth=self.auth) as client:
             delays = iter(_APP_BUSY_RETRY_DELAYS_SECONDS if retry else ())
             while True:
                 response = await client.post(
@@ -362,7 +368,9 @@ class RawKeboolaClient:
             raise RuntimeError(f'Forbidden PUT operation on a readonly client: {self.base_api_url}')
 
         headers = self.headers | (headers or {})
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport(retry=retry)) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._create_transport(retry=retry), auth=self.auth
+        ) as client:
             response = await client.put(
                 f'{self.base_api_url}/{endpoint}',
                 params=params,
@@ -390,7 +398,9 @@ class RawKeboolaClient:
             raise RuntimeError(f'Forbidden DELETE operation on a readonly client: {self.base_api_url}')
 
         headers = self.headers | (headers or {})
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport(retry=retry)) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._create_transport(retry=retry), auth=self.auth
+        ) as client:
             response = await client.delete(
                 f'{self.base_api_url}/{endpoint}',
                 headers=headers,
@@ -422,7 +432,9 @@ class RawKeboolaClient:
             raise RuntimeError(f'Forbidden PATCH operation on a readonly client: {self.base_api_url}')
 
         headers = self.headers | (headers or {})
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport()) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, transport=self._create_transport(), auth=self.auth
+        ) as client:
             response = await client.patch(
                 f'{self.base_api_url}/{endpoint}',
                 params=params,

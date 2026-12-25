@@ -19,6 +19,7 @@ from keboola_mcp_server.auth_login import (
     sanitize_client_id,
     save_tokens,
 )
+from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
 from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
 from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
 from keboola_mcp_server.clients.client import KeboolaClient
@@ -503,7 +504,11 @@ async def _persist_kai_scope(ctx: Context, scope: SessionScope, client: KeboolaC
 
 
 async def _project_verify_info(
-    server_state: ServerState, storage_api_url: str, subject_token: str, project_id: int
+    server_state: ServerState,
+    storage_api_url: str,
+    subject_token: str,
+    project_id: int,
+    broker: AssertionBroker | None = None,
 ) -> tuple[int, str | None, str | None, str | None, bool]:
     """Fetches one project's SQL dialect, organization (id, name) and row-level security feature via a single
     token verify, the parent token narrowed with X-KBC-ProjectId.
@@ -513,7 +518,13 @@ async def _project_verify_info(
     project (the same call get_project_info makes for a single project).
     """
     per_client = await MultiProjectMiddleware.client_for_project(
-        server_state, storage_api_url, subject_token, project_id, read_only=True
+        server_state,
+        storage_api_url,
+        subject_token,
+        project_id,
+        read_only=True,
+        # Listing what the login reaches needs the login's own credential, also in a narrowed scope.
+        assertion=AssertionGrant(broker, credential=strip_bearer(subject_token)) if broker else None,
     )
     token_data = await per_client.storage_client.verify_token()
     org_id, org_name = _organization_from_token(token_data)
@@ -561,7 +572,13 @@ async def get_accessible_projects(
     verify_info: dict[int, tuple[str | None, str | None, str | None, bool | None]] = {}
     results = await process_concurrently(
         [p.id for p in introspection.projects],
-        lambda pid: _project_verify_info(server_state, client.storage_api_url, subject_token, pid),
+        lambda pid: _project_verify_info(
+            server_state,
+            client.storage_api_url,
+            subject_token,
+            pid,
+            client.assertion_broker,
+        ),
     )
     for result in results:
         if isinstance(result, asyncio.CancelledError):

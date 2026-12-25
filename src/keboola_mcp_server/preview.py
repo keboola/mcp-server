@@ -1,7 +1,9 @@
 import copy
+import dataclasses
 import logging
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import jsonschema
 import pydantic
 import yaml
@@ -11,14 +13,17 @@ from starlette.responses import JSONResponse, Response
 
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, get_authorization_config
 from keboola_mcp_server.clients import KeboolaClient
+from keboola_mcp_server.clients.auth_bridge import caller_credential
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
 from keboola_mcp_server.mcp import (
+    SESSION_EXPIRED_MESSAGE,
     ServerState,
     SessionStateMiddleware,
     ToolsFilteringMiddleware,
     WorkspaceScopeError,
     project_has_semantic_models,
 )
+from keboola_mcp_server.scope import KaiScopeUnreadable, ensure_read_only_token, exchange_grant
 from keboola_mcp_server.tools import data_apps as data_app_tools
 from keboola_mcp_server.tools.components import tools as components_tools
 from keboola_mcp_server.tools.components.model import ConfigParamUpdate, TfParamUpdate
@@ -317,12 +322,46 @@ async def preview_config_diff(rq: Request) -> Response:
             status_code=403,
             content={'message': f'The tool "{preview_rq.tool_name}" is not available in a strict workspace scope.'},
         )
+    # This route is outside the middleware chain, so it reads the session's persisted scope itself to
+    # exchange the same credential a tool call of this session would.
+    grant = None
+    broker = server_state.assertion_broker(config.storage_api_url, rq) if config.storage_token else None
+    if broker is not None:
+        parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
+        try:
+            scope = await SessionStateMiddleware.read_persisted_scope(config, rq, server_state, broker=broker)
+        except KaiScopeUnreadable as e:
+            return JSONResponse(status_code=403, content={'message': str(e)})
+        except httpx.HTTPStatusError:
+            # Only an expired or revoked token leaves the scope lookup as a status error.
+            return JSONResponse(status_code=401, content={'message': SESSION_EXPIRED_MESSAGE})
+        # As for a tool call, the confirmed scope bounds the project, not the caller's header.
+        if scope is not None and scope.project_ids:
+            if not config.project_id:
+                config = dataclasses.replace(config, project_id=str(scope.active_project_id))
+            elif config.project_id not in {str(p) for p in scope.project_ids}:
+                return JSONResponse(
+                    status_code=403,
+                    content={'message': f'Project {config.project_id} is outside the confirmed scope of this session.'},
+                )
+        scope = await ensure_read_only_token(
+            scope,
+            parent_token=parent_token,
+            storage_api_url=cast(str, config.storage_api_url),
+            broker=broker,
+            cache=server_state.read_only_tokens,
+            conversation_id=config.conversation_id if SessionStateMiddleware._oauth_access_token(rq) is None else None,
+        )
+        grant = exchange_grant(broker, scope, parent_token=parent_token)
+        if grant.refusal is not None:
+            return JSONResponse(status_code=403, content={'message': grant.refusal})
     state = await SessionStateMiddleware.create_session_state(
         config,
         server_state.runtime_info,
         readonly=True,
         own_stack_storage_api_url=own_stack_storage_api_url,
         token_resolver=server_state.storage_token_resolver(config.storage_api_url),
+        assertion=grant,
     )
     client = KeboolaClient.from_state(state)
     workspace_manager = WorkspaceManager.from_state(state)

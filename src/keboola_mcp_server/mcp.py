@@ -52,9 +52,16 @@ from keboola_mcp_server.auth_login import (
     load_tokens,
     verify_calling_person,
 )
+from keboola_mcp_server.clients.assertion import (
+    AssertionBroker,
+    AssertionExchangeError,
+    AssertionExchanger,
+    AssertionGrant,
+)
 from keboola_mcp_server.clients.auth_bridge import (
     StorageTokenExchangeError,
     StorageTokenResolver,
+    caller_credential,
     is_personal_access_token,
     is_programmatic_token,
     strip_bearer,
@@ -62,15 +69,17 @@ from keboola_mcp_server.clients.auth_bridge import (
 from keboola_mcp_server.clients.base import JsonDict
 from keboola_mcp_server.clients.client import FLOW_TYPES, BranchNotFoundError, KeboolaClient
 from keboola_mcp_server.config import (
+    ASSERTION_SWITCH_ENV,
     WORKSPACE_SCOPE_STRICT,
     Config,
     ServerRuntimeInfo,
     WorkspaceScopeError,
+    assertion_enabled,
     build_tracing_headers,
     deployed_sa_token_path,
     is_same_stack,
 )
-from keboola_mcp_server.oauth import ProxyAccessToken
+from keboola_mcp_server.oauth import ProxyAccessToken, forwarded_address
 from keboola_mcp_server.provisioned_session import (
     ProvisionedSessionEnded,
     ProvisionedSessionRotationLost,
@@ -91,8 +100,11 @@ from keboola_mcp_server.scope import (
     WRITES_REFUSED_KEY,
     KaiScopeUnreadable,
     KaiUserUnknown,
+    ReadOnlyTokenCache,
     ScopeTokenUnreadable,
     SessionScope,
+    ensure_read_only_token,
+    exchange_grant,
     persist_scoped_token,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
@@ -293,6 +305,8 @@ def _is_unauthorized(error: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, httpx.HTTPStatusError) and current.response.status_code == HTTPStatus.UNAUTHORIZED:
             return True
+        if isinstance(current, AssertionExchangeError) and current.status_code == HTTPStatus.UNAUTHORIZED:
+            return True
         current = current.__cause__ or current.__context__
     return False
 
@@ -339,7 +353,13 @@ class ServerState:
     runtime_info: ServerRuntimeInfo
     session_store: SessionStore | None = None
     kai_scope_store: KaiScopeStore | None = None
+    read_only_tokens: ReadOnlyTokenCache = dataclasses.field(
+        default_factory=ReadOnlyTokenCache, compare=False, repr=False
+    )
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
+        default_factory=dict, compare=False, repr=False
+    )
+    _assertion_exchangers: dict[str, AssertionExchanger] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
     stdio_conversation: dict[str, object] = dataclasses.field(default_factory=dict, compare=False, repr=False)
@@ -367,9 +387,35 @@ class ServerState:
             )
         return resolver
 
+    def assertion_broker(self, storage_api_url: str | None, http_rq: Request | None = None) -> AssertionBroker | None:
+        """A broker for one request, or None with the assertion switch off.
+
+        :raises ValueError: With the switch on, when the request cannot use assertions. Nothing else may be
+            used to authenticate it then.
+        """
+        if not assertion_enabled():
+            return None
+        path = deployed_sa_token_path()
+        if not path or not storage_api_url or not is_same_stack(storage_api_url, self.own_stack_storage_api_url):
+            raise ValueError(
+                f'{ASSERTION_SWITCH_ENV} is on, which needs KBC_KUBERNETES_TOKEN_PATH and a request for '
+                "this server's own stack."
+            )
+        if (exchanger := self._assertion_exchangers.get(storage_api_url)) is None:
+            exchanger = self._assertion_exchangers[storage_api_url] = AssertionExchanger(
+                storage_api_url=storage_api_url, kubernetes_token_path=path
+            )
+        # The address is taken only from proxies the deployment has explicitly declared.
+        hops = self.config.oauth_trusted_proxy_hops
+        client_ip = forwarded_address(http_rq.scope, int(hops)) if http_rq is not None and hops else None
+        return AssertionBroker(exchanger, client_ip=client_ip)
+
     async def aclose(self) -> None:
-        """Closes every pooled connection held by `storage_token_resolver`. Call once, from the
+        """Closes every pooled connection to Connection's auth endpoints. Call once, from the
         server's lifespan teardown."""
+        for exchanger in self._assertion_exchangers.values():
+            await exchanger.aclose()
+        self._assertion_exchangers.clear()
         for resolver in self._token_resolvers.values():
             await resolver.aclose()
         self._token_resolvers.clear()
@@ -765,9 +811,10 @@ class SessionStateMiddleware(fmw.Middleware):
             # introspect, refresh, or scoped-exchange) makes connecting hang until the client's 30s
             # timeout. For /list we skip all that extra auth work — no auto-lease, no token refresh, no
             # scoped re-mint — and use the stored session token as-is. (create_session_state below may
-            # still make ordinary Storage calls, e.g. WorkspaceManager.create; the point is /list adds
-            # none of the introspect/refresh/exchange round-trips.) Scope and fresh tokens are
-            # established on the first real (non-list) tool call.
+            # still make ordinary Storage calls, e.g. WorkspaceManager.create.) Scope and fresh tokens are
+            # established on the first real (non-list) tool call. With assertions `tools/list` does pay
+            # round-trips: it calls services, so it reads a Kai scope, mints the token of a read-only one
+            # and exchanges an assertion (see below).
             is_list = context.method.endswith('/list')
 
             # Local streamable-HTTP with no token supplied (no header / env): fall back to the stored
@@ -813,31 +860,41 @@ class SessionStateMiddleware(fmw.Middleware):
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
             # A stored scope wins over a resent scope_token, which may be older and wider. A
             # provisioned project's handle is the only pointer to it, so it is kept.
+            # With assertions `tools/list` reads the scope too: it calls services, and without the scope would
+            # exchange the writable parent of a read-only conversation. The other listings call none.
+            kai_unreadable = False
+            broker: AssertionBroker | None = None
             if (
                 (scope is None or scope.provisioned_session_id is None)
-                and not is_list
+                and (not is_list or (context.method == 'tools/list' and assertion_enabled()))
                 and config.conversation_id
                 and deployed_sa_token_path()
                 and self._oauth_access_token(http_rq) is None
                 and is_programmatic_token(config.storage_token)
                 and server_state.kai_scope_store is not None
             ):
+                broker = server_state.assertion_broker(config.storage_api_url, http_rq)
                 try:
-                    stored = await self._read_persisted_kai_scope(config, server_state.kai_scope_store)
+                    stored = await self._read_persisted_kai_scope(config, server_state.kai_scope_store, broker=broker)
                     if stored is not None:
                         scope, kai_stored = stored, True
                 except KaiUserUnknown:
                     writes_refused = PAT_WRITES_REFUSAL
                     if scope is not None:
                         scope = dataclasses.replace(scope, read_only=True)
+                        if assertion_enabled():
+                            # A writable token is never exchanged for a read-only scope.
+                            scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                 except KaiScopeUnreadable:
                     # These tools are how the conversation gets a readable scope again.
                     if context.method == 'tools/call' and context.message.name not in SCOPE_RECOVERY_TOOLS:
                         raise
+                    kai_unreadable = True
                 except httpx.HTTPStatusError:
                     # An expired token: a tool call says so (see `on_request`), anything else goes on.
                     if context.method == 'tools/call':
                         raise
+                    kai_unreadable = True
             # Local sessions are scoped at `login` time now (see the "Security hardening" RFC
             # increment) -- a persisted choice, once one exists, is used as a confirmed scope with
             # no ask-first gate needed. Only a credential predating this choice (or a token
@@ -922,6 +979,38 @@ class SessionStateMiddleware(fmw.Middleware):
                     LOG.info(f'Skipping branch validation for {context.method} request.')
                 config = dataclasses.replace(config, branch_id=None)
 
+            # With assertions, every downstream client authenticates with the assertion of one credential,
+            # chosen by `scope.exchange_grant`. The exchange itself happens on the first request sent.
+            grant: AssertionGrant | None = None
+            # One broker per request, so the exchange that named a token's person is not repeated.
+            if broker is None and config.storage_token:
+                broker = server_state.assertion_broker(config.storage_api_url, http_rq)
+            if broker is not None:
+                parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
+                # `tools/list` calls services, so it mints the read-only token too. The other listings call none,
+                # and an unbounded read-only scope is refused there.
+                if not is_list or context.method == 'tools/list':
+                    # A Kai conversation has nowhere to keep the token but this process.
+                    bounded = await ensure_read_only_token(
+                        scope,
+                        parent_token=parent_token,
+                        storage_api_url=cast(str, config.storage_api_url),
+                        broker=broker,
+                        cache=server_state.read_only_tokens,
+                        conversation_id=config.conversation_id if self._oauth_access_token(http_rq) is None else None,
+                    )
+                    if bounded is not scope:
+                        scope = bounded
+                        session_id = self._read_oauth_session_id(http_rq)
+                        if session_id is not None and server_state.session_store is not None:
+                            await persist_scoped_token(
+                                server_state.session_store, session_id, cast(SessionScope, scope)
+                            )
+                if kai_unreadable and context.method != 'tools/call':
+                    grant = AssertionGrant(broker, refusal=str(KaiScopeUnreadable()))
+                else:
+                    grant = exchange_grant(broker, scope, parent_token=parent_token)
+
             # A read-only confirmed scope is enforced locally too (not just by the remote scoped
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
             # the "Security hardening" RFC increment): the base session client itself is built
@@ -935,6 +1024,7 @@ class SessionStateMiddleware(fmw.Middleware):
                 # /list must add no Connection auth round-trips (see the is_list comment above):
                 # no resolver means no auth-bridge exchange. Mirrors `refresh=not is_list` above.
                 token_resolver=None if is_list else server_state.storage_token_resolver(config.storage_api_url),
+                assertion=grant,
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
@@ -1291,7 +1381,9 @@ class SessionStateMiddleware(fmw.Middleware):
         return scope if isinstance(scope, SessionScope) else None
 
     @classmethod
-    async def _read_persisted_kai_scope(cls, config: Config, store: KaiScopeStore) -> 'SessionScope | None':
+    async def _read_persisted_kai_scope(
+        cls, config: Config, store: KaiScopeStore, *, broker: AssertionBroker | None = None
+    ) -> 'SessionScope | None':
         """The scope confirmed by an earlier `set_project_scope` call on this Kai conversation,
         looked up by `sha256(conversation_id:user_id)` (kai_session_scope RFC) rather than by
         token hash, since Kai refreshes its raw token independently and its value isn't stable
@@ -1301,8 +1393,9 @@ class SessionStateMiddleware(fmw.Middleware):
         longer reaches is neither narrowed nor forgotten: it stays unreadable until
         `set_project_scope` replaces it.
 
-        Introspection refuses a personal access token, so its person comes from `tokens/verify` in the
-        request's project, and Connection alone limits which projects it reaches.
+        Introspection refuses a personal access token, so its person is read in the request's project, from
+        `tokens/verify` or, with a `broker`, from the credential exchange: the token itself then goes to no
+        service. Connection alone limits which projects it reaches.
 
         This is the one Postgres-touching path outside the OAuth bearer-auth flow (see
         `DatabaseUnavailableMiddleware`), reachable even without OAuth configured.
@@ -1319,7 +1412,7 @@ class SessionStateMiddleware(fmw.Middleware):
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != HTTPStatus.FORBIDDEN or not is_personal_access_token(token):
                     raise
-                user_id = await cls._read_pat_user_id(config, token)
+                user_id = await cls._read_pat_user_id(config, token, broker)
             else:
                 if introspection.user_id is None:
                     return None
@@ -1342,13 +1435,16 @@ class SessionStateMiddleware(fmw.Middleware):
         raise KaiScopeUnreadable()
 
     @staticmethod
-    async def _read_pat_user_id(config: Config, token: str) -> int:
+    async def _read_pat_user_id(config: Config, token: str, broker: AssertionBroker | None) -> int:
         user_id = None
         if config.project_id:
             try:
-                user_id = await verify_calling_person(
-                    config.storage_api_url, subject_token=token, project_id=config.project_id
-                )
+                if broker is not None:
+                    user_id = (await broker.get(token, int(config.project_id))).user_id
+                else:
+                    user_id = await verify_calling_person(
+                        config.storage_api_url, subject_token=token, project_id=config.project_id
+                    )
             except Exception as e:
                 LOG.warning(f'Could not resolve the person behind a personal access token: {e}', exc_info=True)
         if user_id is None:
@@ -1449,6 +1545,30 @@ class SessionStateMiddleware(fmw.Middleware):
         if scope.read_only and not minted.read_only:
             return dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
         return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
+
+    @classmethod
+    async def read_persisted_scope(
+        cls, config: Config, http_rq: Request | None, server_state: ServerState, *, broker: AssertionBroker | None
+    ) -> 'SessionScope | None':
+        """The confirmed scope persisted server-side for this request's session, if any: the OAuth session
+        row, the Kai scope store, or the local login store. For routes outside the MCP middleware chain,
+        which only read: a personal access token whose person is unknown has no scope here."""
+        scope = cls._read_persisted_oauth_scope(http_rq)
+        if (
+            scope is None
+            and config.conversation_id
+            and deployed_sa_token_path()
+            and cls._oauth_access_token(http_rq) is None
+            and is_programmatic_token(config.storage_token)
+            and server_state.kai_scope_store is not None
+        ):
+            try:
+                scope = await cls._read_persisted_kai_scope(config, server_state.kai_scope_store, broker=broker)
+            except KaiUserUnknown:
+                scope = None
+        if scope is None and not config.project_id:
+            scope = await cls._read_persisted_login_scope(config)
+        return scope
 
     @classmethod
     async def _parent_credential(cls, config: Config, *, anonymous: bool, refresh: bool) -> str | None:
@@ -1600,6 +1720,7 @@ class SessionStateMiddleware(fmw.Middleware):
         *,
         own_stack_storage_api_url: str | None,
         token_resolver: StorageTokenResolver | None = None,
+        assertion: AssertionGrant | None = None,
     ) -> dict[str, Any]:
         """
         Creates `KeboolaClient` and `WorkspaceManager` instances and returns them in the session state.
@@ -1661,6 +1782,7 @@ class SessionStateMiddleware(fmw.Middleware):
                     },
                     readonly=readonly,
                     own_stack_storage_api_url=own_stack_storage_api_url,
+                    assertion=assertion,
                 )
             except BranchNotFoundError as e:
                 if e.production_client is None:
@@ -1678,7 +1800,9 @@ class SessionStateMiddleware(fmw.Middleware):
             # A caller's own token being rejected (StorageTokenExchangeError with a pass-through
             # 400/401/403, already logged as such in StorageTokenResolver.resolve()) is not this
             # server's fault -- avoid double-logging the same routine failure at ERROR here too.
-            is_caller_fault = isinstance(e, StorageTokenExchangeError) and e.status_code != int(HTTPStatus.BAD_GATEWAY)
+            is_caller_fault = isinstance(
+                e, (StorageTokenExchangeError, AssertionExchangeError)
+            ) and e.status_code != int(HTTPStatus.BAD_GATEWAY)
             log = LOG.warning if is_caller_fault else LOG.error
             log(f'Failed to initialize Keboola client: {e}')
             raise
@@ -1848,7 +1972,8 @@ class ToolsFilteringMiddleware(fmw.Middleware):
         self, context: MiddlewareContext[mt.ListToolsRequest], call_next: CallNext[mt.ListToolsRequest, list[Tool]]
     ) -> list[Tool]:
         tools = await call_next(context)
-        if is_read_only_scope(context.fastmcp_context.session.state):
+        state = context.fastmcp_context.session.state
+        if is_read_only_scope(state) or state.get(WRITES_REFUSED_KEY):
             tools = [t for t in tools if t.name in SCOPE_RECOVERY_TOOLS or is_read_only_tool(t)]
         if is_directory_session():
             # First, so that every path below (the bootstrap superset, the verify_token fallback) starts from it.
@@ -1944,7 +2069,8 @@ class ToolsFilteringMiddleware(fmw.Middleware):
 
     @staticmethod
     async def _filter_semantic_tools(tools: list[Tool], client: KeboolaClient) -> list[Tool]:
-        if await project_has_semantic_models(client):
+        # A client that may send nothing cannot tell whether there are models; the call itself says why.
+        if client.assertion_refused or await project_has_semantic_models(client):
             return tools
         return [t for t in tools if not is_semantic_tool(t)]
 

@@ -24,6 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from keboola_mcp_server.anonymous_entry import ANONYMOUS_MOUNT_PATH, AnonymousEntryMiddleware
+from keboola_mcp_server.clients.assertion import AssertionExchangeError
 from keboola_mcp_server.config import Config, ServerRuntimeInfo, resolve_mcp_server_url
 from keboola_mcp_server.mcp import (
     ForwardSlashMiddleware,
@@ -232,6 +233,11 @@ _database_unavailable_handler = _create_exception_handler(status_code=503, log_e
 _generic_500_handler = _create_exception_handler(status_code=500, log_exception=True)
 
 
+async def _assertion_exchange_handler(request: Request, exc: AssertionExchangeError):
+    """A raw route has no MCP error handling: a refused credential keeps the status Connection gave it."""
+    return JSONResponse({'message': str(exc)}, status_code=exc.status_code)
+
+
 async def _catch_all_handler(request: Request, exc: Exception):
     """The handler Starlette actually uses for anything keyed on `Exception`/500: it becomes
     `ServerErrorMiddleware`'s single global handler, the *outermost* layer, wrapping every other
@@ -257,6 +263,7 @@ _exception_handlers = {
     # Covers a DatabaseUnavailableError raised *inside* a route handler (e.g. the OAuth token
     # exchange endpoint) -- the bearer-auth-time case is handled by _catch_all_handler instead.
     DatabaseUnavailableError: _database_unavailable_handler,
+    AssertionExchangeError: _assertion_exchange_handler,
     Exception: _catch_all_handler,
 }
 

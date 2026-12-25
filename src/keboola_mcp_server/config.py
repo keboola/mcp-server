@@ -31,6 +31,27 @@ def deployed_sa_token_path() -> str | None:
     return os.environ.get('KBC_KUBERNETES_TOKEN_PATH')
 
 
+ASSERTION_SWITCH_ENV = 'KEBOOLA_MCP_ASSERTION_ENABLED'
+
+
+def assertion_enabled() -> bool:
+    """
+    Whether this server exchanges the caller's credential for an assertion at the entry and sends only the
+    assertion downstream. Off unless set. Turn it on only where Connection offers the
+    exchange and the receiving services accept assertions.
+
+    Deployment-level only: read from the process environment, never from per-request config.
+
+    :raises ValueError: If the variable holds something else than a boolean.
+    """
+    value = os.environ.get(ASSERTION_SWITCH_ENV, '').strip().lower()
+    if value in ('true', '1', 'yes'):
+        return True
+    if value in ('', 'false', '0', 'no'):
+        return False
+    raise ValueError(f'{ASSERTION_SWITCH_ENV} must be "true" or "false", not "{value}".')
+
+
 @dataclass(frozen=True)
 class Config:
     """Server configuration."""
