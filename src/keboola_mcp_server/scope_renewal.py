@@ -95,6 +95,8 @@ class ScopeRenewals:
     def __init__(self) -> None:
         self._outcomes: collections.OrderedDict[RenewalKey, _Outcome] = collections.OrderedDict()
         self._announced: collections.OrderedDict[RenewalKey, None] = collections.OrderedDict()
+        # How many times a scope was chosen; a renewal which spans a choice remembers nothing.
+        self._choices = 0
 
     @staticmethod
     def key(storage_api_url: str, credential: str, project_ids: list[int], read_only: bool) -> RenewalKey:
@@ -107,6 +109,7 @@ class ScopeRenewals:
 
     def forget(self, project_ids: list[int]) -> None:
         """Drops what is remembered about these projects, for every credential: a person has chosen them again."""
+        self._choices += 1
         chosen = set(project_ids)
         for entries in (self._outcomes, self._announced):
             for key in [key for key in entries if set(key[2]) == chosen]:
@@ -138,6 +141,7 @@ class ScopeRenewals:
         :raises ProjectAccessRefusedError: The refusal stands and the projects could not be narrowed.
         :raises Exception: Whatever else the mint raises, unchanged.
         """
+        choices = self._choices
         if (outcome := self._outcomes.get(key)) is not None and time.time() < outcome.until:
             if outcome.left is None:
                 raise self._refused()
@@ -167,12 +171,12 @@ class ScopeRenewals:
                 raise
             # Connection does not let this credential list its projects.
             LOG.warning('A project of the scope is lost, and this credential cannot list the ones which are left.')
-            self._remember(key, None)
+            self._remember(key, None, choices)
             raise self._refused()
         # In the confirmed order: the first one is the active project.
         left = [project_id for project_id in project_ids if project_id in reachable]
         if not left:
-            self._remember(key, [])
+            self._remember(key, [], choices)
             raise NoProjectLeftError(project_ids, personal_token=personal_token, read_only=read_only)
         # With nothing dropped this asks once more, as a membership may be back since the refusal.
         try:
@@ -180,15 +184,18 @@ class ScopeRenewals:
         except httpx.HTTPStatusError as e:
             if not _is_project_access_lost(e):
                 raise
-            self._remember(key, None)
+            self._remember(key, None, choices)
             raise self._refused() from e
         if left == project_ids:
             return Renewal(token, left)
-        self._remember(key, left)
+        self._remember(key, left, choices)
         LOG.info(f'Narrowed a project scope from {project_ids} to {left} after a lost membership.')
         return Renewal(token, left, narrowed=True)
 
-    def _remember(self, key: RenewalKey, left: list[int] | None) -> None:
+    def _remember(self, key: RenewalKey, left: list[int] | None, choices: int) -> None:
+        # What was found out before a choice says nothing about the scope chosen.
+        if choices != self._choices:
+            return
         self._outcomes[key] = _Outcome(until=time.time() + _REMEMBER_SECONDS, left=left)
         self._bound(self._outcomes)
 
