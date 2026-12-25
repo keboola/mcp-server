@@ -1188,3 +1188,28 @@ async def test_a_read_only_personal_access_token_with_no_token_chooses_by_id(
     assert 'ids of other projects' in str(error.value)
     assert 'get_accessible_projects' not in str(error.value)
     assert 'read_only=true' in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_token_minted_for_another_order_keeps_the_order_of_the_scope(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    connection.members = {18, 83}
+    cache = ReadOnlyTokenCache()
+    shared = {
+        'parent_token': 'kbc_at_parent',
+        'storage_api_url': STACK,
+        'cache': cache,
+        'conversation_id': 'c',
+        'renewals': ScopeRenewals(),
+    }
+    narrowed = await ensure_read_only_token(SessionScope([83, 18, 90], read_only=True), **shared)
+    cache.discard(cache.key(STACK, 'c', 'kbc_at_parent'), narrowed.scoped_token)
+    other = await ensure_read_only_token(SessionScope([18, 83], read_only=True), **shared)
+
+    again = await ensure_read_only_token(SessionScope([83, 18, 90], read_only=True), **shared)
+
+    assert again.scoped_token == other.scoped_token
+    assert again.project_ids == [83, 18]
