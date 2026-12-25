@@ -786,7 +786,7 @@ inbound token would therefore silently drop the persisted scope on every Kai-sid
 - Applies only to deployed, non-OAuth, programmatic-token sessions with a `conversation_id`
   present (`deployed_sa_token_path()` set, `is_programmatic_token(config.storage_token)`, no
   `AuthenticatedUser`/`ProxyAccessToken` on the request). OAuth sessions keep using
-  `oauth_sessions`; local PKCE sessions keep using `ctx.session.state` (`session_state_persists`);
+  `oauth_sessions`; local sessions keep it for the connection (`conversation_state`);
   neither is affected by this table.
 
 ## Resolution strategy
@@ -813,7 +813,7 @@ inbound token would therefore silently drop the persisted scope on every Kai-sid
 - `tools/project.py`'s `set_project_scope`: a new `_persist_kai_scope`, called alongside the
   existing `_persist_oauth_scope` — whichever one applies persists server-side and suppresses
   `scope_token` in the response (`persisted = await _persist_oauth_scope(...) or await
-  _persist_kai_scope(...) or session_state_persists`, unchanged shape, one more branch).
+  _persist_kai_scope(...) or conversation_state(ctx) is not None`, unchanged shape, one more branch).
 
 ## Decisions (increment 6)
 
@@ -1097,9 +1097,9 @@ every fanned-out call, read *and* write (`multiproject.py`'s `base_token = scope
 
 This only matters on the deployed server: `set_project_scope`/`get_accessible_projects` only ever
 return `scope_token` to the client when the scope isn't persisted server-side (`persisted =
-_persist_oauth_scope(...) or _persist_kai_scope(...) or session_state_persists`) --  OAuth and Kai
+_persist_oauth_scope(...) or _persist_kai_scope(...) or conversation_state(ctx) is not None`) --  OAuth and Kai
 sessions persist it in Postgres instead, and `stdio`/`--no-stateless-http` local sessions keep it
-in `ctx.session.state`. A local server has no cross-caller boundary to defend in the first place
+for the connection (`conversation_state`). A local server has no cross-caller boundary to defend in the first place
 (`login` already grants its one user the whole stack), so the fix below is a no-op there by
 design, not by omission.
 

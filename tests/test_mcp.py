@@ -48,6 +48,7 @@ from keboola_mcp_server.mcp import (
     _exclude_none_serializer,
     _filter_toon_nulls,
     _is_unauthorized,
+    conversation_state,
     install_project_id_log_field,
     is_admin_own_token,
     is_strict_workspace_scope,
@@ -1740,7 +1741,7 @@ class TestSessionStateMiddleware:
     @pytest.mark.asyncio
     async def test_on_request_applies_persisted_kai_scope(self, monkeypatch) -> None:
         # A deployed, non-OAuth, programmatic-token session (Kai) with no scope_token argument and
-        # no session_state_persists must fall back to the kai_scope_store, not auto-lease default.
+        # nothing kept for the conversation must fall back to the kai_scope_store, not auto-lease default.
         from starlette.requests import Request
 
         from keboola_mcp_server.auth_login import Introspection, ProjectAccess
@@ -2845,29 +2846,31 @@ class TestScopeToken:
         assert SessionStateMiddleware._read_oauth_session_id(None) is None
         assert SessionStateMiddleware._read_oauth_session_id(SimpleNamespace(scope={})) is None
 
-    def test_read_persisted_local_scope_returns_confirmed_scope_from_session_state(self) -> None:
-        scope = SessionScope(project_ids=[18, 83], confirmed=True)
-        ctx = SimpleNamespace(session=SimpleNamespace(state={SCOPE_KEY: scope}))
-        assert SessionStateMiddleware._read_persisted_local_scope(ctx) is scope
+    @pytest.mark.parametrize(
+        ('transport', 'session_id', 'deployed', 'kept_in'),
+        [
+            ('stdio', None, False, 'server'),
+            ('streamable-http', 'session-1', False, 'connection'),
+            # A self-contained request, or stateless HTTP: the connection serves this request only.
+            ('streamable-http', None, False, None),
+            # A connection is not bound to the caller's credential.
+            ('streamable-http', 'session-1', True, None),
+        ],
+    )
+    def test_conversation_state(
+        self, monkeypatch, tmp_path, transport: str, session_id: str | None, deployed: bool, kept_in: str | None
+    ) -> None:
+        if deployed:
+            (tmp_path / 'token').write_text('sa-jwt')
+            monkeypatch.setenv('KBC_KUBERNETES_TOKEN_PATH', str(tmp_path / 'token'))
+        server_state = ServerState(config=Config(), runtime_info=ServerRuntimeInfo(transport=transport))
+        connection = SimpleNamespace(session_id=session_id, state={})
+        ctx = MagicMock(spec=Context)
+        ctx.session = SimpleNamespace(_connection=connection)
+        ctx.request_context.lifespan_context = server_state
 
-    def test_read_persisted_local_scope_returns_none_when_absent_or_invalid(self) -> None:
-        assert (
-            SessionStateMiddleware._read_persisted_local_scope(SimpleNamespace(session=SimpleNamespace(state={})))
-            is None
-        )
-        assert (
-            SessionStateMiddleware._read_persisted_local_scope(
-                SimpleNamespace(session=SimpleNamespace(state={SCOPE_KEY: 'not-a-scope'}))
-            )
-            is None
-        )
-        assert (
-            SessionStateMiddleware._read_persisted_local_scope(SimpleNamespace(session=SimpleNamespace(state=None)))
-            is None
-        )
-        # Regression: a real (non-mocked) session object has no `.state` attribute at all until this
-        # middleware sets one on a prior request -- must not raise AttributeError on the very first request.
-        assert SessionStateMiddleware._read_persisted_local_scope(SimpleNamespace(session=object())) is None
+        expected = {'server': server_state.stdio_conversation, 'connection': connection.state, None: None}[kept_in]
+        assert conversation_state(ctx) is expected
 
     @pytest.mark.asyncio
     async def test_on_list_tools_advertises_scope_token_unconditionally(self) -> None:
@@ -2887,8 +2890,8 @@ class TestScopeToken:
         assert 'scope_token' in tools[0].parameters['properties']
 
     @pytest.mark.asyncio
-    async def test_on_list_tools_skips_scope_token_when_session_state_persists(self) -> None:
-        # stdio (and --no-stateless-http streamable-http) keep ctx.session.state across requests --
+    async def test_on_list_tools_skips_scope_token_when_the_conversation_keeps_it(self) -> None:
+        # stdio (and --no-stateless-http streamable-http) keep the scope for the conversation --
         # on_request reuses an already-confirmed scope straight from it, so there's nothing for the
         # caller to resend and advertising scope_token would just be clutter.
         tool = _tool('get_tables', read_only=True)

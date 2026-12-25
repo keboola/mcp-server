@@ -6,8 +6,10 @@ and other utilities for the MCP server.
 """
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
+import hashlib
 import inspect
 import logging
 import textwrap
@@ -136,6 +138,8 @@ READ_ONLY_SCOPE_DENIAL = (
 # bootstrap session (no credential yet, see `create_session_state`) has no KeboolaClient to read it
 # from, and `ServerState.config` holds only the server-level value, not the request's.
 STORAGE_API_URL = 'storage_api_url'
+# The fingerprint of the credential the tokens of a kept scope belong to (see `credential_fingerprint`).
+SCOPE_CREDENTIAL_KEY = 'scope_credential'
 # ToolsFilteringMiddleware.on_call_tool publishes the `verify_token` result of the current call here, so tool
 # bodies (merge requests: role, admin id, project id) can read it without a second call. A contextvar, not
 # session state: it is scoped to this call's task, so concurrent calls (multi-project fan-out) cannot see each
@@ -338,6 +342,8 @@ class ServerState:
     _token_resolvers: dict[str, StorageTokenResolver] = dataclasses.field(
         default_factory=dict, compare=False, repr=False
     )
+    stdio_conversation: dict[str, object] = dataclasses.field(default_factory=dict, compare=False, repr=False)
+    """What the requests of a stdio server share: it has one client. See `conversation_state`."""
 
     def storage_token_resolver(self, storage_api_url: str | None) -> StorageTokenResolver | None:
         """The auth-bridge resolver for `storage_api_url`, or None when this process is not the
@@ -601,6 +607,42 @@ _CALLER_FACING_ERRORS = (
 )
 
 
+def conversation_state(ctx: Context) -> dict[str, Any] | None:
+    """What outlives the requests of this conversation, or None when nothing does; the caller then has to resend it.
+
+    `ctx.session` and its `.state` last one request only. Over stdio the process serves one client. Over
+    streamable-http with `--no-stateless-http` the requests of a client that did the `initialize` handshake share a
+    connection; a client that sends a self-contained request each time shares nothing. The deployed server keeps
+    nothing here, as a connection is not bound to the caller's credential.
+    """
+    server_state = ServerState.from_context(ctx)
+    if server_state.runtime_info.transport == 'stdio':
+        return server_state.stdio_conversation
+    if deployed_sa_token_path():
+        return None
+    # The SDK has no public accessor for the connection.
+    connection = getattr(ctx.session, '_connection', None)
+    if isinstance(getattr(connection, 'session_id', None), str):
+        return connection.state
+    return None
+
+
+def remember_scope(ctx: Context, scope: SessionScope) -> None:
+    """Puts a scope the user just chose into this request and, where possible, into the conversation."""
+    ctx.session.state[SCOPE_KEY] = scope
+    if (conversation := conversation_state(ctx)) is not None:
+        fingerprint = ctx.session.state.get(SCOPE_CREDENTIAL_KEY)
+        if fingerprint is None:
+            scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None, provisioned_session_id=None)
+        conversation[SCOPE_KEY] = scope
+        conversation[SCOPE_CREDENTIAL_KEY] = fingerprint
+
+
+def credential_fingerprint(credential: str | None) -> str | None:
+    """Tells credentials apart without keeping one."""
+    return hashlib.sha256(credential.encode()).hexdigest() if credential else None
+
+
 def is_read_only_scope(state: Any) -> bool:
     """Whether the user confirmed a read-only scope."""
     scope = state.get(SCOPE_KEY) if isinstance(state, dict) else None
@@ -615,6 +657,16 @@ def refuse_write_tool(state: Any, tool: Tool) -> None:
         raise ToolError(reason)
     if is_read_only_scope(state):
         raise ToolError(READ_ONLY_SCOPE_DENIAL.format(tool_name=tool.name))
+
+
+def _ended_credential_error(error: Exception) -> ToolError | None:
+    """What to say when Connection refused to mint because the credential itself has ended, else None."""
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == HTTPStatus.UNAUTHORIZED:
+        return ToolError(
+            'The access token of this session has ended or was revoked, so nothing was sent. A new token is '
+            'needed: sign in again ("keboola-mcp-server login") or configure a new one.'
+        )
+    return None
 
 
 class SessionStateMiddleware(fmw.Middleware):
@@ -737,14 +789,25 @@ class SessionStateMiddleware(fmw.Middleware):
             # SessionStore.update_scope) is read back here instead of round-tripping it as an argument.
             if scope is None:
                 scope = self._read_persisted_oauth_scope(http_rq)
-            # stdio and --no-stateless-http streamable-http reuse the same ctx.session object (and
-            # its .state dict) across every request in the conversation, unlike the stateless-http
-            # default where FastMCP hands out a fresh session per request. On those transports, a
-            # scope already confirmed by an earlier set_project_scope call is still sitting in
-            # ctx.session.state -- reuse it instead of falling back to scope_token/auto-lease, so
-            # the caller never needs to resend scope_token at all.
-            if scope is None and runtime_info.session_state_persists:
-                scope = self._read_persisted_local_scope(ctx)
+            # A scope confirmed earlier in this conversation, where the server can keep one (see
+            # `conversation_state`); the caller then never resends a scope_token.
+            conversation_scope: SessionScope | None = None
+            if scope is None:
+                scope = conversation_scope = self._read_persisted_local_scope(ctx)
+            conversation = conversation_state(ctx)
+            # Read together with the scope, with no await in between: a concurrent request may replace both.
+            scope_credential = conversation.get(SCOPE_CREDENTIAL_KEY) if conversation is not None else None
+            # The choice belongs to the conversation, its tokens to one credential: a session id alone never hands
+            # them to another one, which mints its own for the same choice below.
+            credential: str | None = None
+            must_mint = False
+            if conversation is not None:
+                credential = await self._parent_credential(config, anonymous=anonymous, refresh=not is_list)
+                if conversation_scope is not None and scope_credential != credential_fingerprint(credential):
+                    must_mint = conversation_scope.scoped_token is not None and not is_list
+                    scope = dataclasses.replace(
+                        conversation_scope, scoped_token=None, scoped_expires_at=None, provisioned_session_id=None
+                    )
             # Deployed, non-OAuth, programmatic-token sessions (Kai) carry no MCP-minted
             # identifier and no persistent ctx.session -- kai_session_scope RFC persists their
             # confirmed scope server-side instead, keyed by (conversation_id, token user id).
@@ -800,9 +863,25 @@ class SessionStateMiddleware(fmw.Middleware):
                 if anonymous
                 else None
             )
+            if must_mint and scope is not None:
+                scope = await self._mint_for_credential(context, config, scope, credential)
             if not is_list:
                 scoped_token_before = scope.scoped_token if scope is not None else None
-                config, scope = await self._resolve_local_tokens(config, scope, anonymous=anonymous)
+                if (
+                    context.method == 'tools/call'
+                    and getattr(context.message, 'name', None) in SCOPE_RECOVERY_TOOLS
+                    and scope is not None
+                    and scope.scoped_token is not None
+                    and self._is_local_programmatic(config)
+                    and not anonymous
+                ):
+                    # These tools choose a scope, so their client keeps the parent: a token minted from the
+                    # narrowed one could neither widen the projects nor leave read-only.
+                    config, _ = await self._resolve_local_tokens(
+                        config, dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+                    )
+                else:
+                    config, scope = await self._resolve_local_tokens(config, scope, anonymous=anonymous)
                 # _resolve_local_tokens re-mints a near-expiry scoped_token for OAuth/deployed
                 # sessions too (not just local ones) -- persist the refresh to the OAuth session row
                 # immediately, so it's not silently re-attempted (and re-written) on every single
@@ -814,6 +893,18 @@ class SessionStateMiddleware(fmw.Middleware):
                     and server_state.session_store is not None
                 ):
                     await persist_scoped_token(server_state.session_store, oauth_session_id, scope)
+                # Keep a re-minted token, unless another scope was confirmed while it was minted. A request which
+                # went on without one changes nothing, so the next one tries again.
+                if (
+                    conversation_scope is not None
+                    and scope is not None
+                    and scope is not conversation_scope
+                    and scope.scoped_token is not None
+                    and conversation is not None
+                    and conversation.get(SCOPE_KEY) is conversation_scope
+                ):
+                    conversation[SCOPE_KEY] = scope
+                    conversation[SCOPE_CREDENTIAL_KEY] = credential_fingerprint(credential)
 
             if anonymous:
                 credential_unchanged(config, anonymous_credential)
@@ -847,6 +938,8 @@ class SessionStateMiddleware(fmw.Middleware):
             )
             if scope is not None:
                 state[SCOPE_KEY] = scope
+            if conversation is not None:
+                state[SCOPE_CREDENTIAL_KEY] = credential_fingerprint(credential)
             if kai_stored:
                 state[KAI_STORED_SCOPE_KEY] = True
             if writes_refused:
@@ -940,16 +1033,17 @@ class SessionStateMiddleware(fmw.Middleware):
         the parameter always costs nothing when unused and is what lets the caller learn about it
         before ever calling `set_project_scope`.
 
-        Skipped entirely when this session's transport persists `ctx.session.state` across requests
-        (stdio, or streamable-http with `--no-stateless-http`) -- there, `on_request` reuses the
-        already-confirmed scope straight from that state, so `scope_token` is dead weight.
+        Skipped entirely where the server keeps the scope of the conversation itself (see
+        `conversation_state`), so `scope_token` is dead weight there.
         """
         tools = await call_next(context)
         ctx = getattr(context, 'fastmcp_context', None)
+        # A caller with no credential carries a project handle in `scope_token` itself (see `remember_scope`).
         if (
             ctx is not None
             and isinstance(ctx, Context)
-            and ServerState.from_context(ctx).runtime_info.session_state_persists
+            and conversation_state(ctx) is not None
+            and ctx.session.state.get(SCOPE_CREDENTIAL_KEY) is not None
         ):
             return tools
         patched: list[Tool] = []
@@ -1189,16 +1283,11 @@ class SessionStateMiddleware(fmw.Middleware):
 
     @staticmethod
     def _read_persisted_local_scope(ctx: Context) -> 'SessionScope | None':
-        """The scope confirmed by an earlier ``set_project_scope`` call on this same, still-live
-        ``ctx.session`` -- only ever meaningful when the transport pins one session object across
-        requests (see ``ServerRuntimeInfo.session_state_persists``); callers must check that first.
+        """The scope confirmed by an earlier ``set_project_scope`` call of this conversation, where the server keeps
+        one (see ``conversation_state``).
         """
-        # Real session objects (e.g. MiddlewareServerSession) have no `.state` attribute at all
-        # until this middleware sets one on a prior request -- getattr, not direct access.
-        state = getattr(ctx.session, 'state', None)
-        if not isinstance(state, dict):
-            return None
-        scope = state.get(SCOPE_KEY)
+        conversation = conversation_state(ctx)
+        scope = conversation.get(SCOPE_KEY) if conversation is not None else None
         return scope if isinstance(scope, SessionScope) else None
 
     @classmethod
@@ -1362,6 +1451,52 @@ class SessionStateMiddleware(fmw.Middleware):
         return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
 
     @classmethod
+    async def _parent_credential(cls, config: Config, *, anonymous: bool, refresh: bool) -> str | None:
+        """The credential this request's tokens are minted from: the stored login of a local programmatic session,
+        as in `_resolve_local_tokens`, else the one the request presented.
+
+        :param refresh: False for /list requests, which make no Connection auth round-trips.
+        """
+        if refresh and not anonymous and cls._is_local_programmatic(config):
+            with contextlib.suppress(RuntimeError):
+                return await get_access_token(cast(str, config.storage_api_url))
+        # A local server mints from the programmatic token, which may be the bearer beside a Legacy Storage token.
+        if not deployed_sa_token_path():
+            for token in (config.storage_token, config.bearer_token):
+                if is_programmatic_token(token):
+                    return strip_bearer(cast(str, token))
+        return strip_bearer(config.storage_token) if config.storage_token else None
+
+    @classmethod
+    async def _mint_for_credential(
+        cls,
+        context: fmw.MiddlewareContext[Any],
+        config: Config,
+        scope: SessionScope,
+        credential: str | None,
+    ) -> SessionScope:
+        """Mints this credential's own token for the scope of the conversation. Without one the request goes on with
+        the credential itself, narrowed per request to the projects of the scope. A credential which has ended is
+        refused here, except for the tools that choose a scope again.
+        """
+        try:
+            if not credential:
+                raise ValueError('The request presents no credential.')
+            minted = await exchange_scoped_token(
+                cast(str, config.storage_api_url),
+                subject_token=credential,
+                project_ids=scope.project_ids,
+                read_only=scope.read_only,
+            )
+        except Exception as e:
+            LOG.warning(f'Could not mint a scoped token for another credential of a conversation: {e}')
+            recovering = context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS
+            if not recovering and (ended := _ended_credential_error(e)):
+                raise ended from e
+            return scope
+        return cls._with_minted_token(scope, minted)
+
+    @classmethod
     async def _resolve_local_tokens(
         cls, config: Config, scope: 'SessionScope | None', *, anonymous: bool = False
     ) -> 'tuple[Config, SessionScope | None]':
@@ -1444,8 +1579,12 @@ class SessionStateMiddleware(fmw.Middleware):
                         )
                         scope = cls._with_minted_token(scope, minted)
                     except Exception as e:
-                        # Don't break the session if re-minting fails; fall back to the parent token.
                         LOG.warning(f'Could not refresh the scoped token; using the parent token: {e}', exc_info=True)
+                        if ended := _ended_credential_error(e):
+                            raise ended from e
+                        # A project lost since the token was minted fails every renewal, so a refusal here would end
+                        # all calls. The request stays within the projects of the scope, and a read-only scope is
+                        # enforced by the clients of this server.
                         scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                 token = scope.scoped_token or parent
 
