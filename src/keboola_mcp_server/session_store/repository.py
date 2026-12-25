@@ -191,6 +191,20 @@ class SessionStore(Protocol):
         scoped_expires_at: datetime | None,
     ) -> None: ...
 
+    async def update_scoped_token(
+        self,
+        session_id: str,
+        *,
+        project_ids: list[int],
+        read_only: bool,
+        confirmed: bool,
+        scoped_token: str | None,
+        scoped_expires_at: datetime | None,
+    ) -> None:
+        """Replaces the scoped token, only while the session holds the scope given by `project_ids`,
+        `read_only` and `confirmed`."""
+        ...
+
     async def set_kbc_refresh_expires_at(self, session_id: str, expires_at: datetime) -> None:
         """Records when Connection stops accepting the session's refresh token. The ceiling is fixed at sign-in
         and refresh does not extend it, so this is written once per session."""
@@ -384,6 +398,32 @@ class PostgresSessionStore:
             SET scope_project_ids = $2, scope_read_only = $3, scope_confirmed = $4,
                 scope_scoped_token_enc = $5, scope_scoped_expires_at = $6, updated_at = now()
             WHERE id = $1
+            """,
+            session_id,
+            project_ids,
+            read_only,
+            confirmed,
+            crypto.encrypt(scoped_token.encode('utf-8'), self._key) if scoped_token is not None else None,
+            scoped_expires_at,
+        )
+
+    @guard_db_errors
+    async def update_scoped_token(
+        self,
+        session_id: str,
+        *,
+        project_ids: list[int],
+        read_only: bool,
+        confirmed: bool,
+        scoped_token: str | None,
+        scoped_expires_at: datetime | None,
+    ) -> None:
+        pool = await self._get_pool()
+        await pool.execute(
+            """
+            UPDATE oauth_sessions
+            SET scope_scoped_token_enc = $5, scope_scoped_expires_at = $6, updated_at = now()
+            WHERE id = $1 AND scope_project_ids = $2 AND scope_read_only = $3 AND scope_confirmed = $4
             """,
             session_id,
             project_ids,
