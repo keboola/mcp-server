@@ -1232,3 +1232,57 @@ async def test_a_narrowing_is_remembered_for_five_minutes(
     monkeypatch.setattr('time.time', lambda: later)
 
     assert (await server.call(**request)).scope.project_ids == project_ids
+
+
+@pytest.mark.asyncio
+async def test_a_second_loss_is_found_while_the_first_is_remembered(connection: _Connection, deployed_path) -> None:
+    connection.members = {83, 90}
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_at_parent')
+    assert (await server.call(**request)).scope.project_ids == [83, 90]
+
+    # 7 can be reached and was never chosen.
+    connection.members = {7, 90}
+    connection.minted.clear()
+    answer = await server.call(**request)
+
+    assert answer.scope.project_ids == [90]
+    assert [ids for ids, _ in connection.minted] == [[83, 90], CONFIRMED, [90]]
+
+
+@pytest.mark.parametrize(
+    ('members', 'introspection_refused'),
+    [({83, 90}, False), (set(), False), ({83, 90}, True)],
+    ids=['narrowed', 'none_left', 'cannot_list'],
+)
+@pytest.mark.asyncio
+async def test_a_renewal_which_spans_a_new_choice_is_not_remembered(
+    connection: _Connection, members: set[int], introspection_refused: bool
+) -> None:
+    connection.members = set(members)
+    connection.introspection_refused = introspection_refused
+    renewals = ScopeRenewals()
+    key = renewals.key(STACK, 'kbc_at_parent', CONFIRMED, False)
+    listed = asyncio.Event()
+    chosen = asyncio.Event()
+
+    async def _mint(ids: list[int]) -> ScopedToken:
+        return await connection.exchange(STACK, subject_token='kbc_at_parent', project_ids=ids, read_only=False)
+
+    async def _introspect() -> Introspection:
+        try:
+            return await connection.introspect(STACK, subject_token='kbc_at_parent')
+        finally:
+            listed.set()
+            await chosen.wait()
+
+    slow = asyncio.create_task(renewals.renew(key, CONFIRMED, mint=_mint, introspect=_introspect))
+    await listed.wait()
+    connection.members = set(CONFIRMED)
+    renewals.forget(CONFIRMED)
+    chosen.set()
+    await asyncio.gather(slow, return_exceptions=True)
+
+    later = await renewals.renew(key, CONFIRMED, mint=_mint, introspect=_introspect)
+
+    assert (later.project_ids, later.narrowed) == (CONFIRMED, False)
