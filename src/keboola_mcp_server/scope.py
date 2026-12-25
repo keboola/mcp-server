@@ -327,7 +327,6 @@ class ReadOnlyTokenCache:
             token = self._tokens.get(key)
             if token is not None and set(token.project_ids) == set(project_ids) and self._is_fresh(token):
                 return token
-            self._tokens.pop(key, None)
             projects = frozenset(project_ids)
             # A mint that failed while this call waited answers it too; a later one tries again.
             if state.failures != failures_before and state.failure is not None and state.failure[0] == projects:

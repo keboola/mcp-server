@@ -1286,3 +1286,22 @@ async def test_a_renewal_which_spans_a_new_choice_is_not_remembered(
     later = await renewals.renew(key, CONFIRMED, mint=_mint, introspect=_introspect)
 
     assert (later.project_ids, later.narrowed) == (CONFIRMED, False)
+
+
+@pytest.mark.asyncio
+async def test_a_kai_conversation_keeps_its_narrowed_token_when_all_projects_are_asked_again(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection.members = {83, 90}
+    # A session limited to chosen projects still lists a lost one, so the stored scope can be read.
+    connection.pinned = True
+    server, _ = _kai(monkeypatch, connection, list(CONFIRMED))
+    await server.call(**_KAI_REQUEST)
+
+    # Past the memory of the narrowing, within the life of the token.
+    later = time.time() + 301
+    monkeypatch.setattr('time.time', lambda: later)
+    answer = await server.call(**_KAI_REQUEST)
+
+    assert answer.scope.project_ids == [83, 90]
+    assert connection.minted == [(CONFIRMED, True), ([83, 90], True), (CONFIRMED, True)]
