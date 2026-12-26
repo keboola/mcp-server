@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import dataclasses
+import json
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -23,9 +24,20 @@ from keboola_mcp_server.config import Config, ServerRuntimeInfo
 from keboola_mcp_server.mcp import ScopeNoticeMiddleware, ServerState, SessionStateMiddleware
 from keboola_mcp_server.multiproject import MultiProjectMiddleware
 from keboola_mcp_server.oauth import ProxyAccessToken
-from keboola_mcp_server.scope import SCOPE_KEY, SessionScope, resolve_scope_binding_aad, resolve_scope_key
+from keboola_mcp_server.preview import preview_config_diff
+from keboola_mcp_server.scope import (
+    READ_ONLY_TOKEN_LIMIT_REFUSAL,
+    SCOPE_KEY,
+    ReadOnlyTokenCache,
+    SessionScope,
+    ensure_read_only_token,
+    exchange_grant,
+    resolve_scope_binding_aad,
+    resolve_scope_key,
+)
 from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
 from keboola_mcp_server.server import create_server
+from keboola_mcp_server.session_store.kai_scope import KaiScope
 from keboola_mcp_server.tools.project import set_project_scope
 
 STACK = 'https://connection.test.keboola.com'
@@ -543,6 +555,77 @@ async def test_a_write_naming_no_project_says_how_to_go_on_after_a_narrowing(
     assert named.project == '90'
 
 
+@pytest.mark.parametrize('method', ['tools/call', 'tools/list'])
+@pytest.mark.parametrize('scoped_token', ['kbc_at_stale', None], ids=['expired_token', 'no_token_read_only'])
+@pytest.mark.asyncio
+async def test_with_assertions_the_token_of_the_projects_left_is_exchanged(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, method: str, scoped_token: str | None
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    exchanged: list[str] = []
+
+    def _grant(broker, scope, *, parent_token):
+        exchanged.append(scope.scoped_token or parent_token)
+        return exchange_grant(broker, scope, parent_token=parent_token)
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_grant', _grant)
+    # The first of the scope, its active project, is the lost one.
+    connection.members = {83, 90}
+    sessions = _Sessions(read_only=scoped_token is None)
+    sessions.token = scoped_token
+    if scoped_token is None:
+        sessions.expires_at = None
+    server = _Deployed(sessions)
+
+    answer = await server.call(method=method)
+
+    assert answer.scope.project_ids == [83, 90]
+    assert answer.project == '83'
+    assert exchanged == [answer.scope.scoped_token]
+    assert connection.minted[-1] == ([83, 90], sessions.read_only)
+    if method == 'tools/call':
+        assert sessions.project_ids == [83, 90]
+        assert len(answer.notices) == 1
+    else:
+        assert sessions.project_ids == CONFIRMED
+
+
+@pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
+@pytest.mark.asyncio
+async def test_with_assertions_and_no_project_left_the_scope_tools_run_without_the_expired_token(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    exchanged: list[str | None] = []
+
+    def _grant(broker, scope, *, parent_token):
+        exchanged.append(scope.scoped_token)
+        return exchange_grant(broker, scope, parent_token=parent_token)
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_grant', _grant)
+    connection.members = set()
+    sessions = _Sessions(read_only=read_only)
+    server = _Deployed(sessions)
+
+    with pytest.raises(NoProjectLeftError):
+        await server.call()
+    connection.members = {90}
+    await server.call('set_project_scope', choose=[90])
+
+    assert exchanged == [None]
+    assert sessions.project_ids == [90]
+
+    after = await server.call()
+
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'
+    assert exchanged[-1] == after.scope.scoped_token
+
+
 def _resent(server: '_Deployed', parent: str, *, read_only: bool = False) -> dict:
     """The request of a caller who keeps the scope itself, with an expired scoped token."""
     scope_token = SessionScope(
@@ -591,10 +674,160 @@ async def test_the_notice_survives_a_failure_to_build_the_client(
     assert 'no client' not in str(failure.value)
 
 
+@pytest.mark.parametrize('parent', ['kbc_at_parent', 'kbc_pat_parent'], ids=['session', 'pat'])
+@pytest.mark.parametrize(
+    ('failure', 'read_only', 'expected'),
+    [
+        (_refusal(500), False, 'parent'),
+        (_refusal(500), True, 'refused'),
+        (None, False, 'narrowed'),
+        (None, True, 'narrowed'),
+    ],
+    ids=['outage_writable', 'outage_read_only', 'lost_writable', 'lost_read_only'],
+)
+@pytest.mark.asyncio
+async def test_with_assertions_an_expired_scoped_token_is_never_exchanged(
+    connection: _Connection,
+    deployed_path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent: str,
+    failure: Exception | None,
+    read_only: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    monkeypatch.setattr('keboola_mcp_server.scope.list_pat_projects', connection.list_pat)
+    grants: list = []
+
+    def _grant(broker, scope, *, parent_token):
+        grants.append(exchange_grant(broker, scope, parent_token=parent_token))
+        return grants[-1]
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_grant', _grant)
+    connection.members = {83, 90}
+    connection.failure = failure
+    server = _Deployed(None)
+
+    answer = await server.call(**_resent(server, parent, read_only=read_only))
+
+    credential = grants[-1].credential
+    assert credential != 'kbc_at_stale'
+    if expected == 'parent':
+        assert credential == parent
+    elif expected == 'refused':
+        assert credential is None
+        assert grants[-1].refusal
+    else:
+        assert credential == answer.scope.scoped_token
+        assert answer.scope.project_ids == [83, 90]
+    assert answer.scope.read_only is read_only
+
+
 @pytest.mark.asyncio
 async def test_a_personal_access_token_with_no_project_left_chooses_by_id(
     connection: _Connection, deployed_path
 ) -> None:
+    connection.members = set()
+    server = _Deployed(None)
+    request = _resent(server, 'kbc_pat_parent')
+    with pytest.raises(NoProjectLeftError, match='ids of other projects'):
+        await server.call(**request)
+
+    connection.members = {90}
+    chosen = await server.call('set_project_scope', choose=[90], **request)
+    after = await server.call(headers=request['headers'], arguments={'scope_token': chosen.scope_token})
+
+    assert after.scope.project_ids == [90]
+    assert after.project == '90'
+
+
+@pytest.mark.parametrize(
+    ('members', 'failure', 'named', 'project'),
+    [
+        ({83, 90}, None, None, '83'),
+        (set(), None, None, None),
+        ({83, 90}, None, '18', None),
+        ({83, 90}, None, '90', '90'),
+        ({83, 90}, _refusal(500), None, 'not_renewed'),
+    ],
+    ids=['the_active_one_lost', 'all_lost', 'the_lost_one_named', 'a_kept_one_named', 'connection_fails'],
+)
+@pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
+@pytest.mark.asyncio
+async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
+    connection: _Connection,
+    deployed_path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
+    members: set[int],
+    failure: Exception | None,
+    named: str | None,
+    project: str | None,
+) -> None:
+    class _Built(Exception):
+        pass
+
+    built: list[str | None] = []
+
+    async def _build(config, *_args, **_kwargs):
+        built.append(config.project_id)
+        raise _Built()
+
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', _build)
+    connection.members = members
+    connection.failure = failure
+    sessions = _Sessions(read_only=read_only)
+    server_state = _Deployed(sessions).server_state
+    body = {'toolName': 'update_config', 'toolParams': {'component_id': 'c', 'configuration_id': '1'}}
+
+    async def _receive() -> dict:
+        return {'type': 'http.request', 'body': json.dumps(body).encode()}
+
+    request = Request(
+        {
+            'type': 'http',
+            'headers': [(b'x-kbc-projectid', named.encode())] if named else [],
+            'user': AuthenticatedUser(sessions.access_token()),
+            'app': SimpleNamespace(state=SimpleNamespace(server_state=server_state)),
+        },
+        _receive,
+    )
+
+    if project == 'not_renewed' and read_only:
+        # Nothing bounds a read-only scope without its token.
+        response = await preview_config_diff(request)
+        assert response.status_code == 403
+        assert built == []
+    elif project == 'not_renewed':
+        with pytest.raises(_Built):
+            await preview_config_diff(request)
+        assert built == ['18']
+    elif project is None:
+        response = await preview_config_diff(request)
+        assert response.status_code == 403
+        assert (b'outside the confirmed scope' if named else b'set_project_scope') in response.body
+        assert built == []
+    else:
+        with pytest.raises(_Built):
+            await preview_config_diff(request)
+        assert built == [project]
+    assert len(connection.minted) <= 2
+    assert sessions.project_ids == CONFIRMED
+    assert sessions.token == 'kbc_at_stale'
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_a_personal_access_token_with_no_project_left_chooses_by_id(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.list_pat_projects', connection.list_pat)
     connection.members = set()
     server = _Deployed(None)
     request = _resent(server, 'kbc_pat_parent')
@@ -891,6 +1124,126 @@ async def test_a_local_request_which_finds_the_loss_is_built_for_a_project_left(
     assert answer.project == '83'
 
 
+def _kai(monkeypatch: pytest.MonkeyPatch, connection: _Connection, ids: list[int]) -> tuple['_Deployed', AsyncMock]:
+    """A server with assertions on, whose Kai store holds a read-only scope."""
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    store = AsyncMock()
+    store.get.return_value = KaiScope(ids, True, True)
+    server = _Deployed(None)
+    server.server_state = dataclasses.replace(server.server_state, kai_scope_store=store)
+    return server, store
+
+
+_KAI_REQUEST = {'headers': {'X-StorageApi-Token': 'kbc_at_parent', 'X-Conversation-Id': 'c1'}}
+
+
+@pytest.mark.parametrize('members', [{18, 83}, {18, 83, 90}], ids=['one_lost', 'none_lost'])
+@pytest.mark.parametrize('asked', [18, 83])
+@pytest.mark.asyncio
+async def test_a_reordered_scope_is_answered_by_the_project_asked_for(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, asked: int, members: set[int]
+) -> None:
+    connection.members = members
+    # A session limited to chosen projects still lists a lost one, so the stored scope can be read.
+    connection.pinned = True
+    server, store = _kai(monkeypatch, connection, list(CONFIRMED))
+    await server.call('get_project_info', arguments={'project_id': 18}, dispatch=True, **_KAI_REQUEST)
+    store.get.return_value = KaiScope([83, 18, 90], True, True)
+
+    answer = await server.call('get_project_info', arguments={'project_id': asked}, dispatch=True, **_KAI_REQUEST)
+
+    assert answer.scope.project_ids == [p for p in [83, 18, 90] if p in members]
+    assert answer.project == str(asked)
+
+
+@pytest.mark.asyncio
+async def test_a_kai_conversation_reuses_the_token_of_the_projects_left(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection.members = {83, 90}
+    # A session limited to chosen projects still lists a lost one, so the stored scope can be read.
+    connection.pinned = True
+    server, _ = _kai(monkeypatch, connection, list(CONFIRMED))
+
+    answers = [await server.call(**_KAI_REQUEST) for _ in range(3)]
+
+    assert connection.minted == [(CONFIRMED, True), ([83, 90], True)]
+    assert [answer.scope.project_ids for answer in answers] == [[83, 90]] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_refused_narrowed_read_only_token_is_not_handed_out_again(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    connection.members = {83, 90}
+    cache = ReadOnlyTokenCache()
+    shared = {
+        'parent_token': 'kbc_at_parent',
+        'storage_api_url': STACK,
+        'cache': cache,
+        'conversation_id': 'c',
+        'renewals': ScopeRenewals(),
+    }
+    first = await ensure_read_only_token(SessionScope(CONFIRMED, read_only=True), **shared)
+
+    # What the assertion broker does when Connection refuses the token.
+    cache.discard(cache.key(STACK, 'c', 'kbc_at_parent'), first.scoped_token)
+    second = await ensure_read_only_token(SessionScope(CONFIRMED, read_only=True), **shared)
+
+    assert second.scoped_token != first.scoped_token
+    assert (second.project_ids, second.narrowed) == ([83, 90], True)
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_personal_access_token_with_no_token_chooses_by_id(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.list_pat_projects', connection.list_pat)
+    connection.members = set()
+
+    with pytest.raises(NoProjectLeftError) as error:
+        await ensure_read_only_token(
+            SessionScope(CONFIRMED, read_only=True),
+            parent_token='kbc_pat_x',
+            storage_api_url=STACK,
+            renewals=ScopeRenewals(),
+        )
+
+    assert 'ids of other projects' in str(error.value)
+    assert 'get_accessible_projects' not in str(error.value)
+    assert 'read_only=true' in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_token_minted_for_another_order_keeps_the_order_of_the_scope(
+    connection: _Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    connection.members = {18, 83}
+    cache = ReadOnlyTokenCache()
+    shared = {
+        'parent_token': 'kbc_at_parent',
+        'storage_api_url': STACK,
+        'cache': cache,
+        'conversation_id': 'c',
+        'renewals': ScopeRenewals(),
+    }
+    narrowed = await ensure_read_only_token(SessionScope([83, 18, 90], read_only=True), **shared)
+    cache.discard(cache.key(STACK, 'c', 'kbc_at_parent'), narrowed.scoped_token)
+    other = await ensure_read_only_token(SessionScope([18, 83], read_only=True), **shared)
+
+    again = await ensure_read_only_token(SessionScope([83, 18, 90], read_only=True), **shared)
+
+    assert again.scoped_token == other.scoped_token
+    assert again.project_ids == [83, 18]
+
+
 @pytest.mark.parametrize(
     ('after', 'project_ids'), [(299, [83, 90]), (301, CONFIRMED)], ids=['remembered', 'asked_again']
 )
@@ -962,3 +1315,220 @@ async def test_a_renewal_which_spans_a_new_choice_is_not_remembered(
     later = await renewals.renew(key, CONFIRMED, mint=_mint, introspect=_introspect)
 
     assert (later.project_ids, later.narrowed) == (CONFIRMED, False)
+
+
+@pytest.mark.asyncio
+async def test_a_kai_conversation_keeps_its_narrowed_token_when_all_projects_are_asked_again(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection.members = {83, 90}
+    # A session limited to chosen projects still lists a lost one, so the stored scope can be read.
+    connection.pinned = True
+    server, _ = _kai(monkeypatch, connection, list(CONFIRMED))
+    await server.call(**_KAI_REQUEST)
+
+    # Past the memory of the narrowing, within the life of the token.
+    later = time.time() + 301
+    monkeypatch.setattr('time.time', lambda: later)
+    answer = await server.call(**_KAI_REQUEST)
+
+    assert answer.scope.project_ids == [83, 90]
+    assert connection.minted == [(CONFIRMED, True), ([83, 90], True), (CONFIRMED, True)]
+
+
+@pytest.fixture
+def assertions(monkeypatch: pytest.MonkeyPatch, connection: _Connection) -> list:
+    """Assertions on; returns the grant of every request."""
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', connection.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', connection.introspect)
+    grants: list = []
+
+    def _grant(broker, scope, *, parent_token):
+        grants.append(exchange_grant(broker, scope, parent_token=parent_token))
+        return grants[-1]
+
+    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_grant', _grant)
+    return grants
+
+
+@pytest.fixture
+def branches(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """The branch each client would be built for; the lookup itself needs a Storage API."""
+    built: list[str | None] = []
+    create = SessionStateMiddleware.create_session_state
+
+    async def _create(config, *args, **kwargs):
+        built.append(config.branch_id)
+        return await create(dataclasses.replace(config, branch_id=None), *args, **kwargs)
+
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', staticmethod(_create))
+    return built
+
+
+_BRANCH = {'X-Branch-Id': '123'}
+
+
+@pytest.mark.parametrize(
+    ('members', 'read_only', 'failure'),
+    [(set(), False, None), (set(), True, None), (set(CONFIRMED), True, _refusal(500))],
+    ids=['all_lost_writable', 'all_lost_read_only', 'no_read_only_token'],
+)
+@pytest.mark.parametrize('tool', ['get_accessible_projects', 'set_project_scope'])
+@pytest.mark.asyncio
+async def test_with_assertions_the_scope_tools_need_no_branch_when_nothing_can_be_sent(
+    connection: _Connection,
+    deployed_path,
+    assertions: list,
+    branches: list[str | None],
+    tool: str,
+    members: set[int],
+    read_only: bool,
+    failure: Exception | None,
+) -> None:
+    connection.members, connection.failure = members, failure
+
+    await _Deployed(_Sessions(read_only=read_only)).call(tool, headers=_BRANCH)
+
+    assert branches == [None]
+
+
+@pytest.mark.parametrize(
+    ('switch', 'members', 'tool', 'branch'),
+    [
+        ('true', set(), 'create_project', None),
+        ('true', set(CONFIRMED), 'set_project_scope', '123'),
+        ('true', set(CONFIRMED), 'get_buckets', '123'),
+        ('false', set(), 'set_project_scope', '123'),
+    ],
+    ids=['creating_with_none_left', 'scope_tool', 'other_tool', 'switch_off'],
+)
+@pytest.mark.asyncio
+async def test_the_branch_of_a_request_is_kept_otherwise(
+    connection: _Connection,
+    deployed_path,
+    assertions: list,
+    branches: list[str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+    members: set[int],
+    tool: str,
+    branch: str | None,
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', switch)
+    connection.members = members
+
+    await _Deployed(_Sessions()).call(tool, headers=_BRANCH)
+
+    assert branches == [branch]
+
+
+@pytest.mark.parametrize(
+    ('tool', 'branch'),
+    [('get_accessible_projects', None), ('set_project_scope', None), ('get_buckets', '123')],
+)
+@pytest.mark.asyncio
+async def test_with_assertions_a_session_with_no_scope_chooses_one_on_a_branch(
+    connection: _Connection,
+    deployed_path,
+    assertions: list,
+    branches: list[str | None],
+    tool: str,
+    branch: str | None,
+) -> None:
+    sessions = _Sessions()
+    token = sessions.access_token().model_copy(
+        update={
+            'scope_project_ids': None,
+            'scope_confirmed': False,
+            'scope_scoped_token': None,
+            'scope_scoped_expires_at': None,
+        }
+    )
+    sessions.access_token = lambda: token
+
+    await _Deployed(sessions).call(tool, headers=_BRANCH)
+
+    assert branches == [branch]
+
+
+async def _conversation_with_another_credential(read_only: bool = False) -> tuple['_Deployed', dict[str, str]]:
+    """A conversation whose scope was chosen with one credential and which now presents another one."""
+    server = _Deployed(None)
+    server.server_state = ServerState(
+        config=Config(storage_api_url=STACK), runtime_info=ServerRuntimeInfo(transport='stdio')
+    )
+    server.server_state.stdio_conversation[SCOPE_KEY] = SessionScope(
+        project_ids=CONFIRMED,
+        read_only=read_only,
+        confirmed=True,
+        scoped_token='kbc_at_scoped_of_another',
+        scoped_expires_at=time.time() + 3600,
+    )
+    return server, {'X-StorageApi-Token': 'kbc_at_parent'}
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_another_credential_with_no_project_left_chooses_again(
+    connection: _Connection, deployed_path, assertions: list, branches: list[str | None]
+) -> None:
+    connection.members = set()
+    server, headers = await _conversation_with_another_credential()
+
+    answer = await server.call('set_project_scope', headers=headers | _BRANCH)
+
+    assert branches == [None]
+    assert answer.project is None
+
+
+@pytest.mark.parametrize('status', [429, 500])
+@pytest.mark.parametrize('method', ['tools/call', 'tools/list'])
+@pytest.mark.parametrize('held_by', ['session', 'conversation'])
+@pytest.mark.asyncio
+async def test_with_assertions_a_read_only_scope_is_renewed_once_in_a_request(
+    connection: _Connection, deployed_path, assertions: list, held_by: str, method: str, status: int
+) -> None:
+    connection.failure = _refusal(status)
+    if held_by == 'session':
+        server, headers = _Deployed(_Sessions(read_only=True)), {}
+    else:
+        server, headers = await _conversation_with_another_credential(read_only=True)
+        if method == 'tools/list':
+            server.server_state.stdio_conversation[SCOPE_KEY] = dataclasses.replace(
+                server.server_state.stdio_conversation[SCOPE_KEY], scoped_expires_at=time.time() - 1
+            )
+
+    await server.call(method=method, headers=headers)
+
+    assert len(connection.minted) == 1
+    assert assertions[-1].credential is None
+    assert (assertions[-1].refusal == READ_ONLY_TOKEN_LIMIT_REFUSAL) is (status == 429)
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_a_scope_with_no_token_and_no_project_left_refuses_other_tools(
+    connection: _Connection, deployed_path, assertions: list
+) -> None:
+    connection.members = set()
+    sessions = _Sessions(read_only=True)
+    sessions.token = sessions.expires_at = None
+
+    with pytest.raises(NoProjectLeftError):
+        await _Deployed(sessions).call()
+
+    assert assertions == []
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_choosing_a_scope_neither_rewrites_nor_reports_the_old_one(
+    connection: _Connection, deployed_path, assertions: list
+) -> None:
+    connection.members = {83, 90}
+    sessions = _Sessions(read_only=True)
+    sessions.token = sessions.expires_at = None
+
+    answer = await _Deployed(sessions).call('set_project_scope')
+
+    assert answer.scope.project_ids == [83, 90]
+    assert answer.notices == []
+    assert sessions.project_ids == CONFIRMED

@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse, Response
 
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, get_authorization_config
 from keboola_mcp_server.clients import KeboolaClient
-from keboola_mcp_server.clients.auth_bridge import caller_credential
+from keboola_mcp_server.clients.auth_bridge import caller_credential, strip_bearer
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
 from keboola_mcp_server.mcp import (
     SESSION_EXPIRED_MESSAGE,
@@ -24,6 +24,7 @@ from keboola_mcp_server.mcp import (
     project_has_semantic_models,
 )
 from keboola_mcp_server.scope import KaiScopeUnreadable, ensure_read_only_token, exchange_grant
+from keboola_mcp_server.scope_renewal import NoProjectLeftError
 from keboola_mcp_server.tools import data_apps as data_app_tools
 from keboola_mcp_server.tools.components import tools as components_tools
 from keboola_mcp_server.tools.components.model import ConfigParamUpdate, TfParamUpdate
@@ -336,6 +337,7 @@ async def preview_config_diff(rq: Request) -> Response:
             # Only an expired or revoked token leaves the scope lookup as a status error.
             return JSONResponse(status_code=401, content={'message': SESSION_EXPIRED_MESSAGE})
         # As for a tool call, the confirmed scope bounds the project, not the caller's header.
+        requested_project = config.project_id
         if scope is not None and scope.project_ids:
             if not config.project_id:
                 config = dataclasses.replace(config, project_id=str(scope.active_project_id))
@@ -344,14 +346,48 @@ async def preview_config_diff(rq: Request) -> Response:
                     status_code=403,
                     content={'message': f'Project {config.project_id} is outside the confirmed scope of this session.'},
                 )
-        scope = await ensure_read_only_token(
-            scope,
-            parent_token=parent_token,
-            storage_api_url=cast(str, config.storage_api_url),
-            broker=broker,
-            cache=server_state.read_only_tokens,
-            conversation_id=config.conversation_id if SessionStateMiddleware._oauth_access_token(rq) is None else None,
-        )
+        # A project the person has lost is dropped for this preview. The kept scope is not rewritten, as only a
+        # tool call can tell the person.
+        renewed = scope
+        try:
+            if scope is not None and not scope.read_only and scope.scoped_token and scope.is_near_expiry:
+                try:
+                    renewed = SessionStateMiddleware._with_renewal(
+                        scope,
+                        await SessionStateMiddleware._renew_scope(
+                            server_state.scope_renewals,
+                            cast(str, config.storage_api_url),
+                            scope,
+                            strip_bearer(cast(str, config.storage_token)),
+                        ),
+                    )
+                except NoProjectLeftError:
+                    raise
+                except Exception as e:
+                    # As for a tool call: the preview goes on with the credential of the caller.
+                    LOG.warning(f'[preview_config_diff] Could not refresh the scoped token: {e}', exc_info=True)
+            renewed = await ensure_read_only_token(
+                renewed,
+                parent_token=parent_token,
+                storage_api_url=cast(str, config.storage_api_url),
+                broker=broker,
+                cache=server_state.read_only_tokens,
+                conversation_id=(
+                    config.conversation_id if SessionStateMiddleware._oauth_access_token(rq) is None else None
+                ),
+                renewals=server_state.scope_renewals,
+            )
+        except NoProjectLeftError as e:
+            return JSONResponse(status_code=403, content={'message': str(e)})
+        if scope is not None and renewed is not None and renewed.project_ids != scope.project_ids:
+            if requested_project is None:
+                config = dataclasses.replace(config, project_id=str(renewed.active_project_id))
+            elif requested_project not in {str(p) for p in renewed.project_ids}:
+                return JSONResponse(
+                    status_code=403,
+                    content={'message': f'Project {requested_project} is outside the confirmed scope of this session.'},
+                )
+        scope = renewed
         grant = exchange_grant(broker, scope, parent_token=parent_token)
         if grant.refusal is not None:
             return JSONResponse(status_code=403, content={'message': grant.refusal})

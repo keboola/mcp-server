@@ -18,16 +18,26 @@ import weakref
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 
 import httpx
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from keboola_mcp_server.auth_login import ScopedToken, exchange_scoped_token
+from keboola_mcp_server.auth_login import (
+    ScopedToken,
+    exchange_scoped_token,
+    introspect_token,
+    list_pat_projects,
+)
 from keboola_mcp_server.clients.assertion import AssertionBroker, AssertionGrant
-from keboola_mcp_server.clients.auth_bridge import is_programmatic_token, strip_bearer
+from keboola_mcp_server.clients.auth_bridge import (
+    is_personal_access_token,
+    is_programmatic_token,
+    strip_bearer,
+)
 from keboola_mcp_server.config import Config, deployed_sa_token_path
+from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
 from keboola_mcp_server.session_store.crypto import decrypt, encrypt, resolve_encryption_key
 
 if TYPE_CHECKING:
@@ -227,6 +237,11 @@ class SessionScope:
         return parent_token if self.read_only else None
 
     @property
+    def has_usable_token(self) -> bool:
+        """Whether the scope holds a scoped token which is not expired or about to."""
+        return self.scoped_token is not None and not self.is_near_expiry
+
+    @property
     def is_near_expiry(self) -> bool:
         if self.scoped_expires_at is None:
             return False
@@ -312,7 +327,6 @@ class ReadOnlyTokenCache:
             token = self._tokens.get(key)
             if token is not None and set(token.project_ids) == set(project_ids) and self._is_fresh(token):
                 return token
-            self._tokens.pop(key, None)
             projects = frozenset(project_ids)
             # A mint that failed while this call waited answers it too; a later one tries again.
             if state.failures != failures_before and state.failure is not None and state.failure[0] == projects:
@@ -353,6 +367,12 @@ READ_ONLY_SCOPE_UNBOUNDED_REFUSAL = (
 )
 
 
+def note_refused_mint(broker: AssertionBroker, error: Exception) -> None:
+    """Keeps why this request got no read-only token, when that is worth telling the caller."""
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
+        broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
+
+
 async def ensure_read_only_token(
     scope: SessionScope | None,
     *,
@@ -361,13 +381,18 @@ async def ensure_read_only_token(
     broker: AssertionBroker | None = None,
     cache: ReadOnlyTokenCache | None = None,
     conversation_id: str | None = None,
+    renewals: ScopeRenewals | None = None,
 ) -> SessionScope | None:
     """``scope`` with a read-only scoped token when it is read-only and holds none (a scope restored from a
     store that keeps no token, or an earlier failed exchange). Returned unchanged when the mint fails;
     `exchange_grant` then refuses it, naming the reason when `broker` was given one.
 
     With `cache` and `conversation_id` the token is reused by later requests of the conversation, until it
-    nears expiry, the scope changes or `broker` finds it refused."""
+    nears expiry, the scope changes or `broker` finds it refused.
+
+    With `renewals`, a project the person has lost is dropped from the returned scope.
+
+    :raises NoProjectLeftError: With `renewals`, none of the projects of the scope is left."""
     key = None
     if cache is not None and conversation_id:
         key = cache.key(storage_api_url, conversation_id, parent_token)
@@ -377,38 +402,63 @@ async def ensure_read_only_token(
         if key is not None:
             cache.discard(key)
         return scope
-    if scope.scoped_token or not is_programmatic_token(parent_token):
+    if scope.has_usable_token or not is_programmatic_token(parent_token):
         return scope
 
-    async def _mint() -> ScopedToken:
-        return await exchange_scoped_token(
-            storage_api_url,
-            subject_token=strip_bearer(parent_token),
-            project_ids=scope.project_ids,
-            read_only=True,
+    subject_token = strip_bearer(parent_token)
+
+    def _exchange(project_ids: list[int]) -> Awaitable[ScopedToken]:
+        return exchange_scoped_token(
+            storage_api_url, subject_token=subject_token, project_ids=project_ids, read_only=True
         )
 
+    async def _mint(project_ids: list[int]) -> ScopedToken:
+        if key is None:
+            return await _exchange(project_ids)
+        return await cache.get_or_mint(key, project_ids, functools.partial(_exchange, project_ids))
+
+    left = None
     try:
-        minted = await (_mint() if key is None else cache.get_or_mint(key, scope.project_ids, _mint))
+        if renewals is None:
+            minted = await _mint(scope.project_ids)
+        else:
+            renewal = await renewals.renew(
+                renewals.key(storage_api_url, subject_token, scope.project_ids, True),
+                scope.project_ids,
+                mint=_mint,
+                introspect=lambda: (list_pat_projects if is_personal_access_token(subject_token) else introspect_token)(
+                    storage_api_url, subject_token=subject_token
+                ),
+                personal_token=is_personal_access_token(subject_token),
+                read_only=True,
+            )
+            minted = renewal.token
+            if renewal.narrowed:
+                # In the order of the scope; a cached token may have been minted for another order.
+                left = renewal.project_ids
+    except NoProjectLeftError:
+        raise
     except Exception as e:
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
-        limited = isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
-        if limited and broker is not None:
-            broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
+        if broker is not None:
+            note_refused_mint(broker, e)
         return scope
     if not minted.read_only:
         LOG.warning('Asked for a read-only scoped token and got a writable one; not using it.')
         return scope
     if key is not None and broker is not None:
         broker.on_expired(minted.access_token, functools.partial(cache.discard, key, minted.access_token))
+    if left is not None:
+        scope = dataclasses.replace(scope, project_ids=left, narrowed=True)
     return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
 
 
 def exchange_grant(broker: AssertionBroker, scope: SessionScope | None, *, parent_token: str) -> AssertionGrant:
-    """THE one place that chooses which credential is exchanged for an assertion: the scoped token when the
-    scope holds one, never the writable parent of a read-only scope, the caller's credential otherwise."""
-    if scope is not None and scope.scoped_token:
-        return AssertionGrant(broker, credential=strip_bearer(scope.scoped_token))
+    """THE one place that chooses which credential is exchanged for an assertion: the scoped token while the
+    scope holds an unexpired one, never the writable parent of a read-only scope, the caller's credential
+    otherwise."""
+    if scope is not None and scope.has_usable_token:
+        return AssertionGrant(broker, credential=strip_bearer(cast(str, scope.scoped_token)))
     if scope is not None and scope.read_only:
         return AssertionGrant(broker, refusal=broker.read_only_refusal or READ_ONLY_SCOPE_UNBOUNDED_REFUSAL)
     return AssertionGrant(broker, credential=strip_bearer(parent_token))
