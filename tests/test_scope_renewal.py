@@ -1423,6 +1423,35 @@ async def test_the_branch_of_a_request_is_kept_otherwise(
     assert branches == [branch]
 
 
+@pytest.mark.parametrize(
+    ('tool', 'branch'),
+    [('get_accessible_projects', None), ('set_project_scope', None), ('get_buckets', '123')],
+)
+@pytest.mark.asyncio
+async def test_with_assertions_a_session_with_no_scope_chooses_one_on_a_branch(
+    connection: _Connection,
+    deployed_path,
+    assertions: list,
+    branches: list[str | None],
+    tool: str,
+    branch: str | None,
+) -> None:
+    sessions = _Sessions()
+    token = sessions.access_token().model_copy(
+        update={
+            'scope_project_ids': None,
+            'scope_confirmed': False,
+            'scope_scoped_token': None,
+            'scope_scoped_expires_at': None,
+        }
+    )
+    sessions.access_token = lambda: token
+
+    await _Deployed(sessions).call(tool, headers=_BRANCH)
+
+    assert branches == [branch]
+
+
 async def _conversation_with_another_credential(read_only: bool = False) -> tuple['_Deployed', dict[str, str]]:
     """A conversation whose scope was chosen with one credential and which now presents another one."""
     server = _Deployed(None)

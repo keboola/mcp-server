@@ -1158,11 +1158,14 @@ class SessionStateMiddleware(fmw.Middleware):
                     if no_project_left and scope is not None:
                         presented_scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                     grant = exchange_grant(broker, presented_scope, parent_token=parent_token)
-                # Building a client looks a branch up, which fails when nothing can be sent. The tools which
-                # choose a scope go without it.
+                # Building a client looks a branch up, which fails when nothing can be sent or no project is
+                # named. The tools which choose a scope go without it.
                 if context.method == 'tools/call' and (
                     (no_project_left and context.message.name in BOOTSTRAP_TOOLS)
-                    or (grant.refusal is not None and context.message.name in SCOPE_RECOVERY_TOOLS)
+                    or (
+                        (grant.refusal is not None or config.project_id is None)
+                        and context.message.name in SCOPE_RECOVERY_TOOLS
+                    )
                 ):
                     config = dataclasses.replace(config, branch_id=None)
 
