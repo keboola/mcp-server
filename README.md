@@ -291,7 +291,7 @@ To operate on a specific [Keboola development branch](https://help.keboola.com/c
 
 ### KEBOOLA_MCP_ASSERTION_ENABLED (Optional)
 
-Set in the environment of the server; no request header can set it. With `true`, `1` or `yes` the server exchanges the caller's credential for a short-lived assertion and sends only that to Keboola services. Unset, `false`, `0` or `no` leave it off; any other value stops the start. Turning it on needs a deployed server (`KBC_KUBERNETES_TOKEN_PATH` and `KBC_STORAGE_API_URL` of its own stack) and a stack which offers the exchange.
+Set in the environment of the server; no request header can set it. With `true`, `1` or `yes` the server exchanges the caller's credential for a short-lived assertion and sends only that to Keboola services. Connection's own sign-in endpoints (`/v1/auth`) still get the credential itself, and `create_oauth_url` is refused. Unset, `false`, `0` or `no` leave it off; any other value stops the start. Turning it on needs a deployed server (`KBC_KUBERNETES_TOKEN_PATH` and `KBC_STORAGE_API_URL` of its own stack) and a stack which offers the exchange.
 
 
 ### Installation
