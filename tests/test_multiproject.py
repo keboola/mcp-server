@@ -953,6 +953,7 @@ class TestActiveProjectReadOnlyGuard:
     def _ctx_with_client(scope: SessionScope, tool_name: str, read_only_tool: bool, client_readonly) -> tuple:
         client = MagicMock(spec=KeboolaClient)
         client.readonly = client_readonly
+        client.project_id = str(scope.active_project_id)
         client.legacy_storage_token = 'kbc_at_x'
         client.storage_api_url = 'https://connection.keboola.com'
         state: dict = {KeboolaClient.STATE_KEY: client, SCOPE_KEY: scope}
@@ -1013,6 +1014,61 @@ class TestActiveProjectReadOnlyGuard:
         assert captured_readonly == [True]
         # The active project keeps the session's workspace pin.
         assert swapped_workspace_ids == ['77']
+
+
+class TestActiveClientOfAnotherProject:
+    """A call never uses a base client which names another project than the one asked for."""
+
+    @pytest.mark.parametrize(
+        ('tool_name', 'read_only_tool', 'arguments'),
+        [
+            ('get_tables', True, {}),
+            ('get_project_info', True, {'project_id': 11}),
+            ('update_config', False, {}),
+        ],
+        ids=['fan_out_of_one', 'single_read', 'write'],
+    )
+    @pytest.mark.asyncio
+    async def test_swaps_to_the_project_asked_for(
+        self, mocker, tool_name: str, read_only_tool: bool, arguments: dict
+    ) -> None:
+        scope = SessionScope(project_ids=[11], confirmed=True)
+        context, state, client = TestActiveProjectReadOnlyGuard._ctx_with_client(
+            scope, tool_name, read_only_tool=read_only_tool, client_readonly=None
+        )
+        client.project_id = '22'
+        # A workspace pinned for the client's project, which is not the one asked for.
+        state[WorkspaceManager.STATE_KEY] = WorkspaceManager(MagicMock(spec=KeboolaClient), workspace_id='77')
+        context.message.arguments = dict(arguments)
+        swapped: list[tuple[int, object]] = []
+
+        async def fake_swap(
+            state_, server_state, storage_api_url, base_token, project_id, read_only, workspace_id, **_kwargs
+        ):
+            swapped.append((project_id, workspace_id))
+
+        mocker.patch.object(MultiProjectMiddleware, '_swap_project', new=AsyncMock(side_effect=fake_swap))
+
+        async def call_next(_):
+            return 'ok'
+
+        await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        assert swapped == [(11, None)]
+
+    @pytest.mark.asyncio
+    async def test_a_merge_request_tool_is_refused(self, mocker) -> None:
+        scope = SessionScope(project_ids=[11], confirmed=True)
+        context, _, client = TestActiveProjectReadOnlyGuard._ctx_with_client(
+            scope, 'merge_merge_request', read_only_tool=False, client_readonly=None
+        )
+        client.project_id = '22'
+        call_next = AsyncMock()
+
+        with pytest.raises(ToolError, match='not connected to project 11'):
+            await MultiProjectMiddleware().on_call_tool(context, call_next)
+
+        call_next.assert_not_called()
 
 
 class TestClientForProject:

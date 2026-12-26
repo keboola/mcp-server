@@ -675,3 +675,18 @@ async def test_forget_rejected_access_token_compares_before_deleting(
 @pytest.mark.asyncio
 async def test_forget_rejected_access_token_without_a_stored_session(creds_file: Path) -> None:
     assert await auth_login.forget_rejected_access_token(STACK, 'kbc_at_dead') is False
+
+
+@pytest.mark.asyncio
+async def test_list_pat_projects_joins_the_token_and_its_descendants() -> None:
+    def _handle(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ('GET', '/v1/auth/pat')
+        assert request.headers['Authorization'] == 'Bearer kbc_pat_x'
+        lost, held = {'id': 18, 'name': None, 'role': None}, {'id': 83, 'name': 'p83', 'role': None}
+        return httpx.Response(200, json={'items': [{'projects': [lost, held]}, {'projects': [held]}]})
+
+    listing = await auth_login.list_pat_projects(
+        'https://connection.test.keboola.com', subject_token='kbc_pat_x', transport=httpx.MockTransport(_handle)
+    )
+
+    assert [(p.id, p.name) for p in listing.projects] == [(18, None), (83, 'p83')]

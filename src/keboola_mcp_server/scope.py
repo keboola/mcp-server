@@ -192,6 +192,9 @@ class SessionScope:
     confirmed: bool = False
     """True once the user has explicitly chosen a scope via ``set_project_scope``. The default
     auto-leased scope is unconfirmed, which gates data tools until the user decides."""
+    narrowed: bool = False
+    """True once a lost membership has dropped projects. A write then names its project until the scope is chosen
+    again."""
     provisioned_session_id: str | None = None
     """The session-store row holding the credentials of a project provisioned by ``create_project``
     on a server with no local credential file (the deployed one) -- see the remote_agent_provisioning
@@ -433,6 +436,35 @@ async def persist_scoped_token(session_store: 'SessionStore', session_id: str, s
     the token was minted for. A scope confirmed meanwhile is kept."""
     await session_store.update_scoped_token(
         session_id,
+        project_ids=scope.project_ids,
+        read_only=scope.read_only,
+        confirmed=scope.confirmed,
+        scoped_token=scope.scoped_token,
+        scoped_expires_at=(
+            datetime.fromtimestamp(scope.scoped_expires_at, tz=timezone.utc)
+            if scope.scoped_expires_at is not None
+            else None
+        ),
+    )
+
+
+async def persist_narrowed_scope(
+    session_store: 'SessionStore',
+    session_id: str,
+    scope: SessionScope,
+    *,
+    previous_project_ids: list[int],
+    previous_expires_at: datetime | None,
+) -> bool:
+    """Writes a scope narrowed to the projects the person still has, with its token, onto the OAuth session row,
+    only while the row still holds `previous_project_ids` with the token expiring at `previous_expires_at`.
+
+    :return: True if this call changed the row.
+    """
+    return await session_store.narrow_scope(
+        session_id,
+        previous_project_ids=previous_project_ids,
+        previous_expires_at=previous_expires_at,
         project_ids=scope.project_ids,
         read_only=scope.read_only,
         confirmed=scope.confirmed,

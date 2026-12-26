@@ -65,6 +65,25 @@ def _active_client_honors_scope(state: dict[str, Any], scope: SessionScope) -> b
     return isinstance(client, KeboolaClient) and client.readonly is True
 
 
+def _built_for_another_project(state: dict[str, Any], project_id: int) -> bool:
+    """True when the base session client names a project, and it is not this one."""
+    client = state.get(KeboolaClient.STATE_KEY)
+    return (
+        isinstance(client, KeboolaClient)
+        and client.project_id is not None
+        and str(client.project_id) != str(project_id)
+    )
+
+
+def _active_client_serves(state: dict[str, Any], scope: SessionScope, target: int) -> bool:
+    """True when a call on `target` can use the base session client as it is."""
+    return (
+        target == scope.active_project_id
+        and not _built_for_another_project(state, target)
+        and _active_client_honors_scope(state, scope)
+    )
+
+
 class MultiProjectMiddleware(fmw.Middleware):
     """Fans a read-only tool call out across every project in the active multi-project scope.
 
@@ -108,6 +127,24 @@ class MultiProjectMiddleware(fmw.Middleware):
                 'whether to work across ALL of them or a subset. Then call "set_project_scope" '
                 '(no arguments = all projects, or pass the chosen project ids, optionally read_only=true). '
                 'This confirmation is required once per session.'
+            )
+
+        # After projects were dropped, the default project of a write may not be the one the caller has in mind.
+        if (
+            isinstance(scope, SessionScope)
+            and scope.narrowed
+            and name not in BOOTSTRAP_TOOLS
+            and (context.message.arguments or {}).get(PROJECT_ID_ARG) is None
+            and not is_read_only_tool(await ctx.fastmcp.get_tool(name))
+        ):
+            advice = (
+                'This tool takes no project_id, so call "set_project_scope" to choose the project it works on.'
+                if name in MERGE_REQUEST_SESSION_BOUND_TOOLS
+                else 'Pass project_id as one of them, or call "set_project_scope".'
+            )
+            raise ToolError(
+                f'Nothing was written, as projects were dropped from the scope. It now holds {scope.project_ids}. '
+                f'{advice}'
             )
 
         # No auto-leased scope (deployed / legacy) or a bootstrap/scope tool: pass through untouched.
@@ -174,7 +211,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         # project only — one call, that project's X-KBC-ProjectId, no per-project envelope.
         if len(targets) == 1:
             target = targets[0]
-            if target == scope.active_project_id and _active_client_honors_scope(state, scope):
+            if _active_client_serves(state, scope, target):
                 return await call_next(context)
             try:
                 await self._swap_project(
@@ -184,7 +221,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     base_token,
                     target,
                     scope.read_only,
-                    self._pinned_workspace_id(scope, original_workspace, target),
+                    self._pinned_workspace_id(scope, original_client, original_workspace, target),
                     resolution_subject=resolution_subject,
                     assertion=assertion,
                 )
@@ -204,7 +241,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                     base_token,
                     project_id,
                     scope.read_only,
-                    self._pinned_workspace_id(scope, original_workspace, project_id),
+                    self._pinned_workspace_id(scope, original_client, original_workspace, project_id),
                     resolution_subject=resolution_subject,
                     assertion=assertion,
                 )
@@ -298,7 +335,17 @@ class MultiProjectMiddleware(fmw.Middleware):
         else:
             target = self._resolve_single_target(scope, project_id)
 
-        if target is None or (target == scope.active_project_id and _active_client_honors_scope(state, scope)):
+        # A merge request tool needs the branch of the base client, which no other client carries.
+        if (
+            target is not None
+            and context.message.name in MERGE_REQUEST_SESSION_BOUND_TOOLS
+            and _built_for_another_project(state, target)
+        ):
+            raise ToolError(
+                f'Nothing was done: this session is not connected to project {target}. Call "set_project_scope" to '
+                'choose the project this tool works on.'
+            )
+        if target is None or _active_client_serves(state, scope, target):
             return await call_next(context)
 
         server_state = ServerState.from_context(ctx)
@@ -321,7 +368,7 @@ class MultiProjectMiddleware(fmw.Middleware):
                 base_token,
                 target,
                 scope.read_only,
-                self._pinned_workspace_id(scope, original_workspace, target),
+                self._pinned_workspace_id(scope, original_client, original_workspace, target),
                 resolution_subject=resolution_subject,
                 assertion=assertion,
             )
@@ -420,7 +467,7 @@ class MultiProjectMiddleware(fmw.Middleware):
         )
 
     @staticmethod
-    def _pinned_workspace_id(scope: SessionScope, workspace: Any, project_id: int) -> str | int | None:
+    def _pinned_workspace_id(scope: SessionScope, client: Any, workspace: Any, project_id: int) -> str | int | None:
         """The workspace pinned for the session (`X-Workspace-Id`), kept only for the active project.
 
         The session's own client and workspace manager are built for the active project, so a pin
@@ -429,6 +476,8 @@ class MultiProjectMiddleware(fmw.Middleware):
         that exists only in a dev branch is not found there.
         """
         if project_id != scope.active_project_id or not isinstance(workspace, WorkspaceManager):
+            return None
+        if _built_for_another_project({KeboolaClient.STATE_KEY: client}, project_id):
             return None
         return workspace.workspace_id
 

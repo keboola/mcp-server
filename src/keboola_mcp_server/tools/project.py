@@ -49,6 +49,7 @@ from keboola_mcp_server.scope import (
     resolve_scope_binding_aad,
     resolve_scope_key,
 )
+from keboola_mcp_server.scope_renewal import reachable_project_ids
 from keboola_mcp_server.workspace import RLS_FEATURE, RlsScopeUnavailableError, WorkspaceManager
 
 LOG = logging.getLogger(__name__)
@@ -707,7 +708,7 @@ async def set_project_scope(
     ids = list(project_ids or [])
     if not ids:
         introspection = await introspect_token(client.storage_api_url, subject_token=parent_token)
-        ids = [p.id for p in introspection.projects]
+        ids = reachable_project_ids(introspection)
     if not ids:
         raise ValueError('No accessible projects to scope to.')
 
@@ -744,6 +745,8 @@ async def set_project_scope(
         LOG.warning('Scoped-token exchange failed; scoping with the whole-stack token instead.', exc_info=True)
         scope = SessionScope(project_ids=ids, read_only=read_only, confirmed=True)
     remember_scope(ctx, scope)
+    # What was found out about these projects before is out of date: the person has just chosen them.
+    ServerState.from_context(ctx).scope_renewals.forget(ids)
 
     # Scope-first UX: the tool list is filtered to scoping-only until a scope is confirmed. Now that
     # it is, tell the client to re-fetch so the full tool set appears. Best-effort — clients that
