@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse, Response
 
 from keboola_mcp_server.authorization import ToolAuthorizationMiddleware, get_authorization_config
 from keboola_mcp_server.clients import KeboolaClient
-from keboola_mcp_server.clients.auth_bridge import caller_credential
+from keboola_mcp_server.clients.auth_bridge import caller_credential, strip_bearer
 from keboola_mcp_server.clients.client import DATA_APP_COMPONENT_ID
 from keboola_mcp_server.mcp import (
     SESSION_EXPIRED_MESSAGE,
@@ -348,9 +348,26 @@ async def preview_config_diff(rq: Request) -> Response:
                 )
         # A project the person has lost is dropped for this preview. The kept scope is not rewritten, as only a
         # tool call can tell the person.
+        renewed = scope
         try:
+            if scope is not None and not scope.read_only and scope.scoped_token and scope.is_near_expiry:
+                try:
+                    renewed = SessionStateMiddleware._with_renewal(
+                        scope,
+                        await SessionStateMiddleware._renew_scope(
+                            server_state.scope_renewals,
+                            cast(str, config.storage_api_url),
+                            scope,
+                            strip_bearer(cast(str, config.storage_token)),
+                        ),
+                    )
+                except NoProjectLeftError:
+                    raise
+                except Exception as e:
+                    # As for a tool call: the preview goes on with the credential of the caller.
+                    LOG.warning(f'[preview_config_diff] Could not refresh the scoped token: {e}', exc_info=True)
             renewed = await ensure_read_only_token(
-                scope,
+                renewed,
                 parent_token=parent_token,
                 storage_api_url=cast(str, config.storage_api_url),
                 broker=broker,

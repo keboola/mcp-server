@@ -367,6 +367,12 @@ READ_ONLY_SCOPE_UNBOUNDED_REFUSAL = (
 )
 
 
+def note_refused_mint(broker: AssertionBroker, error: Exception) -> None:
+    """Keeps why this request got no read-only token, when that is worth telling the caller."""
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
+        broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
+
+
 async def ensure_read_only_token(
     scope: SessionScope | None,
     *,
@@ -434,9 +440,8 @@ async def ensure_read_only_token(
         raise
     except Exception as e:
         LOG.warning(f'Could not mint a read-only scoped token for a read-only scope: {e}', exc_info=True)
-        limited = isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.TOO_MANY_REQUESTS
-        if limited and broker is not None:
-            broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
+        if broker is not None:
+            note_refused_mint(broker, e)
         return scope
     if not minted.read_only:
         LOG.warning('Asked for a read-only scoped token and got a writable one; not using it.')

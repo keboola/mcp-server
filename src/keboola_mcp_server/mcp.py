@@ -106,6 +106,7 @@ from keboola_mcp_server.scope import (
     SessionScope,
     ensure_read_only_token,
     exchange_grant,
+    note_refused_mint,
     persist_narrowed_scope,
     persist_scoped_token,
     resolve_provisioned_binding_aad,
@@ -974,8 +975,12 @@ class SessionStateMiddleware(fmw.Middleware):
             confirmed_ids = list(scope.project_ids) if scope is not None else []
             presented = strip_bearer(config.storage_token) if config.storage_token else ''
             renewals = server_state.scope_renewals
+            # What this request was refused while renewing: it does not ask again.
+            refused: list[Exception] = []
             if must_mint and scope is not None:
-                scope = await self._mint_for_credential(context, config, scope, credential, renewals=renewals)
+                scope = await self._mint_for_credential(
+                    context, config, scope, credential, renewals=renewals, refused=refused
+                )
             lost_ids: list[int] = []
             no_project_left = False
             # With assertions `tools/list` calls services with the scope's token, so it renews it too.
@@ -997,7 +1002,7 @@ class SessionStateMiddleware(fmw.Middleware):
                 else:
                     try:
                         config, scope = await self._resolve_local_tokens(
-                            config, scope, anonymous=anonymous, renewals=renewals
+                            config, scope, anonymous=anonymous, renewals=renewals, refused=refused
                         )
                     except NoProjectLeftError:
                         if _needs_a_project(context):
@@ -1088,9 +1093,16 @@ class SessionStateMiddleware(fmw.Middleware):
                 broker = server_state.assertion_broker(config.storage_api_url, http_rq)
             if broker is not None:
                 parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
+                if any(isinstance(error, NoProjectLeftError) for error in refused):
+                    no_project_left = True
+                    config = dataclasses.replace(config, project_id=None)
+                # A read-only scope is renewed once in a request.
+                asked = bool(refused) and scope is not None and scope.read_only
+                if asked:
+                    note_refused_mint(broker, refused[0])
                 # `tools/list` calls services, so it mints the read-only token too. The other listings call none,
                 # and an unbounded read-only scope is refused there.
-                if not is_list or context.method == 'tools/list':
+                if not asked and (not is_list or context.method == 'tools/list'):
                     # A Kai conversation has nowhere to keep the token but this process.
                     ids_before = list(scope.project_ids) if scope is not None else []
                     try:
@@ -1146,6 +1158,13 @@ class SessionStateMiddleware(fmw.Middleware):
                     if no_project_left and scope is not None:
                         presented_scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
                     grant = exchange_grant(broker, presented_scope, parent_token=parent_token)
+                # Building a client looks a branch up, which fails when nothing can be sent. The tools which
+                # choose a scope go without it.
+                if context.method == 'tools/call' and (
+                    (no_project_left and context.message.name in BOOTSTRAP_TOOLS)
+                    or (grant.refusal is not None and context.message.name in SCOPE_RECOVERY_TOOLS)
+                ):
+                    config = dataclasses.replace(config, branch_id=None)
 
             # A read-only confirmed scope is enforced locally too (not just by the remote scoped
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
@@ -1739,6 +1758,7 @@ class SessionStateMiddleware(fmw.Middleware):
         credential: str | None,
         *,
         renewals: ScopeRenewals,
+        refused: list[Exception],
     ) -> SessionScope:
         """Mints this credential's own token for the scope of the conversation. Without one the request goes on with
         the credential itself, narrowed per request to the projects of the scope. A credential which has ended is
@@ -1748,12 +1768,14 @@ class SessionStateMiddleware(fmw.Middleware):
             if not credential:
                 raise ValueError('The request presents no credential.')
             renewal = await cls._renew_scope(renewals, cast(str, config.storage_api_url), scope, credential)
-        except NoProjectLeftError:
+        except NoProjectLeftError as e:
             if _needs_a_project(context):
                 raise
+            refused.append(e)
             return scope
         except Exception as e:
             LOG.warning(f'Could not mint a scoped token for another credential of a conversation: {e}')
+            refused.append(e)
             recovering = context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS
             if not recovering and (ended := _ended_credential_error(e)):
                 raise ended from e
@@ -1793,6 +1815,7 @@ class SessionStateMiddleware(fmw.Middleware):
         *,
         anonymous: bool = False,
         renewals: ScopeRenewals | None = None,
+        refused: list[Exception] | None = None,
     ) -> 'tuple[Config, SessionScope | None]':
         """
         For local (non-deployed) programmatic-token sessions, keep tokens fresh during usage.
@@ -1848,6 +1871,8 @@ class SessionStateMiddleware(fmw.Middleware):
                     # Don't break the session if re-minting fails -- the caller keeps using the
                     # (possibly already-expired) scoped_token, same failure mode as before this fix.
                     LOG.warning(f'Could not refresh the deployed session scoped token: {e}', exc_info=True)
+                    if refused is not None:
+                        refused.append(e)
             return config, scope
 
         # Strip any inbound `Bearer ` scheme; introspect/exchange helpers add the scheme themselves,
