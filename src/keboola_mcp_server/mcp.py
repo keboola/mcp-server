@@ -1002,9 +1002,10 @@ class SessionStateMiddleware(fmw.Middleware):
                         config, scope = await self._resolve_local_tokens(
                             config, scope, anonymous=anonymous, renewals=renewals, refused=refused
                         )
-                    except NoProjectLeftError:
+                    except NoProjectLeftError as e:
                         if _needs_a_project(context):
                             raise
+                        refused.append(e)
                         # The tools which choose a scope again run with no project named.
                         config, _ = await self._resolve_local_tokens(
                             config,
@@ -1142,7 +1143,10 @@ class SessionStateMiddleware(fmw.Middleware):
                             else:
                                 announce = server_state.scope_renewals.first_announcement(
                                     server_state.scope_renewals.key(
-                                        config.storage_api_url or '', parent_token, ids_before, scope.read_only
+                                        config.storage_api_url or '',
+                                        strip_bearer(parent_token),
+                                        ids_before,
+                                        scope.read_only,
                                     )
                                 )
                             if announce:

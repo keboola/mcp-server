@@ -387,7 +387,7 @@ async def preview_config_diff(rq: Request) -> Response:
         except NoProjectLeftError as e:
             return JSONResponse(status_code=403, content={'message': str(e)})
         if scope is not None and renewed is not None and renewed.project_ids != scope.project_ids:
-            if requested_project is None:
+            if not requested_project:
                 config = dataclasses.replace(config, project_id=str(renewed.active_project_id))
             elif requested_project not in {str(p) for p in renewed.project_ids}:
                 return JSONResponse(

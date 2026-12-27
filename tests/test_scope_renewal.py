@@ -752,8 +752,16 @@ async def test_a_personal_access_token_with_no_project_left_chooses_by_id(
         ({83, 90}, None, '18', None),
         ({83, 90}, None, '90', '90'),
         ({83, 90}, _refusal(500), None, 'not_renewed'),
+        ({83, 90}, None, '', '83'),
     ],
-    ids=['the_active_one_lost', 'all_lost', 'the_lost_one_named', 'a_kept_one_named', 'connection_fails'],
+    ids=[
+        'the_active_one_lost',
+        'all_lost',
+        'the_lost_one_named',
+        'a_kept_one_named',
+        'connection_fails',
+        'an_empty_header',
+    ],
 )
 @pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
 @pytest.mark.asyncio
@@ -771,9 +779,11 @@ async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
         pass
 
     built: list[str | None] = []
+    exchanged: list[str | None] = []
 
-    async def _build(config, *_args, **_kwargs):
+    async def _build(config, *_args, **kwargs):
         built.append(config.project_id)
+        exchanged.append(kwargs['assertion'].credential)
         raise _Built()
 
     monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
@@ -792,7 +802,7 @@ async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
     request = Request(
         {
             'type': 'http',
-            'headers': [(b'x-kbc-projectid', named.encode())] if named else [],
+            'headers': [(b'x-kbc-projectid', named.encode())] if named is not None else [],
             'user': AuthenticatedUser(sessions.access_token()),
             'app': SimpleNamespace(state=SimpleNamespace(server_state=server_state)),
         },
@@ -808,6 +818,7 @@ async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
         with pytest.raises(_Built):
             await preview_config_diff(request)
         assert built == ['18']
+        assert exchanged == ['kbc_at_parent']
     elif project is None:
         response = await preview_config_diff(request)
         assert response.status_code == 403
@@ -817,6 +828,8 @@ async def test_a_preview_drops_a_lost_project_without_rewriting_the_kept_scope(
         with pytest.raises(_Built):
             await preview_config_diff(request)
         assert built == [project]
+        # The token of the last mint.
+        assert exchanged == [f'kbc_at_scoped_{len(connection.minted)}']
     assert len(connection.minted) <= 2
     assert sessions.project_ids == CONFIRMED
     assert sessions.token == 'kbc_at_stale'
@@ -1172,6 +1185,7 @@ async def test_a_kai_conversation_reuses_the_token_of_the_projects_left(
 
     assert connection.minted == [(CONFIRMED, True), ([83, 90], True)]
     assert [answer.scope.project_ids for answer in answers] == [[83, 90]] * 3
+    assert [len(answer.notices) for answer in answers] == [1, 0, 0]
 
 
 @pytest.mark.asyncio
@@ -1533,3 +1547,93 @@ async def test_with_assertions_choosing_a_scope_neither_rewrites_nor_reports_the
     assert answer.scope.project_ids == [83, 90]
     assert answer.notices == []
     assert sessions.project_ids == CONFIRMED
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_a_refused_renewal_is_not_repeated_when_a_scope_is_chosen_meanwhile(
+    connection: _Connection, deployed_path, assertions: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection.members = set()
+    server = _Deployed(_Sessions(read_only=True))
+
+    async def chosen_meanwhile(url, *, subject_token):
+        listing = await connection.introspect(url, subject_token=subject_token)
+        # A choice drops what is remembered, and the membership is back.
+        server.server_state.scope_renewals.forget(CONFIRMED)
+        connection.members = set(CONFIRMED)
+        return listing
+
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', chosen_meanwhile)
+
+    await server.call('get_accessible_projects')
+
+    assert connection.minted == [(CONFIRMED, True)]
+
+
+@pytest.mark.asyncio
+async def test_with_assertions_a_scope_with_no_token_and_no_project_left_is_chosen_again(
+    connection: _Connection, deployed_path, assertions: list
+) -> None:
+    connection.members = set()
+    sessions = _Sessions(read_only=True)
+    sessions.token = sessions.expires_at = None
+
+    answer = await _Deployed(sessions).call('set_project_scope')
+
+    assert answer.project is None
+    assert connection.minted == [(CONFIRMED, True)]
+
+
+@pytest.mark.parametrize('credential', ['kbc_at_parent', 'Bearer kbc_at_parent'], ids=['bare', 'with_scheme'])
+@pytest.mark.asyncio
+async def test_a_project_lost_again_after_it_was_back_is_told_again(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, credential: str
+) -> None:
+    # A session limited to chosen projects still lists a lost one, so the stored scope can be read.
+    connection.pinned = True
+    server, _ = _kai(monkeypatch, connection, list(CONFIRMED))
+    request = {'headers': {'X-StorageApi-Token': credential, 'X-Conversation-Id': 'c1'}}
+    now = time.time()
+    notices: list[int] = []
+
+    for members in ({83, 90}, set(CONFIRMED), {83, 90}):
+        connection.members = members
+        monkeypatch.setattr('time.time', lambda moment=now: moment)
+        notices.append(len((await server.call(**request)).notices))
+        # Past the life of the token and of what is remembered.
+        now += connection.lifetime + 1
+
+    assert notices == [1, 0, 1]
+
+
+@pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
+@pytest.mark.asyncio
+async def test_with_assertions_another_project_gets_the_grant_of_the_request(
+    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+) -> None:
+    monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
+    start = time.time()
+    sessions = _Sessions(read_only=read_only)
+    # Not yet due for renewal when the request starts, due a moment later.
+    sessions.token = 'kbc_at_valid'
+    sessions.expires_at = datetime.fromtimestamp(start + 60.5, tz=timezone.utc)
+    create = SessionStateMiddleware.create_session_state
+    swap = MultiProjectMiddleware._swap_project
+    grants = []
+
+    async def _create(*args, **kwargs):
+        state = await create(*args, **kwargs)
+        monkeypatch.setattr('time.time', lambda: start + 1)
+        return state
+
+    async def _swap(*args, **kwargs):
+        grants.append(kwargs['assertion'])
+        return await swap(*args, **kwargs)
+
+    monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', staticmethod(_create))
+    monkeypatch.setattr(MultiProjectMiddleware, '_swap_project', staticmethod(_swap))
+    monkeypatch.setattr('time.time', lambda: start)
+
+    await _Deployed(sessions).call('get_project_info', arguments={'project_id': 83}, dispatch=True)
+
+    assert [(grant.credential, grant.refusal) for grant in grants] == [('kbc_at_valid', None)]

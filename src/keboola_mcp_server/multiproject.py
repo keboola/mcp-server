@@ -25,7 +25,7 @@ from keboola_mcp_server.mcp import (
     is_strict_workspace_scope,
     refuse_write_tool,
 )
-from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope, exchange_grant
+from keboola_mcp_server.scope import PROJECT_ID_ARG, SCOPE_KEY, SessionScope
 from keboola_mcp_server.tools.constants import (
     BOOTSTRAP_TOOLS,
     MERGE_REQUEST_SESSION_BOUND_TOOLS,
@@ -204,8 +204,8 @@ class MultiProjectMiddleware(fmw.Middleware):
         # The active client's own URL — the current request/session's, not the startup config's
         # (which can differ or be unset for streamable-HTTP setups that supply it per request).
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
-        broker = original_client.assertion_broker if is_real_client else None
-        assertion = exchange_grant(broker, scope, parent_token=parent_token) if broker else None
+        # The request's own grant: choosing again here could find its token about to expire.
+        assertion = original_client.assertion_grant if is_real_client else None
 
         # A single target (scope of one, or narrowed to one via the filter) runs once against that
         # project only — one call, that project's X-KBC-ProjectId, no per-project envelope.
@@ -358,8 +358,8 @@ class MultiProjectMiddleware(fmw.Middleware):
         base_token = scope.storage_bearer(parent_token)
         resolution_subject = scope.bridge_subject(parent_token)
         storage_api_url = original_client.storage_api_url if is_real_client else server_state.config.storage_api_url
-        broker = original_client.assertion_broker if is_real_client else None
-        assertion = exchange_grant(broker, scope, parent_token=parent_token) if broker else None
+        # The request's own grant: choosing again here could find its token about to expire.
+        assertion = original_client.assertion_grant if is_real_client else None
         try:
             await self._swap_project(
                 state,

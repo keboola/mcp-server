@@ -487,6 +487,11 @@ class KeboolaClient:
         """The assertions of the current request, for building further clients of the same caller."""
         return self._assertion.broker if self._assertion else None
 
+    @property
+    def assertion_grant(self) -> AssertionGrant | None:
+        """What the current request authenticates with, for building further clients of the same caller."""
+        return self._assertion
+
     def authorize(self, raw_client: RawKeboolaClient) -> None:
         """Makes `raw_client` authenticate with this client's assertion. No-op without assertions."""
         if self._assertion is not None:
