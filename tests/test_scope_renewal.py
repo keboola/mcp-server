@@ -198,6 +198,7 @@ class _Deployed:
         tool_error: str | None = None,
         choose: list[int] | None = None,
         dispatch: bool = False,
+        annotations: object = None,
     ) -> _Answer:
         """Runs one request. `choose` runs the real `set_project_scope` with these projects, `dispatch` runs a
         writing tool behind the middleware which picks its project."""
@@ -209,7 +210,7 @@ class _Deployed:
             scope_of_request['user'] = AuthenticatedUser(self.sessions.access_token())
         ctx = MagicMock(spec=Context)
         ctx.session = SimpleNamespace(state={}, send_tool_list_changed=AsyncMock())
-        ctx.fastmcp.get_tool = AsyncMock(return_value=SimpleNamespace(annotations=None))
+        ctx.fastmcp.get_tool = AsyncMock(return_value=SimpleNamespace(annotations=annotations))
         ctx.request_context.lifespan_context = self.server_state
         message = SimpleNamespace(name=tool, arguments=dict(arguments or {}))
         context = SimpleNamespace(message=message, method=method, fastmcp_context=ctx)
@@ -1606,10 +1607,25 @@ async def test_a_project_lost_again_after_it_was_back_is_told_again(
     assert notices == [1, 0, 1]
 
 
+@pytest.mark.parametrize(
+    ('tool', 'arguments', 'annotations', 'swaps'),
+    [
+        ('get_project_info', {'project_id': 83}, None, 1),
+        ('get_buckets', {}, SimpleNamespace(read_only_hint=True), len(CONFIRMED)),
+    ],
+    ids=['one_project', 'every_project'],
+)
 @pytest.mark.parametrize('read_only', [False, True], ids=['writable', 'read_only'])
 @pytest.mark.asyncio
 async def test_with_assertions_another_project_gets_the_grant_of_the_request(
-    connection: _Connection, deployed_path, monkeypatch: pytest.MonkeyPatch, read_only: bool
+    connection: _Connection,
+    deployed_path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
+    tool: str,
+    arguments: dict,
+    annotations: object,
+    swaps: int,
 ) -> None:
     monkeypatch.setenv('KEBOOLA_MCP_ASSERTION_ENABLED', 'true')
     start = time.time()
@@ -1634,6 +1650,6 @@ async def test_with_assertions_another_project_gets_the_grant_of_the_request(
     monkeypatch.setattr(MultiProjectMiddleware, '_swap_project', staticmethod(_swap))
     monkeypatch.setattr('time.time', lambda: start)
 
-    await _Deployed(sessions).call('get_project_info', arguments={'project_id': 83}, dispatch=True)
+    await _Deployed(sessions).call(tool, arguments=arguments, dispatch=True, annotations=annotations)
 
-    assert [(grant.credential, grant.refusal) for grant in grants] == [('kbc_at_valid', None)]
+    assert [(grant.credential, grant.refusal) for grant in grants] == [('kbc_at_valid', None)] * swaps
