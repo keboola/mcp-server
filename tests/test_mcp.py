@@ -1725,7 +1725,7 @@ class TestSessionStateMiddleware:
 
         with (
             patch('keboola_mcp_server.mcp.get_http_request_or_none', return_value=http_rq),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)),
+            patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock(return_value=minted)),
             patch.object(SessionStateMiddleware, 'create_session_state', AsyncMock(return_value={})),
         ):
             result = await SessionStateMiddleware().on_request(context, call_next)
@@ -2423,7 +2423,7 @@ class TestResolveLocalTokens:
             project_ids=[18, 83], scoped_token='kbc_at_stale', scoped_expires_at=time.time() - 1, confirmed=True
         )
         minted = SimpleNamespace(access_token='kbc_at_reminted', expires_at=time.time() + 3600)
-        with patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)) as exch:
+        with patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock(return_value=minted)) as exch:
             out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_awaited_once_with(
             'https://connection.keboola.com', subject_token='kbc_at_fresh_oauth', project_ids=[18, 83], read_only=False
@@ -2439,7 +2439,7 @@ class TestResolveLocalTokens:
         scope = SessionScope(
             project_ids=[18, 83], scoped_token='kbc_at_live', scoped_expires_at=time.time() + 3600, confirmed=True
         )
-        with patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock()) as exch:
+        with patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock()) as exch:
             _out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_not_awaited()
         assert out_scope is scope
@@ -2454,7 +2454,7 @@ class TestResolveLocalTokens:
             project_ids=[18], scoped_token='kbc_at_stale', scoped_expires_at=time.time() - 1, confirmed=True
         )
         with patch(
-            'keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(side_effect=RuntimeError('exchange down'))
+            'keboola_mcp_server.scope.exchange_scoped_token', AsyncMock(side_effect=RuntimeError('exchange down'))
         ):
             _out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         assert out_scope is scope
@@ -2479,7 +2479,7 @@ class TestResolveLocalTokens:
 
         with (
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)),
+            patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock(return_value=minted)),
         ):
             out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
 
@@ -2513,7 +2513,7 @@ class TestResolveLocalTokens:
         scope = SessionScope(project_ids=[11, 22], read_only=False)
         with (
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock()) as exch,
+            patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock()) as exch,
         ):
             out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_not_awaited()
@@ -2528,7 +2528,7 @@ class TestResolveLocalTokens:
         scope = SessionScope(project_ids=[11], scoped_token='kbc_at_live', scoped_expires_at=time.time() + 3600)
         with (
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock()) as exch,
+            patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock()) as exch,
         ):
             out_config, _out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_not_awaited()
@@ -2542,7 +2542,7 @@ class TestResolveLocalTokens:
         minted = SimpleNamespace(access_token='kbc_at_fresh_scoped', expires_at=time.time() + 900)
         with (
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(return_value='kbc_at_parent')),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', AsyncMock(return_value=minted)) as exch,
+            patch('keboola_mcp_server.scope.exchange_scoped_token', AsyncMock(return_value=minted)) as exch,
         ):
             out_config, out_scope = await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_awaited_once()
@@ -2562,7 +2562,7 @@ class TestResolveLocalTokens:
         with (
             # No stored PKCE session → falls back to the directly-supplied config token.
             patch('keboola_mcp_server.mcp.get_access_token', AsyncMock(side_effect=RuntimeError)),
-            patch('keboola_mcp_server.mcp.exchange_scoped_token', exch),
+            patch('keboola_mcp_server.scope.exchange_scoped_token', exch),
         ):
             await SessionStateMiddleware._resolve_local_tokens(config, scope)
         exch.assert_awaited_once()

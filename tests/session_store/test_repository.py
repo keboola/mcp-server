@@ -414,7 +414,7 @@ async def test_remint_of_an_expiring_token_keeps_a_scope_confirmed_meanwhile(
         return SimpleNamespace(access_token='kbc_at_reminted', expires_at=time.time() + 3600, read_only=False)
 
     monkeypatch.setattr('keboola_mcp_server.mcp.get_http_request_or_none', lambda: http_rq)
-    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _exchange_scoped_token)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange_scoped_token)
     monkeypatch.setattr(SessionStateMiddleware, 'create_session_state', AsyncMock(return_value={}))
     ctx = MagicMock(spec=Context)
     ctx.session = SimpleNamespace(state={})

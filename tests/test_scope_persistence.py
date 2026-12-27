@@ -147,7 +147,7 @@ async def test_a_reminted_token_never_replaces_a_scope_confirmed_meanwhile(
         )
 
     monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _expiring)
-    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _remint)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _remint)
 
     async with _serve('stdio') as target, Client(target) as client:
         result = await client.call_tool_mcp('set_project_scope', {'project_ids': [18]})
@@ -215,8 +215,9 @@ async def test_a_scoped_token_is_never_sent_for_another_credential(
         return await fake(http_transport, request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _exchange)
     for module in ('mcp', 'tools.project'):
-        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
         monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _stored_access_token)
     monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', _stored_tokens)
 
@@ -299,8 +300,9 @@ async def test_a_request_held_while_another_credential_writes_never_gets_the_ear
         return await fake(http_transport, request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _exchange)
     for module in ('mcp', 'tools.project'):
-        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
         monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _stored_access_token)
     monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', _stored_tokens)
 
@@ -334,8 +336,9 @@ async def test_a_scope_chosen_again_is_minted_from_the_presented_credential(monk
     async def _no_stored_login(_url) -> str:
         raise RuntimeError('No stored login.')
 
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _exchange)
     for module in ('mcp', 'tools.project'):
-        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
         monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _no_stored_login)
     monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', lambda _url: None)
 
@@ -379,7 +382,7 @@ async def test_a_failed_renewal_runs_the_call_on_the_parent_and_the_next_one_tri
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
     monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _expiring)
-    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _renew)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _renew)
 
     async with _serve('stdio') as target, Client(target, mode='legacy') as client:
         await _confirm_read_only(client)
@@ -432,7 +435,7 @@ async def test_a_renewal_refused_for_an_ended_credential_says_what_helps(monkeyp
         raise httpx.HTTPStatusError('refused', request=request, response=httpx.Response(401, request=request))
 
     monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _expiring)
-    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', _refused)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _refused)
 
     async with _serve('stdio') as target, Client(target, mode='legacy') as client:
         await _confirm_read_only(client)
@@ -494,8 +497,9 @@ async def test_a_kept_scope_is_bound_to_the_bearer_beside_a_legacy_token(monkeyp
         return await fake(http_transport, request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', _record)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', _exchange)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', _exchange)
     for module in ('mcp', 'tools.project'):
-        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', _exchange)
         monkeypatch.setattr(f'keboola_mcp_server.{module}.get_access_token', _no_stored_login)
     monkeypatch.setattr('keboola_mcp_server.mcp.load_tokens', lambda _url: None)
 

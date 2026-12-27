@@ -44,12 +44,9 @@ from keboola_mcp_server.anonymous_entry import (
     strip_credentials,
 )
 from keboola_mcp_server.auth_login import (
-    ScopedToken,
-    exchange_scoped_token,
     forget_rejected_access_token,
     get_access_token,
     introspect_token,
-    list_pat_projects,
     load_tokens,
     verify_calling_person,
 )
@@ -106,16 +103,18 @@ from keboola_mcp_server.scope import (
     SessionScope,
     ensure_read_only_token,
     exchange_grant,
+    note_refused_mint,
     persist_narrowed_scope,
     persist_scoped_token,
+    renew_scoped_token,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
     resolve_scope_key,
+    with_renewed_token,
 )
 from keboola_mcp_server.scope_renewal import (
     PENDING_NOTICES,
     NoProjectLeftError,
-    Renewal,
     ScopeRenewals,
     lost_projects_notice,
 )
@@ -974,10 +973,16 @@ class SessionStateMiddleware(fmw.Middleware):
             confirmed_ids = list(scope.project_ids) if scope is not None else []
             presented = strip_bearer(config.storage_token) if config.storage_token else ''
             renewals = server_state.scope_renewals
+            # What this request was refused while renewing: it does not ask again.
+            refused: list[Exception] = []
             if must_mint and scope is not None:
-                scope = await self._mint_for_credential(context, config, scope, credential, renewals=renewals)
+                scope = await self._mint_for_credential(
+                    context, config, scope, credential, renewals=renewals, refused=refused
+                )
             lost_ids: list[int] = []
-            if not is_list:
+            no_project_left = False
+            # With assertions `tools/list` calls services with the scope's token, so it renews it too.
+            if not is_list or (context.method == 'tools/list' and assertion_enabled()):
                 scoped_token_before = scope.scoped_token if scope is not None else None
                 if (
                     context.method == 'tools/call'
@@ -995,11 +1000,12 @@ class SessionStateMiddleware(fmw.Middleware):
                 else:
                     try:
                         config, scope = await self._resolve_local_tokens(
-                            config, scope, anonymous=anonymous, renewals=renewals
+                            config, scope, anonymous=anonymous, renewals=renewals, refused=refused
                         )
-                    except NoProjectLeftError:
+                    except NoProjectLeftError as e:
                         if _needs_a_project(context):
                             raise
+                        refused.append(e)
                         # The tools which choose a scope again run with no project named.
                         config, _ = await self._resolve_local_tokens(
                             config,
@@ -1007,6 +1013,7 @@ class SessionStateMiddleware(fmw.Middleware):
                             anonymous=anonymous,
                         )
                         config = dataclasses.replace(config, project_id=None)
+                        no_project_left = True
                 if scope is not None:
                     lost_ids = [project_id for project_id in confirmed_ids if project_id not in scope.project_ids]
                 # Only a tool call can tell the person, so only a tool call rewrites the scope which is kept. One
@@ -1085,29 +1092,84 @@ class SessionStateMiddleware(fmw.Middleware):
                 broker = server_state.assertion_broker(config.storage_api_url, http_rq)
             if broker is not None:
                 parent_token = caller_credential(cast(str, config.storage_token), config.bearer_token)
+                if any(isinstance(error, NoProjectLeftError) for error in refused):
+                    no_project_left = True
+                    config = dataclasses.replace(config, project_id=None)
+                # A read-only scope is renewed once in a request.
+                asked = bool(refused) and scope is not None and scope.read_only
+                if asked:
+                    note_refused_mint(broker, refused[0])
                 # `tools/list` calls services, so it mints the read-only token too. The other listings call none,
                 # and an unbounded read-only scope is refused there.
-                if not is_list or context.method == 'tools/list':
+                if not asked and (not is_list or context.method == 'tools/list'):
                     # A Kai conversation has nowhere to keep the token but this process.
-                    bounded = await ensure_read_only_token(
-                        scope,
-                        parent_token=parent_token,
-                        storage_api_url=cast(str, config.storage_api_url),
-                        broker=broker,
-                        cache=server_state.read_only_tokens,
-                        conversation_id=config.conversation_id if self._oauth_access_token(http_rq) is None else None,
-                    )
+                    ids_before = list(scope.project_ids) if scope is not None else []
+                    try:
+                        bounded = await ensure_read_only_token(
+                            scope,
+                            parent_token=parent_token,
+                            storage_api_url=cast(str, config.storage_api_url),
+                            broker=broker,
+                            cache=server_state.read_only_tokens,
+                            conversation_id=(
+                                config.conversation_id if self._oauth_access_token(http_rq) is None else None
+                            ),
+                            renewals=server_state.scope_renewals,
+                        )
+                    except NoProjectLeftError:
+                        if _needs_a_project(context):
+                            raise
+                        bounded, no_project_left = scope, True
+                        config = dataclasses.replace(config, project_id=None)
                     if bounded is not scope:
-                        scope = bounded
+                        scope = cast(SessionScope, bounded)
                         session_id = self._read_oauth_session_id(http_rq)
-                        if session_id is not None and server_state.session_store is not None:
-                            await persist_scoped_token(
-                                server_state.session_store, session_id, cast(SessionScope, scope)
-                            )
+                        lost = [project_id for project_id in ids_before if project_id not in scope.project_ids]
+                        if lost:
+                            # The client of this request is built for the active project of the narrowed scope.
+                            config = dataclasses.replace(config, project_id=str(scope.active_project_id))
+                        if not lost:
+                            if session_id is not None and server_state.session_store is not None:
+                                await persist_scoped_token(server_state.session_store, session_id, scope)
+                        elif context.method == 'tools/call' and context.message.name != 'set_project_scope':
+                            if session_id is not None and server_state.session_store is not None:
+                                announce = await persist_narrowed_scope(
+                                    server_state.session_store,
+                                    session_id,
+                                    scope,
+                                    previous_project_ids=ids_before,
+                                    previous_expires_at=self._stored_scope_expiry(http_rq),
+                                )
+                            else:
+                                announce = server_state.scope_renewals.first_announcement(
+                                    server_state.scope_renewals.key(
+                                        config.storage_api_url or '',
+                                        strip_bearer(parent_token),
+                                        ids_before,
+                                        scope.read_only,
+                                    )
+                                )
+                            if announce:
+                                _announce_lost_projects(lost, scope)
                 if kai_unreadable and context.method != 'tools/call':
                     grant = AssertionGrant(broker, refusal=str(KaiScopeUnreadable()))
                 else:
-                    grant = exchange_grant(broker, scope, parent_token=parent_token)
+                    # With no project left the expiring token is refused; the tools which choose a scope go
+                    # without it.
+                    presented_scope = scope
+                    if no_project_left and scope is not None:
+                        presented_scope = dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+                    grant = exchange_grant(broker, presented_scope, parent_token=parent_token)
+                # Building a client looks a branch up, which fails when nothing can be sent or no project is
+                # named. The tools which choose a scope go without it.
+                if context.method == 'tools/call' and (
+                    (no_project_left and context.message.name in BOOTSTRAP_TOOLS)
+                    or (
+                        (grant.refusal is not None or config.project_id is None)
+                        and context.message.name in SCOPE_RECOVERY_TOOLS
+                    )
+                ):
+                    config = dataclasses.replace(config, branch_id=None)
 
             # A read-only confirmed scope is enforced locally too (not just by the remote scoped
             # token, which may not exist -- see set_project_scope's exchange-failure fallback and
@@ -1643,14 +1705,6 @@ class SessionStateMiddleware(fmw.Middleware):
         LOG.info(f'Multi-project mode: auto-leased {len(project_ids)} accessible project(s) as the default scope.')
         return SessionScope(project_ids=project_ids)
 
-    @staticmethod
-    def _with_minted_token(scope: SessionScope, minted: ScopedToken) -> SessionScope:
-        """A writable token is not kept for a read-only scope: the parent narrowed per request is used instead,
-        behind clients that refuse writes."""
-        if scope.read_only and not minted.read_only:
-            return dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
-        return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
-
     @classmethod
     async def read_persisted_scope(
         cls, config: Config, http_rq: Request | None, server_state: ServerState, *, broker: AssertionBroker | None
@@ -1701,6 +1755,7 @@ class SessionStateMiddleware(fmw.Middleware):
         credential: str | None,
         *,
         renewals: ScopeRenewals,
+        refused: list[Exception],
     ) -> SessionScope:
         """Mints this credential's own token for the scope of the conversation. Without one the request goes on with
         the credential itself, narrowed per request to the projects of the scope. A credential which has ended is
@@ -1709,43 +1764,26 @@ class SessionStateMiddleware(fmw.Middleware):
         try:
             if not credential:
                 raise ValueError('The request presents no credential.')
-            renewal = await cls._renew_scope(renewals, cast(str, config.storage_api_url), scope, credential)
-        except NoProjectLeftError:
+            renewal = await renew_scoped_token(
+                renewals,
+                cast(str, config.storage_api_url),
+                credential=credential,
+                project_ids=scope.project_ids,
+                read_only=scope.read_only,
+            )
+        except NoProjectLeftError as e:
             if _needs_a_project(context):
                 raise
+            refused.append(e)
             return scope
         except Exception as e:
             LOG.warning(f'Could not mint a scoped token for another credential of a conversation: {e}')
+            refused.append(e)
             recovering = context.method == 'tools/call' and context.message.name in SCOPE_RECOVERY_TOOLS
             if not recovering and (ended := _ended_credential_error(e)):
                 raise ended from e
             return scope
-        return cls._with_renewal(scope, renewal)
-
-    @staticmethod
-    async def _renew_scope(
-        renewals: ScopeRenewals, storage_api_url: str, scope: SessionScope, credential: str
-    ) -> Renewal:
-        """A scoped token for the scope, minted from `credential`. See `ScopeRenewals.renew`."""
-        return await renewals.renew(
-            renewals.key(storage_api_url, credential, scope.project_ids, scope.read_only),
-            scope.project_ids,
-            mint=lambda project_ids: exchange_scoped_token(
-                storage_api_url, subject_token=credential, project_ids=project_ids, read_only=scope.read_only
-            ),
-            introspect=lambda: (list_pat_projects if is_personal_access_token(credential) else introspect_token)(
-                storage_api_url, subject_token=credential
-            ),
-            personal_token=is_personal_access_token(credential),
-            read_only=scope.read_only,
-        )
-
-    @classmethod
-    def _with_renewal(cls, scope: SessionScope, renewal: Renewal) -> SessionScope:
-        """The scope with the renewed token, narrowed to its projects when some were lost."""
-        if renewal.narrowed:
-            scope = dataclasses.replace(scope, project_ids=list(renewal.project_ids), narrowed=True)
-        return cls._with_minted_token(scope, renewal.token)
+        return with_renewed_token(scope, renewal)
 
     @classmethod
     async def _resolve_local_tokens(
@@ -1755,6 +1793,7 @@ class SessionStateMiddleware(fmw.Middleware):
         *,
         anonymous: bool = False,
         renewals: ScopeRenewals | None = None,
+        refused: list[Exception] | None = None,
     ) -> 'tuple[Config, SessionScope | None]':
         """
         For local (non-deployed) programmatic-token sessions, keep tokens fresh during usage.
@@ -1799,10 +1838,14 @@ class SessionStateMiddleware(fmw.Middleware):
                 config = dataclasses.replace(config, project_id=str(scope.active_project_id))
             if scope is not None and scope.scoped_token is not None and scope.is_near_expiry:
                 try:
-                    renewal = await cls._renew_scope(
-                        renewals, config.storage_api_url, scope, strip_bearer(config.storage_token)
+                    renewal = await renew_scoped_token(
+                        renewals,
+                        config.storage_api_url,
+                        credential=strip_bearer(config.storage_token),
+                        project_ids=scope.project_ids,
+                        read_only=scope.read_only,
                     )
-                    scope = cls._with_renewal(scope, renewal)
+                    scope = with_renewed_token(scope, renewal)
                     config = dataclasses.replace(config, project_id=str(scope.active_project_id))
                 except NoProjectLeftError:
                     raise
@@ -1810,6 +1853,8 @@ class SessionStateMiddleware(fmw.Middleware):
                     # Don't break the session if re-minting fails -- the caller keeps using the
                     # (possibly already-expired) scoped_token, same failure mode as before this fix.
                     LOG.warning(f'Could not refresh the deployed session scoped token: {e}', exc_info=True)
+                    if refused is not None:
+                        refused.append(e)
             return config, scope
 
         # Strip any inbound `Bearer ` scheme; introspect/exchange helpers add the scheme themselves,
@@ -1828,8 +1873,14 @@ class SessionStateMiddleware(fmw.Middleware):
             if scope.scoped_token is not None:
                 if scope.is_near_expiry:
                     try:
-                        renewal = await cls._renew_scope(renewals, config.storage_api_url, scope, parent)
-                        scope = cls._with_renewal(scope, renewal)
+                        renewal = await renew_scoped_token(
+                            renewals,
+                            config.storage_api_url,
+                            credential=parent,
+                            project_ids=scope.project_ids,
+                            read_only=scope.read_only,
+                        )
+                        scope = with_renewed_token(scope, renewal)
                         project_id = str(scope.active_project_id)
                     except NoProjectLeftError:
                         raise
