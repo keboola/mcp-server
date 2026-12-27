@@ -44,12 +44,9 @@ from keboola_mcp_server.anonymous_entry import (
     strip_credentials,
 )
 from keboola_mcp_server.auth_login import (
-    ScopedToken,
-    exchange_scoped_token,
     forget_rejected_access_token,
     get_access_token,
     introspect_token,
-    list_pat_projects,
     load_tokens,
     verify_calling_person,
 )
@@ -109,14 +106,15 @@ from keboola_mcp_server.scope import (
     note_refused_mint,
     persist_narrowed_scope,
     persist_scoped_token,
+    renew_scoped_token,
     resolve_provisioned_binding_aad,
     resolve_scope_binding_aad,
     resolve_scope_key,
+    with_renewed_token,
 )
 from keboola_mcp_server.scope_renewal import (
     PENDING_NOTICES,
     NoProjectLeftError,
-    Renewal,
     ScopeRenewals,
     lost_projects_notice,
 )
@@ -1703,14 +1701,6 @@ class SessionStateMiddleware(fmw.Middleware):
         LOG.info(f'Multi-project mode: auto-leased {len(project_ids)} accessible project(s) as the default scope.')
         return SessionScope(project_ids=project_ids)
 
-    @staticmethod
-    def _with_minted_token(scope: SessionScope, minted: ScopedToken) -> SessionScope:
-        """A writable token is not kept for a read-only scope: the parent narrowed per request is used instead,
-        behind clients that refuse writes."""
-        if scope.read_only and not minted.read_only:
-            return dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
-        return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
-
     @classmethod
     async def read_persisted_scope(
         cls, config: Config, http_rq: Request | None, server_state: ServerState, *, broker: AssertionBroker | None
@@ -1770,7 +1760,13 @@ class SessionStateMiddleware(fmw.Middleware):
         try:
             if not credential:
                 raise ValueError('The request presents no credential.')
-            renewal = await cls._renew_scope(renewals, cast(str, config.storage_api_url), scope, credential)
+            renewal = await renew_scoped_token(
+                renewals,
+                cast(str, config.storage_api_url),
+                credential=credential,
+                project_ids=scope.project_ids,
+                read_only=scope.read_only,
+            )
         except NoProjectLeftError as e:
             if _needs_a_project(context):
                 raise
@@ -1783,32 +1779,7 @@ class SessionStateMiddleware(fmw.Middleware):
             if not recovering and (ended := _ended_credential_error(e)):
                 raise ended from e
             return scope
-        return cls._with_renewal(scope, renewal)
-
-    @staticmethod
-    async def _renew_scope(
-        renewals: ScopeRenewals, storage_api_url: str, scope: SessionScope, credential: str
-    ) -> Renewal:
-        """A scoped token for the scope, minted from `credential`. See `ScopeRenewals.renew`."""
-        return await renewals.renew(
-            renewals.key(storage_api_url, credential, scope.project_ids, scope.read_only),
-            scope.project_ids,
-            mint=lambda project_ids: exchange_scoped_token(
-                storage_api_url, subject_token=credential, project_ids=project_ids, read_only=scope.read_only
-            ),
-            introspect=lambda: (list_pat_projects if is_personal_access_token(credential) else introspect_token)(
-                storage_api_url, subject_token=credential
-            ),
-            personal_token=is_personal_access_token(credential),
-            read_only=scope.read_only,
-        )
-
-    @classmethod
-    def _with_renewal(cls, scope: SessionScope, renewal: Renewal) -> SessionScope:
-        """The scope with the renewed token, narrowed to its projects when some were lost."""
-        if renewal.narrowed:
-            scope = dataclasses.replace(scope, project_ids=list(renewal.project_ids), narrowed=True)
-        return cls._with_minted_token(scope, renewal.token)
+        return with_renewed_token(scope, renewal)
 
     @classmethod
     async def _resolve_local_tokens(
@@ -1863,10 +1834,14 @@ class SessionStateMiddleware(fmw.Middleware):
                 config = dataclasses.replace(config, project_id=str(scope.active_project_id))
             if scope is not None and scope.scoped_token is not None and scope.is_near_expiry:
                 try:
-                    renewal = await cls._renew_scope(
-                        renewals, config.storage_api_url, scope, strip_bearer(config.storage_token)
+                    renewal = await renew_scoped_token(
+                        renewals,
+                        config.storage_api_url,
+                        credential=strip_bearer(config.storage_token),
+                        project_ids=scope.project_ids,
+                        read_only=scope.read_only,
                     )
-                    scope = cls._with_renewal(scope, renewal)
+                    scope = with_renewed_token(scope, renewal)
                     config = dataclasses.replace(config, project_id=str(scope.active_project_id))
                 except NoProjectLeftError:
                     raise
@@ -1894,8 +1869,14 @@ class SessionStateMiddleware(fmw.Middleware):
             if scope.scoped_token is not None:
                 if scope.is_near_expiry:
                     try:
-                        renewal = await cls._renew_scope(renewals, config.storage_api_url, scope, parent)
-                        scope = cls._with_renewal(scope, renewal)
+                        renewal = await renew_scoped_token(
+                            renewals,
+                            config.storage_api_url,
+                            credential=parent,
+                            project_ids=scope.project_ids,
+                            read_only=scope.read_only,
+                        )
+                        scope = with_renewed_token(scope, renewal)
                         project_id = str(scope.active_project_id)
                     except NoProjectLeftError:
                         raise

@@ -99,8 +99,9 @@ class _Connection:
 @pytest.fixture
 def connection(monkeypatch: pytest.MonkeyPatch) -> _Connection:
     fake = _Connection()
-    for module in ('mcp', 'tools.project'):
-        monkeypatch.setattr(f'keboola_mcp_server.{module}.exchange_scoped_token', fake.exchange)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', fake.exchange)
+    monkeypatch.setattr('keboola_mcp_server.tools.project.exchange_scoped_token', fake.exchange)
+    for module in ('mcp', 'scope', 'tools.project'):
         monkeypatch.setattr(f'keboola_mcp_server.{module}.introspect_token', fake.introspect)
     return fake
 
@@ -261,7 +262,7 @@ def resolved(monkeypatch: pytest.MonkeyPatch, connection: _Connection) -> list[i
         return f'{project_id}-legacy'
 
     monkeypatch.setattr(StorageTokenResolver, 'resolve', _resolve)
-    monkeypatch.setattr('keboola_mcp_server.mcp.list_pat_projects', connection.list_pat)
+    monkeypatch.setattr('keboola_mcp_server.scope.list_pat_projects', connection.list_pat)
     return projects
 
 
@@ -943,7 +944,7 @@ async def test_an_outage_does_not_line_calls_up(
         running.pop()
         raise httpx.ConnectTimeout('slow')
 
-    monkeypatch.setattr('keboola_mcp_server.mcp.exchange_scoped_token', slow)
+    monkeypatch.setattr('keboola_mcp_server.scope.exchange_scoped_token', slow)
     server = _Deployed(_Sessions())
 
     await asyncio.gather(*(server.call() for _ in range(5)))
@@ -1000,7 +1001,7 @@ async def test_a_narrowing_does_not_replace_the_same_scope_chosen_meanwhile(
         )
         return listing
 
-    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', chosen_meanwhile)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', chosen_meanwhile)
 
     answer = await server.call()
 
@@ -1018,7 +1019,7 @@ async def test_access_given_back_during_the_renewal_is_used(
         connection.members = set(CONFIRMED)
         return await connection.introspect(url, subject_token=subject_token)
 
-    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', back)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', back)
     server = _Deployed(_Sessions())
 
     answer = await server.call()
@@ -1067,7 +1068,7 @@ async def test_a_scope_confirmed_during_a_renewal_stays_in_the_conversation(
         conversation[SCOPE_KEY] = newer
         return await connection.introspect(url, subject_token=subject_token)
 
-    monkeypatch.setattr('keboola_mcp_server.mcp.introspect_token', chosen_meanwhile)
+    monkeypatch.setattr('keboola_mcp_server.scope.introspect_token', chosen_meanwhile)
 
     await server.call(headers=headers)
 

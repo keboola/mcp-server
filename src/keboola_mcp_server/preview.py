@@ -23,7 +23,13 @@ from keboola_mcp_server.mcp import (
     WorkspaceScopeError,
     project_has_semantic_models,
 )
-from keboola_mcp_server.scope import KaiScopeUnreadable, ensure_read_only_token, exchange_grant
+from keboola_mcp_server.scope import (
+    KaiScopeUnreadable,
+    ensure_read_only_token,
+    exchange_grant,
+    renew_scoped_token,
+    with_renewed_token,
+)
 from keboola_mcp_server.scope_renewal import NoProjectLeftError
 from keboola_mcp_server.tools import data_apps as data_app_tools
 from keboola_mcp_server.tools.components import tools as components_tools
@@ -352,13 +358,14 @@ async def preview_config_diff(rq: Request) -> Response:
         try:
             if scope is not None and not scope.read_only and scope.scoped_token and scope.is_near_expiry:
                 try:
-                    renewed = SessionStateMiddleware._with_renewal(
+                    renewed = with_renewed_token(
                         scope,
-                        await SessionStateMiddleware._renew_scope(
+                        await renew_scoped_token(
                             server_state.scope_renewals,
                             cast(str, config.storage_api_url),
-                            scope,
-                            strip_bearer(cast(str, config.storage_token)),
+                            credential=strip_bearer(cast(str, config.storage_token)),
+                            project_ids=scope.project_ids,
+                            read_only=scope.read_only,
                         ),
                     )
                 except NoProjectLeftError:

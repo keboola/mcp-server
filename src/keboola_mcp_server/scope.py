@@ -37,7 +37,7 @@ from keboola_mcp_server.clients.auth_bridge import (
     strip_bearer,
 )
 from keboola_mcp_server.config import Config, deployed_sa_token_path
-from keboola_mcp_server.scope_renewal import NoProjectLeftError, ScopeRenewals
+from keboola_mcp_server.scope_renewal import NoProjectLeftError, Renewal, ScopeRenewals
 from keboola_mcp_server.session_store.crypto import decrypt, encrypt, resolve_encryption_key
 
 if TYPE_CHECKING:
@@ -373,6 +373,45 @@ def note_refused_mint(broker: AssertionBroker, error: Exception) -> None:
         broker.read_only_refusal = READ_ONLY_TOKEN_LIMIT_REFUSAL
 
 
+async def renew_scoped_token(
+    renewals: ScopeRenewals,
+    storage_api_url: str,
+    *,
+    credential: str,
+    project_ids: list[int],
+    read_only: bool,
+    mint: Callable[[list[int]], Awaitable[ScopedToken]] | None = None,
+) -> Renewal:
+    """A scoped token for `project_ids`, or for those left, minted from `credential`. See `ScopeRenewals.renew`.
+
+    :param mint: Replaces the plain token exchange, for a caller which reuses tokens."""
+
+    def _exchange(ids: list[int]) -> Awaitable[ScopedToken]:
+        return exchange_scoped_token(storage_api_url, subject_token=credential, project_ids=ids, read_only=read_only)
+
+    return await renewals.renew(
+        renewals.key(storage_api_url, credential, project_ids, read_only),
+        project_ids,
+        mint=mint or _exchange,
+        introspect=lambda: (list_pat_projects if is_personal_access_token(credential) else introspect_token)(
+            storage_api_url, subject_token=credential
+        ),
+        personal_token=is_personal_access_token(credential),
+        read_only=read_only,
+    )
+
+
+def with_renewed_token(scope: SessionScope, renewal: Renewal) -> SessionScope:
+    """The scope with the renewed token, narrowed to its projects when some were lost. A writable token is not kept
+    for a read-only scope: the parent narrowed per request is used instead, behind clients that refuse writes."""
+    if renewal.narrowed:
+        scope = dataclasses.replace(scope, project_ids=list(renewal.project_ids), narrowed=True)
+    minted = renewal.token
+    if scope.read_only and not minted.read_only:
+        return dataclasses.replace(scope, scoped_token=None, scoped_expires_at=None)
+    return dataclasses.replace(scope, scoped_token=minted.access_token, scoped_expires_at=minted.expires_at)
+
+
 async def ensure_read_only_token(
     scope: SessionScope | None,
     *,
@@ -422,15 +461,13 @@ async def ensure_read_only_token(
         if renewals is None:
             minted = await _mint(scope.project_ids)
         else:
-            renewal = await renewals.renew(
-                renewals.key(storage_api_url, subject_token, scope.project_ids, True),
-                scope.project_ids,
-                mint=_mint,
-                introspect=lambda: (list_pat_projects if is_personal_access_token(subject_token) else introspect_token)(
-                    storage_api_url, subject_token=subject_token
-                ),
-                personal_token=is_personal_access_token(subject_token),
+            renewal = await renew_scoped_token(
+                renewals,
+                storage_api_url,
+                credential=subject_token,
+                project_ids=scope.project_ids,
                 read_only=True,
+                mint=_mint,
             )
             minted = renewal.token
             if renewal.narrowed:
