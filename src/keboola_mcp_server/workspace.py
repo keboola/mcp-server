@@ -970,8 +970,8 @@ class WorkspaceManager:
                 ) from e
             raise
 
-        assert 'id' in resp, f'Expected job ID in response: {resp}'
-        assert isinstance(resp['id'], int)
+        if 'id' not in resp or not isinstance(resp['id'], int):
+            raise ValueError('Invalid job ID in response: missing or non-integer id')
 
         job_id = resp['id']
         start_ts = time.perf_counter()
@@ -988,11 +988,15 @@ class WorkspaceManager:
             )
 
             if job_info['status'] == 'success':
-                assert 'results' in job_info, f'Expected `results` in job info: {job_info}'
+                if 'results' not in job_info:
+                    raise ValueError('Missing `results` in job info for successful workspace creation')
                 job_results = job_info['results']
-                assert isinstance(job_results, dict)
-                assert 'id' in job_results, f'Expected `id` in `results` in job info: {job_info}'
-                assert isinstance(job_results['id'], int)
+                if not isinstance(job_results, dict):
+                    raise ValueError('Job results must be a dictionary')
+                if 'id' not in job_results:
+                    raise ValueError('Missing `id` in `results` for successful workspace creation')
+                if not isinstance(job_results['id'], int):
+                    raise ValueError('Workspace ID in results must be an integer')
 
                 workspace_id = job_results['id']
                 LOG.info(f'Created workspace: {workspace_id}')
