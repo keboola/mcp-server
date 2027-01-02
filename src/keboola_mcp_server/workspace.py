@@ -18,6 +18,7 @@ from keboola_mcp_server.clients.base import InvalidArgumentError, JsonDict
 from keboola_mcp_server.clients.client import KeboolaClient
 from keboola_mcp_server.clients.query import QueryServiceClient
 from keboola_mcp_server.clients.storage import AsyncStorageClient
+from keboola_mcp_server.custom_role_workspace import CustomRoleWorkspace, person_of
 from keboola_mcp_server.tools.storage_helpers import has_storage_branches
 from keboola_mcp_server.utils import next_poll_interval
 
@@ -739,6 +740,49 @@ class WorkspaceManager:
         # Separate cache for the pin-agnostic managed workspace -- see `_get_managed_workspace`.
         self._managed_workspace: _Workspace | None = None
         self._table_info_cache: dict[str, DbTableInfo] = {}
+        # Set once the token of the session has been looked at: None inside for anyone but a custom-only person.
+        self._custom_detected = False
+        self._custom: CustomRoleWorkspace | None = None
+        self._custom_backend: str | None = None
+        self._data_scope: list[str] | None = None
+
+    async def _custom_role(self) -> CustomRoleWorkspace | None:
+        """The workspace handling of a person with custom roles only, None for every other session.
+
+        A pinned session keeps its pin, whoever it belongs to.
+        """
+        if self._workspace_id is not None or self._workspace_schema:
+            return None
+        if not self._custom_detected:
+            person = person_of(await self._client.storage_client.verify_token())
+            if person:
+                self._custom = CustomRoleWorkspace(self._client, person, self.MCP_WORKSPACE_COMPONENT_ID)
+                self._custom_backend = person.backend
+            self._custom_detected = True
+        return self._custom
+
+    def select_data(self, data_scope: Sequence[str] | None) -> None:
+        """Buckets or tables the workspace of a custom-only person is to read; other sessions ignore it."""
+        self._data_scope = list(data_scope) if data_scope else None
+
+    async def data_scope_notes(self) -> list[str]:
+        custom = await self._custom_role()
+        return custom.notes if custom else []
+
+    async def _metadata_workspace(self) -> _Workspace:
+        """The workspace, or for a custom-only person just its dialect and naming, which need no workspace."""
+        if await self._custom_role() is None:
+            return await self._get_workspace()
+        if self._custom_backend == 'snowflake':
+            return _SnowflakeWorkspace(workspace_id=0, schema='', client=self._client)
+        if self._custom_backend == 'bigquery':
+            return _BigQueryWorkspace(workspace_id=0, dataset_id='', project_id=None, client=self._client)
+        raise ValueError(f'Unexpected default backend: {self._custom_backend}')
+
+    async def _refuse_data_app_for_custom_role(self) -> None:
+        # An app would run its queries in the person's workspace and so show their tables to everyone who opens it.
+        if await self._custom_role() is not None:
+            raise InvalidArgumentError('Data apps cannot use the SQL workspace of a person with custom roles only.')
 
     @property
     def workspace_id(self) -> str | int | None:
@@ -1077,6 +1121,10 @@ class WorkspaceManager:
         if self._workspace:
             return self._workspace
 
+        if await self._custom_role() is not None:
+            # never remembered here: every query checks that the workspace is still synchronised
+            return await self._get_managed_workspace()
+
         if self._workspace_id is not None:
             # use the workspace that was explicitly requested (e.g. a Data App's own workspace)
             # this workspace must never be written to the default branch metadata
@@ -1130,6 +1178,18 @@ class WorkspaceManager:
         must never be the caller-supplied `workspace_id` pin of whichever session happened to
         create/update the app -- see `get_data_app_workspace_id()`/`get_data_app_branch_id()`.
         """
+        custom = await self._custom_role()
+        if custom and not self._strict:
+            if await self._is_governed(self._custom_backend):
+                raise InvalidArgumentError(
+                    'SQL tools are not available to custom roles in a project which enforces row-level security.'
+                )
+            info = _WspInfo.from_sapi_info(await custom.ensure(self._data_scope))
+            self._data_scope = None
+            if not self._managed_workspace or self._managed_workspace.id != info.id:
+                self._managed_workspace = self._init_workspace(info)
+            return self._managed_workspace
+
         if self._managed_workspace:
             return self._managed_workspace
 
@@ -1213,7 +1273,7 @@ class WorkspaceManager:
         if table_id in self._table_info_cache:
             return self._table_info_cache[table_id]
 
-        workspace = await self._get_workspace()
+        workspace = await self._metadata_workspace()
         if info := await workspace.get_table_info(table):
             self._table_info_cache[table_id] = info
 
@@ -1252,11 +1312,11 @@ class WorkspaceManager:
         return await workspace.get_rls_scope(table_ids) if workspace else None
 
     async def get_quoted_name(self, name: str) -> str:
-        workspace = await self._get_workspace()
+        workspace = await self._metadata_workspace()
         return workspace.get_quoted_name(name)
 
     async def get_sql_dialect(self) -> str:
-        workspace = await self._get_workspace()
+        workspace = await self._metadata_workspace()
         return workspace.get_sql_dialect()
 
     async def get_workspace_id(self) -> int:
@@ -1275,12 +1335,14 @@ class WorkspaceManager:
         App's workspace must not leak that id into a *different* app's config when creating or
         updating it.
         """
+        await self._refuse_data_app_for_custom_role()
         workspace = await self._get_managed_workspace()
         return workspace.id
 
     async def get_data_app_branch_id(self) -> str:
         """The MCP-managed workspace's branch id, ignoring any `workspace_id` pin. See
         `get_data_app_workspace_id()`."""
+        await self._refuse_data_app_for_custom_role()
         workspace = await self._get_managed_workspace()
         return await workspace.get_branch_id()
 
@@ -1289,5 +1351,6 @@ class WorkspaceManager:
         `get_data_app_workspace_id()` -- the dialect baked into a data app's generated source
         code must match the workspace whose id/branch are persisted into that same app, not
         whichever workspace the creating/updating session happened to be pinned to."""
+        await self._refuse_data_app_for_custom_role()
         workspace = await self._get_managed_workspace()
         return workspace.get_sql_dialect()

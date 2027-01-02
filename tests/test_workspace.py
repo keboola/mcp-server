@@ -1113,12 +1113,14 @@ async def test_managed_workspace_fails_when_the_mcp_component_cannot_be_listed(
     mock_storage_client = AsyncMock()
     mock_client.storage_client = mock_storage_client
     mock_storage_client.configuration_list.side_effect = _status_error(status_code)
+    mock_storage_client.verify_token.return_value = {'admin': {'id': 1, 'role': 'admin'}}
 
     manager = WorkspaceManager(mock_client)
     with pytest.raises(expected_error, match=expected_match):
         await manager._get_managed_workspace()
 
-    mock_storage_client.verify_token.assert_not_called()
+    mock_storage_client.configuration_create.assert_not_called()
+    mock_storage_client.workspace_create_for_config.assert_not_called()
 
 
 @pytest.mark.asyncio

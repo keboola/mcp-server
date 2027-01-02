@@ -626,6 +626,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         name: str,
         description: str,
         configuration: dict[str, Any],
+        configuration_id: str | None = None,
     ) -> JsonDict:
         """
         Creates a new configuration for a component.
@@ -644,6 +645,8 @@ class AsyncStorageClient(KeboolaServiceClient):
             'description': description,
             'configuration': await self._encrypt_secrets(component_id, configuration),
         }
+        if configuration_id:
+            payload['configurationId'] = configuration_id
         return cast(JsonDict, await self.post(endpoint=endpoint, data=payload))
 
     async def configuration_delete(self, component_id: str, configuration_id: str, skip_trash: bool = False) -> None:
@@ -757,6 +760,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         updated_name: str | None = None,
         updated_description: str | None = None,
         is_disabled: bool | None = None,
+        workspace_id: int | None = None,
     ) -> JsonDict:
         """
         Updates a component configuration.
@@ -787,7 +791,10 @@ class AsyncStorageClient(KeboolaServiceClient):
         if is_disabled is not None:
             payload['isDisabled'] = is_disabled
 
-        return cast(JsonDict, await self.put(endpoint=endpoint, data=payload))
+        if workspace_id is None:
+            return cast(JsonDict, await self.put(endpoint=endpoint, data=payload))
+        # Naming a workspace makes Connection synchronise its direct grants with the new version.
+        return cast(JsonDict, await self.put(endpoint=endpoint, data=payload, params={'workspaceId': workspace_id}))
 
     async def configuration_folder_update(self, component_id: str, configuration_id: str, folder: str) -> JsonDict:
         """
@@ -1381,6 +1388,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         backend: str,
         async_run: bool = True,
         read_only_storage_access: bool = False,
+        configuration_version: int | None = None,
     ) -> JsonDict:
         """Thin wrapper for POST /branch/{branch_id}/components/{component_id}/configs/{config_id}/workspaces."""
         data: dict[str, Any] = {
@@ -1388,6 +1396,8 @@ class AsyncStorageClient(KeboolaServiceClient):
             'loginType': login_type,
             'backend': backend,
         }
+        if configuration_version is not None:
+            data['configurationVersion'] = configuration_version
         return cast(
             JsonDict,
             await self.post(
