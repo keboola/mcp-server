@@ -18,6 +18,7 @@ from keboola_mcp_server.workspace import WorkspaceManager
 
 COMPONENT = 'keboola.mcp-server-tool'
 CONFIG = 'mcp-user-7'
+APPLICATION_ERROR = 'Application error. Please contact our support with exception id (exception-1)'
 SNOWFLAKE = Person(admin_id=7, backend='snowflake', byodb=False)
 CUSTOM_TOKEN = {
     'isCustomRoleToken': True,
@@ -38,8 +39,10 @@ class FakeStorage:
     def __init__(self, tables: list[str], *, refused: set[str] | None = None) -> None:
         self.tables = tables
         self.refused = refused or set()
-        # tables the request accepts and the job cannot grant
+        # tables the request accepts and the job cannot grant, each with the message of the job
         self.failing: set[str] = set()
+        self.messages: dict[str, str] = {}
+        self.readable: list[int] = []
         self.synchronises = True
         # None: the detailed list holds every table, as an ordinary one
         self.details: list[dict[str, Any]] | None = None
@@ -82,13 +85,16 @@ class FakeStorage:
         if not named:
             return self.configuration, None
         job_id = str(len(self.jobs) + 1)
-        if set(sources) & self.failing or not changed:
-            self.jobs[job_id] = {'status': 'error', 'error': {'message': 'You do not have access to the resource'}}
+        bad = [t for t in sources if t in self.failing]
+        if bad or not changed:
+            message = self.messages.get(bad[0], APPLICATION_ERROR) if bad else APPLICATION_ERROR
+            self.jobs[job_id] = {'status': 'error', 'error': {'message': message}}
         else:
             self.jobs[job_id] = {'status': 'success'}
             for workspace in self.workspaces:
                 if workspace['id'] == kwargs['workspace_id'] and self.synchronises:
                     workspace['configurationVersion'] = version
+                    self.readable.append(len(sources))
         return self.configuration, job_id
 
     async def workspace_list_for_config(self, component_id: str, config_id: str) -> list[dict[str, Any]]:
@@ -119,7 +125,7 @@ def custom_workspace(storage: FakeStorage, person: Person = SNOWFLAKE) -> Custom
     client = Mock(spec=KeboolaClient)
     client.storage_client = storage
     client.writable_storage_client = storage
-    return CustomRoleWorkspace(client, person, COMPONENT, poll_interval_sec=0, timeout_sec=0)
+    return CustomRoleWorkspace(client, person, COMPONENT, poll_interval_sec=0, timeout_sec=300)
 
 
 @pytest.mark.parametrize(
@@ -279,7 +285,7 @@ async def test_a_failed_job_is_reported_and_the_next_query_recovers() -> None:
     storage = FakeStorage(['in.c-a.one'])
     storage.failing = {'in.c-a.one'}
 
-    with pytest.raises(ValueError, match='do not have access'):
+    with pytest.raises(ValueError, match='Application error'):
         await custom_workspace(storage).ensure()
 
     storage.failing = set()
@@ -405,23 +411,23 @@ async def test_a_stack_which_does_not_synchronise_is_answered_at_once() -> None:
     storage = FakeStorage(['in.c-a.one'])
     storage.synchronises = False
     custom = custom_workspace(storage)
-    custom._timeout = 300
 
     with pytest.raises(ValueError, match='did not synchronise'):
         await custom.ensure()
 
 
 @pytest.mark.asyncio
-async def test_a_table_missing_from_the_detailed_list_is_dropped_when_the_job_fails() -> None:
-    storage = FakeStorage(['in.c-a.one', 'in.c-prod.two'])
-    storage.details = [listed('in.c-a.one')]
-    storage.failing = {'in.c-prod.two'}
+async def test_a_production_table_of_a_development_branch_is_not_tried() -> None:
+    storage = FakeStorage(['in.c-prod.two', 'in.c-y.good'])
+    storage.details = [shared('in.c-y.good', 2)]
     custom = custom_workspace(storage)
 
     await custom.ensure()
 
-    assert storage.sent[-1] == ['in.c-a.one']
-    assert 'cannot read them: in.c-prod.two.' in custom.notes[0]
+    assert storage.sent == [['in.c-y.good']]
+    assert custom.notes == [
+        'These tables are left out, the workspace of a custom role cannot read them: in.c-prod.two.'
+    ]
 
 
 @pytest.mark.asyncio
@@ -441,34 +447,170 @@ def shared(table_id: str, project_id: int) -> dict[str, Any]:
     )
 
 
-@pytest.mark.parametrize(('bad_project', 'good_project'), [(1, 2), (2, 1)])
+def alias_message(table_id: str) -> str:
+    return (
+        f'Table "{table_id}" is an alias. Direct grant load of an alias table requires the persisted alias views '
+        'feature enabled on the project.'
+    )
+
+
+def projects(count: int, bad: int) -> FakeStorage:
+    """One shared alias from each of the projects, the jobs name the first `bad` of them."""
+    ids = [f'in.c-p{number:02}.t' for number in range(count)]
+    storage = FakeStorage(ids)
+    storage.details = [shared(table_id, number) for number, table_id in enumerate(ids)]
+    storage.failing = set(ids[:bad])
+    storage.messages = {table_id: alias_message(table_id) for table_id in ids[:bad]}
+    return storage
+
+
+@pytest.mark.parametrize(('bad', 'jobs', 'left'), [(1, 2, 29), (3, 4, 27), (12, 6, 0)])
 @pytest.mark.asyncio
-async def test_one_source_project_which_fails_does_not_keep_the_others_out(
-    monkeypatch, bad_project: int, good_project: int
-) -> None:
-    monkeypatch.setenv(CHECK_INTERVAL_ENV, '600')
-    storage = FakeStorage(['in.c-a.one', 'in.c-x.bad', 'in.c-y.good'])
+async def test_a_check_takes_few_jobs_however_many_projects_there_are(bad: int, jobs: int, left: int) -> None:
+    storage = projects(30, bad)
+    # one table which is certain, so that something is left when all the uncertain ones go
+    storage.tables.append('in.c-own.t')
+    storage.details.append(listed('in.c-own.t'))
+
+    await custom_workspace(storage).ensure()
+
+    assert len(storage.sent) == jobs
+    assert len(storage.sent[-1]) == left + 1
+
+
+@pytest.mark.asyncio
+async def test_good_tables_stay_readable_while_the_named_ones_are_left_out() -> None:
+    storage = projects(10, 0)
+    await custom_workspace(storage).ensure()
+    storage.failing = {'in.c-p03.t', 'in.c-p07.t'}
+    storage.messages = {table_id: alias_message(table_id) for table_id in storage.failing}
+    storage.readable = []
+    age_the_check(storage)
+
+    await custom_workspace(storage).ensure()
+
+    assert storage.readable == [8]
+    assert all(len(sent) >= 8 for sent in storage.sent)
+
+
+@pytest.mark.parametrize(
+    ('message', 'left_out'),
+    [
+        ('The bucket "in.c-x" was not found in the project "123"', ['in.c-x.bad', 'in.c-x.other', 'in.c-y.same']),
+        (
+            'Bucket "in.c-x" is read-only, direct grants are not supported.',
+            ['in.c-x.bad', 'in.c-x.other', 'in.c-y.same'],
+        ),
+        (alias_message('in.c-x.bad'), ['in.c-x.bad', 'in.c-x.other', 'in.c-y.same']),
+        (alias_message('in.c-a.one'), ['in.c-a.one']),
+        (APPLICATION_ERROR, ['in.c-x.bad', 'in.c-x.other', 'in.c-y.same', 'in.c-z.good']),
+    ],
+)
+@pytest.mark.asyncio
+async def test_what_the_job_names_decides_what_is_left_out(message: str, left_out: list[str]) -> None:
+    ids = ['in.c-a.one', 'in.c-x.bad', 'in.c-x.other', 'in.c-y.same', 'in.c-z.good']
+    storage = FakeStorage(ids)
     storage.details = [
         listed('in.c-a.one'),
-        shared('in.c-x.bad', bad_project),
-        shared('in.c-y.good', good_project),
+        shared('in.c-x.bad', 1),
+        shared('in.c-x.other', 1),
+        shared('in.c-y.same', 1),
+        shared('in.c-z.good', 2),
     ]
-    storage.failing = {'in.c-x.bad'}
+    first = 'in.c-a.one' if 'in.c-a.one' in left_out else 'in.c-x.bad'
+    storage.failing = {first}
+    storage.messages = {first: message}
+
+    await custom_workspace(storage).ensure()
+
+    assert storage.sent[-1] == [t for t in ids if t not in left_out]
+    assert len(storage.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_table_is_named_with_the_next_try_also_by_the_next_request(monkeypatch) -> None:
+    monkeypatch.setenv(CHECK_INTERVAL_ENV, '600')
+    storage = projects(2, 1)
     custom = custom_workspace(storage)
 
     await custom.ensure()
 
-    assert storage.sent[-1] == ['in.c-a.one', 'in.c-y.good']
-    assert storage.configuration is not None
-    assert storage.workspaces[0]['configurationVersion'] == storage.configuration['version']
-    left_out = 'These tables are left out, they could not be added now: in.c-x.bad.'
-    retry = 'The tables left out are tried again after 10 minutes.'
-    assert custom.notes == [left_out, 'The synchronisation said: You do not have access to the resource.', retry]
+    left_out = 'These tables are left out, they could not be added now: in.c-p00.t.'
+    scope = 'Call query_data with `data_scope` naming the tables you need to try only those.'
+    retry = 'Tables which were refused or could not be added are tried again after 10 minutes.'
+    said = f'The synchronisation said: {alias_message("in.c-p00.t").rstrip(".")}.'
+    assert custom.notes == [left_out, scope, said, retry]
     updates = len(storage.sent)
     later = custom_workspace(storage)
     await later.ensure()
     assert len(storage.sent) == updates
-    assert later.notes == [left_out, retry]
+    assert later.notes == [left_out, scope, retry]
+
+
+@pytest.mark.asyncio
+async def test_a_request_given_up_after_a_failed_job_leaves_nothing_behind() -> None:
+    storage = projects(3, 1)
+    update = storage.configuration_update_with_job
+
+    async def given_up(**kwargs: Any) -> tuple[dict[str, Any], str | None]:
+        if storage.sent:
+            raise TimeoutError
+        return await update(**kwargs)
+
+    storage.configuration_update_with_job = given_up
+    with pytest.raises(TimeoutError):
+        await custom_workspace(storage).ensure()
+    storage.configuration_update_with_job = update
+    storage.failing = set()
+
+    await custom_workspace(storage).ensure()
+
+    assert storage.sent[-1] == ['in.c-p00.t', 'in.c-p01.t', 'in.c-p02.t']
+
+
+@pytest.mark.asyncio
+async def test_a_check_which_is_late_stops_looking_for_the_bad_projects(monkeypatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr('keboola_mcp_server.custom_role_workspace.time.monotonic', lambda: clock[0])
+    storage = projects(5, 3)
+    storage.tables.append('in.c-own.t')
+    storage.details.append(listed('in.c-own.t'))
+    read = storage.job_detail
+
+    async def slow(job_id: int | str) -> dict[str, Any]:
+        clock[0] += 200
+        return await read(job_id)
+
+    storage.job_detail = slow
+    custom = custom_workspace(storage)
+    # one failed job has used more than half of the time
+    await custom.ensure()
+
+    assert storage.sent == [['in.c-own.t', *[f'in.c-p{n:02}.t' for n in range(5)]], ['in.c-own.t']]
+
+
+@pytest.mark.asyncio
+async def test_a_job_which_does_not_end_is_given_up_at_the_deadline() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.job_detail = AsyncMock(side_effect=[{'status': 'success'}, {'status': 'processing'}])
+    storage.synchronises = False
+    custom = custom_workspace(storage)
+    custom._timeout = 0
+
+    with pytest.raises(ValueError, match='not synchronised in time'):
+        await custom.ensure()
+
+
+@pytest.mark.asyncio
+async def test_no_next_try_is_promised_for_what_cannot_be_read() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.details = [listed('in.c-a.one', isAlias=True)]
+
+    with pytest.raises(InvalidArgumentError) as refusal:
+        await custom_workspace(storage).ensure()
+
+    assert 'cannot read them: in.c-a.one.' in str(refusal.value)
+    assert 'tried again' not in str(refusal.value)
 
 
 @pytest.mark.asyncio
