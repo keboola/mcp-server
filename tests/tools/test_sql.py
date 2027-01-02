@@ -1562,3 +1562,15 @@ class TestQueryCancellation:
 
         # Verify cancellation was NOT called
         qsclient.cancel_job.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_query_says_which_tables_are_left_out(mcp_context_client: Context, mocker):
+    manager = mocker.AsyncMock(WorkspaceManager)
+    manager.get_sql_dialect.return_value = 'Snowflake'
+    manager.execute_query.return_value = QueryResult(status='error', data=None, message='Object does not exist')
+    manager.data_scope_notes.return_value = ['These tables are left out, they could not be added now: in.c-a.one.']
+    mcp_context_client.session.state[WorkspaceManager.STATE_KEY] = manager
+
+    with pytest.raises(ValueError, match='Object does not exist These tables are left out.*in.c-a.one'):
+        await query_data('SELECT 1', 'Left out', mcp_context_client)

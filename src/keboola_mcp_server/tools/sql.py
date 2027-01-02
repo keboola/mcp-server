@@ -503,6 +503,16 @@ async def query_data(
             )
         ),
     ] = None,
+    data_scope: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                'Only for users with custom roles, when the tool asks for it: IDs of the buckets or tables the '
+                'queries read, e.g. "in.c-sales" or "in.c-sales.orders". It is remembered until another one is given, '
+                'and an empty list reads every table again. Everyone else leaves it out.'
+            )
+        ),
+    ] = None,
 ) -> QueryDataOutput:
     """
     Executes an SQL SELECT query to get the data from the underlying database.
@@ -568,6 +578,7 @@ async def query_data(
     * Ensure valid filtering by checking actual data values first
     """
     workspace_manager = WorkspaceManager.from_state(ctx.session.state)
+    workspace_manager.select_data(data_scope)
     sql_dialect = await workspace_manager.get_sql_dialect()
     # The check is CPU-bound and linear in the query length; keep it off the event loop.
     await asyncio.to_thread(validate_read_only_statement, sql_query, sql_dialect)
@@ -605,8 +616,12 @@ async def query_data(
         writer.writeheader()
         writer.writerows(data.rows)
 
+        notes = await workspace_manager.data_scope_notes()
         return QueryDataOutput(
-            query_name=query_name, csv_data=output.getvalue(), message=result.message, query_ref=query_ref
+            query_name=query_name,
+            csv_data=output.getvalue(),
+            message=' '.join(filter(None, [result.message, *notes])) or None,
+            query_ref=query_ref,
         )
 
     else:
@@ -618,4 +633,6 @@ async def query_data(
             LOG.info(f'Query "{query_name}" was cancelled.')
             raise ValueError('Query was cancelled')
         LOG.warning(' '.join(filter(None, [f'Query "{query_name}" failed.', result.message])))
-        raise ValueError(f'Failed to run SQL query, error: {result.message}')
+        # a query naming a table which is left out fails in the warehouse as if the table did not exist
+        notes = await workspace_manager.data_scope_notes()
+        raise ValueError(' '.join([f'Failed to run SQL query, error: {result.message}', *notes]))

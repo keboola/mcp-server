@@ -309,7 +309,8 @@ async def get_project_info(
     workspace_id: int | None
     try:
         sql_dialect = await workspace_manager.get_sql_dialect()
-        workspace_id = await workspace_manager.get_workspace_id()
+        # a workspace of a custom role is made by a query, asking about the project makes none
+        workspace_id = None if await workspace_manager.is_custom_role() else await workspace_manager.get_workspace_id()
     except InvalidArgumentError as e:
         # The project context is useful without a workspace, e.g. for a token limited to some components.
         token_dialect = _sql_dialect_from_token(token_data)
