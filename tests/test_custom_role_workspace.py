@@ -14,6 +14,9 @@ from keboola_mcp_server.custom_role_workspace import (
     classify,
     person_of,
 )
+from keboola_mcp_server.preview import _extract_coordinates
+from keboola_mcp_server.tools.components.model import SimplifiedTfBlocks
+from keboola_mcp_server.tools.components.tools import create_sql_transformation, update_sql_transformation
 from keboola_mcp_server.workspace import WorkspaceManager
 
 COMPONENT = 'keboola.mcp-server-tool'
@@ -673,3 +676,43 @@ async def test_the_scope_note_repeats_only_what_names_a_table_or_a_bucket() -> N
 
     assert 'as named in `data_scope`: in.c-a.' in custom.notes[0]
     assert 'ignore' not in custom.notes[0]
+
+
+@pytest.mark.parametrize(
+    'tool_name', ['create_sql_transformation', 'update_sql_transformation', 'update_sql_transformation_preview']
+)
+@pytest.mark.asyncio
+async def test_sql_transformation_tools_need_no_workspace_of_a_custom_only_person(tool_name: str, mocker) -> None:
+    client = Mock(spec=KeboolaClient)
+    client.has_feature = AsyncMock(return_value=False)
+    client.storage_client = AsyncMock()
+    client.storage_client.verify_token.return_value = CUSTOM_TOKEN
+    manager = WorkspaceManager(client)
+    component_id = 'keboola.snowflake-transformation'
+
+    if tool_name == 'update_sql_transformation_preview':
+        coordinates = await _extract_coordinates('update_sql_transformation', {'configuration_id': '1'}, manager)
+        assert coordinates.component_id == component_id
+    else:
+        # each tool is stopped at its first call which names the component, after the dialect is known
+        stop = RuntimeError('past the dialect')
+        ctx = Mock()
+        ctx.session.state = {WorkspaceManager.STATE_KEY: manager, KeboolaClient.STATE_KEY: client}
+        mocker.patch('keboola_mcp_server.tools.components.tools.ProjectLinksManager.from_client', AsyncMock())
+        if tool_name == 'create_sql_transformation':
+            sent = client.storage_client.configuration_create
+            call = create_sql_transformation(
+                ctx=ctx,
+                name='t',
+                description='d',
+                sql_code_blocks=[SimplifiedTfBlocks.Block.Code(name='c', script='SELECT 1;')],
+            )
+        else:
+            sent = client.storage_client.configuration_detail
+            call = update_sql_transformation(ctx=ctx, configuration_id='1', change_description='c')
+        sent.side_effect = stop
+        with pytest.raises(Exception, match='past the dialect'):
+            await call
+        assert sent.await_args.kwargs['component_id'] == component_id
+
+    client.storage_client.workspace_create_for_config.assert_not_called()

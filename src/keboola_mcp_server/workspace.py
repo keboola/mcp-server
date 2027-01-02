@@ -1357,7 +1357,11 @@ class WorkspaceManager:
         """The MCP-managed workspace's SQL dialect, ignoring any `workspace_id` pin. See
         `get_data_app_workspace_id()` -- the dialect baked into a data app's generated source
         code must match the workspace whose id/branch are persisted into that same app, not
-        whichever workspace the creating/updating session happened to be pinned to."""
-        await self._refuse_data_app_for_custom_role()
+        whichever workspace the creating/updating session happened to be pinned to.
+
+        SQL transformations ask for it too, so a custom-only person gets it, from the project's backend: a data app of
+        theirs is refused by the methods which hand out a workspace."""
+        if await self._custom_role() is not None:
+            return await self.get_sql_dialect()
         workspace = await self._get_managed_workspace()
         return workspace.get_sql_dialect()
