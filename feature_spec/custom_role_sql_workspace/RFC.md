@@ -29,13 +29,12 @@ read-only storage access, and Connection refuses that access to such a person.
 2. The workspace is created from that configuration, pinned to its version, with the person's own rights (no step-up).
 3. An update of the mapping names the workspace, so Connection synchronises the grants; the workspace moves to the new
    version only when that succeeds, and the query runs only then.
-4. The mapping is written again at the first SQL call of a session, and whenever the workspace is at a version this
-   session did not write.
+4. The tables are written again, and each of them asked about, when the last check is older than
+   `KBC_CUSTOM_ROLE_CHECK_INTERVAL_SEC` (default 600), when the workspace is behind the configuration or when the
+   tables differ. The time of the check and the tables left out are kept in `parameters` of the configuration.
+5. A table which the list shows as impossible to grant is left out and named. An alias shared from another project is
+   tried, and left out when the grants cannot be applied with it.
+6. `get_project_info` makes no workspace for such a person and answers without its ID.
 
-Needs from Connection: direct grants for the component, and the refused tables named in the 403 of an update.
-
-## Limits
-
-- A role which gets narrower changes no grant until the next session writes the mapping. Revoking on the change of a
-  role is Connection's work.
-- Between the version check and the query another synchronisation can run.
+Needs from Connection: direct grants for the component, and the refused tables named in the 403 of an update. A stack
+without them is answered at once with a message.

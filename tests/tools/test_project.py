@@ -211,6 +211,7 @@ async def test_get_project_info(
     else:
         workspace_manager.get_sql_dialect = mocker.AsyncMock(side_effect=InvalidArgumentError('no component access'))
     workspace_manager.get_workspace_id = mocker.AsyncMock(return_value=789)
+    workspace_manager.is_custom_role = mocker.AsyncMock(return_value=False)
 
     project_id = 'proj-123'
     base_url = 'https://connection.test.keboola.com'
@@ -289,6 +290,7 @@ async def test_get_project_info_row_level_security(
     else:
         workspace_manager.get_sql_dialect = mocker.AsyncMock(side_effect=InvalidArgumentError('no component access'))
     workspace_manager.get_workspace_id = mocker.AsyncMock(return_value=789)
+    workspace_manager.is_custom_role = mocker.AsyncMock(return_value=False)
     if isinstance(is_governed, Exception):
         workspace_manager.is_governed = mocker.AsyncMock(side_effect=is_governed)
     else:
@@ -326,10 +328,36 @@ async def test_get_project_info_fails_without_a_workspace(
         new=mocker.AsyncMock(return_value=mocker.Mock()),
     )
     workspace_manager = WorkspaceManager.from_state(mcp_context_client.session.state)
+    workspace_manager.is_custom_role = mocker.AsyncMock(return_value=False)
     workspace_manager.get_sql_dialect = mocker.AsyncMock(side_effect=error)
 
     with pytest.raises(type(error), match=str(error)):
         await get_project_info(mcp_context_client)
+
+
+@pytest.mark.asyncio
+async def test_get_project_info_makes_no_workspace_for_a_custom_role(
+    mocker: MockerFixture, mcp_context_client: Context
+) -> None:
+    keboola_client = KeboolaClient.from_state(mcp_context_client.session.state)
+    keboola_client.storage_client.verify_token = mocker.AsyncMock(
+        return_value={'owner': {'id': 'proj-123', 'name': 'Test Project', 'defaultBackend': 'snowflake'}}
+    )
+    keboola_client.storage_client.branch_metadata_get = mocker.AsyncMock(return_value=[])
+    keboola_client.storage_client.branches_list = mocker.AsyncMock(return_value=[])
+    mocker.patch(
+        'keboola_mcp_server.tools.project.ProjectLinksManager.from_client',
+        new=mocker.AsyncMock(return_value=mocker.AsyncMock(get_project_links=mocker.Mock(return_value=[]))),
+    )
+    workspace_manager = WorkspaceManager.from_state(mcp_context_client.session.state)
+    workspace_manager.is_custom_role = mocker.AsyncMock(return_value=True)
+    workspace_manager.get_sql_dialect = mocker.AsyncMock(return_value='Snowflake')
+    workspace_manager.get_workspace_id = mocker.AsyncMock(return_value=789)
+
+    result = await get_project_info(mcp_context_client)
+
+    assert result.sql_dialect == 'Snowflake'
+    workspace_manager.get_workspace_id.assert_not_called()
 
 
 @pytest.mark.parametrize(

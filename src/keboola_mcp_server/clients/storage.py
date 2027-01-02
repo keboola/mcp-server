@@ -760,7 +760,6 @@ class AsyncStorageClient(KeboolaServiceClient):
         updated_name: str | None = None,
         updated_description: str | None = None,
         is_disabled: bool | None = None,
-        workspace_id: int | None = None,
     ) -> JsonDict:
         """
         Updates a component configuration.
@@ -776,6 +775,51 @@ class AsyncStorageClient(KeboolaServiceClient):
         :param is_disabled: Whether the configuration should be disabled.
         :return: The SAPI call response - updated configuration or raise an error.
         """
+        endpoint, payload = await self._configuration_update_request(
+            component_id,
+            configuration_id,
+            configuration,
+            change_description,
+            updated_name,
+            updated_description,
+            is_disabled,
+        )
+        return cast(JsonDict, await self.put(endpoint=endpoint, data=payload))
+
+    async def configuration_update_with_job(
+        self,
+        component_id: str,
+        configuration_id: str,
+        configuration: dict[str, Any],
+        change_description: str,
+        workspace_id: int | None = None,
+    ) -> tuple[JsonDict, str | None]:
+        """
+        Updates a component configuration and, with a workspace named, makes Connection synchronise its direct grants.
+
+        :return: The updated configuration and the ID of the synchronisation job, None when no job was started.
+        """
+        endpoint, payload = await self._configuration_update_request(
+            component_id, configuration_id, configuration, change_description
+        )
+        body, job_id = await self.put_reading_header(
+            endpoint=endpoint,
+            data=payload,
+            params=None if workspace_id is None else {'workspaceId': workspace_id},
+            header='X-StorageApi-Job-Id',
+        )
+        return cast(JsonDict, body), job_id
+
+    async def _configuration_update_request(
+        self,
+        component_id: str,
+        configuration_id: str,
+        configuration: dict[str, Any],
+        change_description: str,
+        updated_name: str | None = None,
+        updated_description: str | None = None,
+        is_disabled: bool | None = None,
+    ) -> tuple[str, dict[str, Any]]:
         endpoint = f'branch/{self._branch_id}/components/{component_id}/configs/{configuration_id}'
 
         payload: dict[str, Any] = {
@@ -791,10 +835,7 @@ class AsyncStorageClient(KeboolaServiceClient):
         if is_disabled is not None:
             payload['isDisabled'] = is_disabled
 
-        if workspace_id is None:
-            return cast(JsonDict, await self.put(endpoint=endpoint, data=payload))
-        # Naming a workspace makes Connection synchronise its direct grants with the new version.
-        return cast(JsonDict, await self.put(endpoint=endpoint, data=payload, params={'workspaceId': workspace_id}))
+        return endpoint, payload
 
     async def configuration_folder_update(self, component_id: str, configuration_id: str, folder: str) -> JsonDict:
         """
@@ -1109,6 +1150,15 @@ class AsyncStorageClient(KeboolaServiceClient):
         """
         bid = branch_id or self._branch_id
         return cast(JsonDict, await self.get(endpoint=f'branch/{bid}/tables/{table_id}'))
+
+    async def table_list_with_buckets(self) -> list[JsonDict]:
+        """The tables of the branch with their bucket and, for an alias, whether its source is an alias too."""
+        return cast(
+            list[JsonDict],
+            await self.get(
+                endpoint=f'branch/{self._branch_id}/tables', params={'include': 'bucketsWithoutSourceTables'}
+            ),
+        )
 
     async def table_list(
         self,

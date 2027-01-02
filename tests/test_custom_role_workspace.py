@@ -6,7 +6,14 @@ import pytest
 
 from keboola_mcp_server.clients.base import InvalidArgumentError
 from keboola_mcp_server.clients.client import KeboolaClient
-from keboola_mcp_server.custom_role_workspace import TABLE_CAP_ENV, CustomRoleWorkspace, Person, person_of
+from keboola_mcp_server.custom_role_workspace import (
+    CHECK_INTERVAL_ENV,
+    TABLE_CAP_ENV,
+    CustomRoleWorkspace,
+    Person,
+    classify,
+    person_of,
+)
 from keboola_mcp_server.workspace import WorkspaceManager
 
 COMPONENT = 'keboola.mcp-server-tool'
@@ -31,10 +38,21 @@ class FakeStorage:
     def __init__(self, tables: list[str], *, refused: set[str] | None = None) -> None:
         self.tables = tables
         self.refused = refused or set()
+        # tables the request accepts and the job cannot grant
+        self.failing: set[str] = set()
+        self.synchronises = True
+        # None: the detailed list holds every table, as an ordinary one
+        self.details: list[dict[str, Any]] | None = None
         self.configuration: dict[str, Any] | None = None
         self.workspaces: list[dict[str, Any]] = []
         self.sent: list[list[str]] = []
         self.created_with: dict[str, Any] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+
+    async def table_list_with_buckets(self) -> list[dict[str, Any]]:
+        if self.details is None:
+            return [{'id': table, 'isAlias': False, 'bucket': {'backend': 'snowflake'}} for table in self.tables]
+        return self.details
 
     async def table_list(self) -> list[dict[str, Any]]:
         return [{'id': table} for table in self.tables]
@@ -49,19 +67,29 @@ class FakeStorage:
         self.configuration = {'id': CONFIG, 'version': 1, 'configuration': kwargs['configuration']}
         return self.configuration
 
-    async def configuration_update(self, **kwargs: Any) -> dict[str, Any]:
+    async def configuration_update_with_job(self, **kwargs: Any) -> tuple[dict[str, Any], str | None]:
         assert self.configuration is not None
-        sources = [t['source'] for t in kwargs['configuration']['storage']['input']['tables']]
-        if kwargs['workspace_id'] is not None:
+        content = kwargs['configuration']
+        sources = [t['source'] for t in content['storage']['input']['tables']]
+        named = kwargs['workspace_id'] is not None
+        if named:
             self.sent.append(sources)
             if refused := [t for t in sources if t in self.refused]:
                 raise status_error(403, {'params': {'tables': refused}})
-        version = self.configuration['version'] + 1
-        self.configuration = {'id': CONFIG, 'version': version, 'configuration': kwargs['configuration']}
-        for workspace in self.workspaces:
-            if workspace['id'] == kwargs['workspace_id']:
-                workspace['configurationVersion'] = version
-        return self.configuration
+        changed = content != self.configuration['configuration']
+        version = self.configuration['version'] + changed
+        self.configuration = {'id': CONFIG, 'version': version, 'configuration': content}
+        if not named:
+            return self.configuration, None
+        job_id = str(len(self.jobs) + 1)
+        if set(sources) & self.failing or not changed:
+            self.jobs[job_id] = {'status': 'error', 'error': {'message': 'You do not have access to the resource'}}
+        else:
+            self.jobs[job_id] = {'status': 'success'}
+            for workspace in self.workspaces:
+                if workspace['id'] == kwargs['workspace_id'] and self.synchronises:
+                    workspace['configurationVersion'] = version
+        return self.configuration, job_id
 
     async def workspace_list_for_config(self, component_id: str, config_id: str) -> list[dict[str, Any]]:
         return [dict(workspace) for workspace in self.workspaces]
@@ -72,8 +100,8 @@ class FakeStorage:
         self.workspaces.append(workspace(100, admin_id=7, version=self.configuration['version']))
         return {'id': 1}
 
-    async def job_detail(self, job_id: int) -> dict[str, Any]:
-        return {'status': 'success'}
+    async def job_detail(self, job_id: int | str) -> dict[str, Any]:
+        return self.jobs.get(str(job_id), {'status': 'success'})
 
 
 def workspace(workspace_id: int, *, admin_id: int, version: int, read_only: bool = False) -> dict[str, Any]:
@@ -145,7 +173,12 @@ async def test_a_workspace_moved_by_someone_else_is_synchronised_again() -> None
     await custom.ensure()
     assert len(storage.sent) == 1
 
-    storage.workspaces[0]['configurationVersion'] = 99
+    # another synchronisation wrote a newer version and moved the workspace to it
+    assert storage.configuration is not None
+    moved = storage.configuration['version'] + 1
+    theirs = {'storage': {'input': {'tables': []}}, 'parameters': {}}
+    storage.configuration = storage.configuration | {'version': moved, 'configuration': theirs}
+    storage.workspaces[0]['configurationVersion'] = moved
     await custom.ensure()
 
     assert len(storage.sent) == 2
@@ -157,7 +190,8 @@ async def test_a_table_which_is_gone_leaves_the_mapping() -> None:
     await custom_workspace(storage).ensure()
     storage.tables = []
 
-    await custom_workspace(storage).ensure()
+    with pytest.raises(InvalidArgumentError, match='You see no table'):
+        await custom_workspace(storage).ensure()
 
     assert storage.sent[-1] == []
 
@@ -199,3 +233,200 @@ async def test_data_apps_are_refused_and_dialect_needs_no_workspace() -> None:
     with pytest.raises(InvalidArgumentError, match='Data apps'):
         await manager.get_data_app_workspace_id()
     client.storage_client.configuration_create.assert_not_called()
+
+
+def age_the_check(storage: FakeStorage, checked_at: Any = 0) -> None:
+    assert storage.configuration is not None
+    storage.configuration['configuration']['parameters']['checkedAt'] = checked_at
+
+
+@pytest.mark.parametrize('checked_at', [0, None, 'yesterday', True, 10**12])
+@pytest.mark.asyncio
+async def test_tables_are_asked_about_again_when_the_check_does_not_stand(checked_at: Any) -> None:
+    storage = FakeStorage(['in.c-a.one', 'in.c-b.two'])
+    await custom_workspace(storage).ensure()
+    storage.refused = {'in.c-b.two'}
+    await custom_workspace(storage).ensure()
+    assert len(storage.sent) == 1
+
+    age_the_check(storage, checked_at)
+    later = custom_workspace(storage)
+    await later.ensure()
+
+    assert storage.sent[-1] == ['in.c-a.one']
+    assert 'in.c-b.two' in later.notes[0]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_table_is_not_asked_about_within_the_interval_and_is_asked_after_it(monkeypatch) -> None:
+    monkeypatch.setenv(CHECK_INTERVAL_ENV, '600')
+    storage = FakeStorage(['in.c-a.one', 'in.c-b.two'], refused={'in.c-b.two'})
+    await custom_workspace(storage).ensure()
+
+    second = custom_workspace(storage)
+    await second.ensure()
+    assert len(storage.sent) == 2
+    assert 'in.c-b.two' in second.notes[0]
+
+    storage.refused = set()
+    age_the_check(storage)
+    await custom_workspace(storage).ensure()
+    assert storage.sent[-1] == ['in.c-a.one', 'in.c-b.two']
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_is_reported_and_the_next_query_recovers() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.failing = {'in.c-a.one'}
+
+    with pytest.raises(ValueError, match='do not have access'):
+        await custom_workspace(storage).ensure()
+
+    storage.failing = set()
+    found = await custom_workspace(storage).ensure()
+    assert storage.configuration is not None
+    assert found['configurationVersion'] == storage.configuration['version']
+
+
+def listed(table_id: str, **table: Any) -> dict[str, Any]:
+    bucket = {'backend': 'snowflake'} | table.pop('bucket', {})
+    return {'id': table_id, 'isAlias': False, 'bucket': bucket} | table
+
+
+@pytest.mark.parametrize(
+    ('table', 'backend', 'verdict'),
+    [
+        ({}, 'snowflake', None),
+        ({'bucket': {'backend': 'bigquery'}}, 'snowflake', 'no'),
+        ({'isAlias': True}, 'snowflake', 'no'),
+        ({'bucket': {'isReadOnly': True}}, 'snowflake', 'no'),
+        ({'bucket': {'hasExternalSchema': True}}, 'snowflake', None),
+        ({'bucket': {'hasExternalSchema': True, 'isSnowflakeSharedDatabase': True}}, 'snowflake', 'no'),
+        ({'isAlias': True, 'bucket': {'isLinkedBucket': True}}, 'snowflake', None),
+        ({'isAlias': True, 'bucket': {'isLinkedBucket': True}, 'sourceTable': {'isAlias': True}}, 'snowflake', 'maybe'),
+        (
+            {'bucket': {'isLinkedBucket': True, 'sourceBucket': {'hasExternalSchema': True}}},
+            'snowflake',
+            'no',
+        ),
+        ({'tableType': 'view', 'bucket': {'backend': 'bigquery', 'hasExternalSchema': True}}, 'bigquery', 'no'),
+    ],
+)
+def test_classify_reads_what_the_list_says(table: dict[str, Any], backend: str, verdict: str | None) -> None:
+    person = Person(admin_id=7, backend=backend, byodb=False)
+    assert classify(listed('in.c-a.one', **table), person) == verdict
+
+
+@pytest.mark.asyncio
+async def test_what_cannot_be_granted_is_left_out_and_named() -> None:
+    storage = FakeStorage(['in.c-a.one', 'in.c-a.two'])
+    storage.details = [listed('in.c-a.one'), listed('in.c-a.two', isAlias=True)]
+    custom = custom_workspace(storage)
+
+    await custom.ensure()
+
+    assert storage.sent == [['in.c-a.one']]
+    assert 'cannot read them: in.c-a.two' in custom.notes[0]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_alias_which_fails_the_job_is_left_out() -> None:
+    storage = FakeStorage(['in.c-a.one', 'in.c-l.two'])
+    storage.details = [
+        listed('in.c-a.one'),
+        listed('in.c-l.two', isAlias=True, bucket={'isLinkedBucket': True}, sourceTable={'isAlias': True}),
+    ]
+    storage.failing = {'in.c-l.two'}
+    custom = custom_workspace(storage)
+
+    await custom.ensure()
+
+    assert storage.sent == [['in.c-a.one', 'in.c-l.two'], ['in.c-a.one']]
+    assert 'in.c-l.two' in custom.notes[0]
+
+
+@pytest.mark.asyncio
+async def test_no_table_allowed_is_said_and_nothing_is_queried() -> None:
+    storage = FakeStorage(['in.c-a.one'], refused={'in.c-a.one'})
+
+    with pytest.raises(InvalidArgumentError, match='No table is left'):
+        await custom_workspace(storage).ensure()
+    with pytest.raises(InvalidArgumentError, match='No table is left'):
+        await custom_workspace(storage).ensure()
+
+
+@pytest.mark.asyncio
+async def test_a_configuration_created_by_a_parallel_request_is_used() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+
+    async def taken(**kwargs: Any) -> dict[str, Any]:
+        storage.configuration = {'id': CONFIG, 'version': 1, 'configuration': kwargs['configuration']}
+        raise status_error(400)
+
+    storage.configuration_create = taken
+
+    assert (await custom_workspace(storage).ensure())['id'] == 100
+
+
+@pytest.mark.parametrize(('other_tables', 'succeeds'), [(['in.c-a.one', 'in.c-b.two'], True), (['in.c-b.two'], False)])
+@pytest.mark.asyncio
+async def test_a_workspace_moved_past_the_version_by_a_parallel_request(
+    other_tables: list[str], succeeds: bool
+) -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    update = storage.configuration_update_with_job
+
+    async def overtaken(**kwargs: Any) -> tuple[dict[str, Any], str | None]:
+        mine, job_id = await update(**kwargs)
+        theirs = {'storage': {'input': {'tables': [{'source': t} for t in other_tables]}}, 'parameters': {}}
+        storage.configuration = {'id': CONFIG, 'version': mine['version'] + 1, 'configuration': theirs}
+        storage.workspaces[0]['configurationVersion'] = mine['version'] + 1
+        return mine, job_id
+
+    storage.configuration_update_with_job = overtaken
+
+    if succeeds:
+        await custom_workspace(storage).ensure()
+    else:
+        with pytest.raises(InvalidArgumentError, match='Another request'):
+            await custom_workspace(storage).ensure()
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_without_a_configuration_version_is_not_taken() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.workspaces = [workspace(3, admin_id=7, version=1) | {'configurationVersion': None}]
+
+    assert (await custom_workspace(storage).ensure())['id'] == 100
+
+
+@pytest.mark.asyncio
+async def test_a_stack_which_does_not_synchronise_is_answered_at_once() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.synchronises = False
+    custom = custom_workspace(storage)
+    custom._timeout = 300
+
+    with pytest.raises(ValueError, match='did not synchronise'):
+        await custom.ensure()
+
+
+@pytest.mark.asyncio
+async def test_a_table_missing_from_the_detailed_list_is_dropped_when_the_job_fails() -> None:
+    storage = FakeStorage(['in.c-a.one', 'in.c-prod.two'])
+    storage.details = [listed('in.c-a.one')]
+    storage.failing = {'in.c-prod.two'}
+    custom = custom_workspace(storage)
+
+    await custom.ensure()
+
+    assert storage.sent[-1] == ['in.c-a.one']
+    assert 'in.c-prod.two' in custom.notes[0]
+
+
+@pytest.mark.asyncio
+async def test_of_two_own_workspaces_the_oldest_is_taken() -> None:
+    storage = FakeStorage(['in.c-a.one'])
+    storage.workspaces = [workspace(9, admin_id=7, version=1), workspace(4, admin_id=7, version=1)]
+
+    assert (await custom_workspace(storage).ensure())['id'] == 4

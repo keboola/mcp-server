@@ -761,6 +761,10 @@ class WorkspaceManager:
             self._custom_detected = True
         return self._custom
 
+    async def is_custom_role(self) -> bool:
+        """Whether the session is of a person with custom roles only, whose workspace is made by a query."""
+        return await self._custom_role() is not None
+
     def select_data(self, data_scope: Sequence[str] | None) -> None:
         """Buckets or tables the workspace of a custom-only person is to read; other sessions ignore it."""
         self._data_scope = list(data_scope) if data_scope else None

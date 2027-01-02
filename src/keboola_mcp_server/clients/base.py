@@ -372,6 +372,27 @@ class RawKeboolaClient:
             self._raise_for_status(response)
             return cast(JsonStruct, response.json())
 
+    async def put_reading_header(
+        self,
+        endpoint: str,
+        data: dict[str, Any],
+        header: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[JsonStruct, str | None]:
+        """A PUT which also returns one header of the response. It is never repeated."""
+        if self.readonly:
+            raise RuntimeError(f'Forbidden PUT operation on a readonly client: {self.base_api_url}')
+
+        async with httpx.AsyncClient(timeout=self.timeout, transport=self._create_transport(retry=False)) as client:
+            response = await client.put(
+                f'{self.base_api_url}/{endpoint}',
+                params=params,
+                headers=self.headers,
+                content=json.dumps(data, ensure_ascii=False).encode('utf-8'),
+            )
+            self._raise_for_status(response)
+            return cast(JsonStruct, response.json()), response.headers.get(header)
+
     async def delete(
         self,
         endpoint: str,
@@ -521,6 +542,16 @@ class KeboolaServiceClient:
         # Forwarded only when opting out, so the default call to the raw client stays the plain one.
         extra: dict[str, Any] = {} if retry is True else {'retry': retry}
         return await self.raw_client.put(endpoint=endpoint, data=data, params=params, **extra)
+
+    async def put_reading_header(
+        self,
+        endpoint: str,
+        data: dict[str, Any],
+        header: str,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[JsonStruct, str | None]:
+        """A PUT which also returns one header of the response. It is never repeated."""
+        return await self.raw_client.put_reading_header(endpoint=endpoint, data=data, header=header, params=params)
 
     async def delete(
         self,
