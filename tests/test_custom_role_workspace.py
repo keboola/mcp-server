@@ -681,14 +681,19 @@ async def test_the_scope_note_repeats_only_what_names_a_table_or_a_bucket() -> N
 @pytest.mark.parametrize(
     'tool_name', ['create_sql_transformation', 'update_sql_transformation', 'update_sql_transformation_preview']
 )
+@pytest.mark.parametrize(
+    ('backend', 'component_id'),
+    [('snowflake', 'keboola.snowflake-transformation'), ('bigquery', 'keboola.google-bigquery-transformation')],
+)
 @pytest.mark.asyncio
-async def test_sql_transformation_tools_need_no_workspace_of_a_custom_only_person(tool_name: str, mocker) -> None:
+async def test_sql_transformation_tools_need_no_workspace_of_a_custom_only_person(
+    tool_name: str, backend: str, component_id: str, mocker
+) -> None:
     client = Mock(spec=KeboolaClient)
     client.has_feature = AsyncMock(return_value=False)
     client.storage_client = AsyncMock()
-    client.storage_client.verify_token.return_value = CUSTOM_TOKEN
+    client.storage_client.verify_token.return_value = CUSTOM_TOKEN | {'owner': {'defaultBackend': backend}}
     manager = WorkspaceManager(client)
-    component_id = 'keboola.snowflake-transformation'
 
     if tool_name == 'update_sql_transformation_preview':
         coordinates = await _extract_coordinates('update_sql_transformation', {'configuration_id': '1'}, manager)
