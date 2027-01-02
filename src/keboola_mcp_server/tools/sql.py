@@ -508,7 +508,8 @@ async def query_data(
         Field(
             description=(
                 'Only for users with custom roles, when the tool asks for it: IDs of the buckets or tables the '
-                'queries read, e.g. "in.c-sales" or "in.c-sales.orders". It is remembered. Everyone else leaves it out.'
+                'queries read, e.g. "in.c-sales" or "in.c-sales.orders". It is remembered until another one is given, '
+                'and an empty list reads every table again. Everyone else leaves it out.'
             )
         ),
     ] = None,
@@ -632,4 +633,6 @@ async def query_data(
             LOG.info(f'Query "{query_name}" was cancelled.')
             raise ValueError('Query was cancelled')
         LOG.warning(' '.join(filter(None, [f'Query "{query_name}" failed.', result.message])))
-        raise ValueError(f'Failed to run SQL query, error: {result.message}')
+        # a query naming a table which is left out fails in the warehouse as if the table did not exist
+        notes = await workspace_manager.data_scope_notes()
+        raise ValueError(' '.join([f'Failed to run SQL query, error: {result.message}', *notes]))

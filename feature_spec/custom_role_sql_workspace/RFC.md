@@ -33,8 +33,11 @@ read-only storage access, and Connection refuses that access to such a person.
    `KBC_CUSTOM_ROLE_CHECK_INTERVAL_SEC` (default 600), when the workspace is behind the configuration or when the
    tables differ. The time of the check and the tables left out are kept in `parameters` of the configuration.
 5. A table which the list shows as impossible to grant is left out and named. An alias shared from another project is
-   tried, and left out when the grants cannot be applied with it.
+   tried. When the grants cannot be applied, such aliases are added back one source project at a time, and the tables
+   of the production branch in a development branch as one group.
 6. `get_project_info` makes no workspace for such a person and answers without its ID.
+7. The answer of `query_data`, successful or not, names the tables left out, why, and when they are tried again, and
+   a remembered `data_scope`. An empty `data_scope` forgets it.
 
 Needs from Connection: direct grants for the component, and the refused tables named in the 403 of an update. A stack
 without them is answered at once with a message.

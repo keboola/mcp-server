@@ -766,8 +766,11 @@ class WorkspaceManager:
         return await self._custom_role() is not None
 
     def select_data(self, data_scope: Sequence[str] | None) -> None:
-        """Buckets or tables the workspace of a custom-only person is to read; other sessions ignore it."""
-        self._data_scope = list(data_scope) if data_scope else None
+        """Buckets or tables the workspace of a custom-only person is to read; other sessions ignore it.
+
+        None keeps what is remembered, an empty sequence forgets it.
+        """
+        self._data_scope = None if data_scope is None else list(data_scope)
 
     async def data_scope_notes(self) -> list[str]:
         custom = await self._custom_role()

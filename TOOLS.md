@@ -6070,7 +6070,7 @@ DATA VALIDATION:
         }
       ],
       "default": null,
-      "description": "Only for users with custom roles, when the tool asks for it: IDs of the buckets or tables the queries read, e.g. \"in.c-sales\" or \"in.c-sales.orders\". It is remembered. Everyone else leaves it out."
+      "description": "Only for users with custom roles, when the tool asks for it: IDs of the buckets or tables the queries read, e.g. \"in.c-sales\" or \"in.c-sales.orders\". It is remembered until another one is given, and an empty list reads every table again. Everyone else leaves it out."
     }
   },
   "required": [
